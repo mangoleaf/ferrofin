@@ -1754,6 +1754,8 @@ dependencies = [
  "futures-util",
  "image",
  "notify",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "quick-xml",
  "regex",
  "rstest",

@@ -62,8 +62,9 @@ GATE_SCRIPTS = gates/lib.sh gates/isolation.sh gates/postgres.sh gates/run gates
 	gates/roundtrip/lib.sh gates/roundtrip/run.sh gates/roundtrip/routes.sh gates/roundtrip/stage_ferrofin.sh \
 	gates/roundtrip/stage_export.sh gates/roundtrip/stage_jellyfin.sh gates/roundtrip/stage_drift.sh \
 	gates/roundtrip/stage_postgres.sh \
-	gates/roundtrip/tests/fake_docker
-GATE_TESTS = gates/tests gates/verify/tests gates/adoption/tests gates/parity/tests gates/roundtrip/tests
+	gates/roundtrip/tests/fake_docker \
+	gates/rwx-perf/run.sh gates/k8s-rolling-update/run.sh
+GATE_TESTS = gates/tests gates/verify/tests gates/adoption/tests gates/parity/tests gates/roundtrip/tests gates/rwx-perf/tests gates/k8s-rolling-update/tests
 
 test-gates-offline:
 	$(MAKE) test-gates-offline-rest
@@ -77,6 +78,8 @@ test-gates-offline-rest:
 	python3 -m unittest discover -s gates/verify/tests
 	python3 -m unittest discover -s gates/adoption/tests
 	python3 -m unittest discover -s gates/parity/tests
+	python3 -m unittest discover -s gates/rwx-perf/tests
+	python3 -m unittest discover -s gates/k8s-rolling-update/tests
 	python3 -m unittest discover -s gates/bench -p 'test_*.py'
 
 test-gates-offline-roundtrip:

@@ -41,6 +41,7 @@ use ferrofin_mediaencoding::encoding_helper::helper::{
 };
 use ferrofin_mediaencoding::keyed_locks::KeyedLocks;
 use ferrofin_mediaencoding::transcoding::manager::StartFfMpegRequest;
+use ferrofin_mediaencoding::transcoding::metrics::{self, RejectReason};
 use ferrofin_mediaencoding::transcoding::ownership::TranscodeGeneration;
 use ferrofin_mediaencoding::transcoding::segment_transcoder::SegmentTranscoder;
 use ferrofin_mediaencoding::transcoding::{
@@ -770,6 +771,7 @@ where
     /// is shut down, but no request may start or restart one.
     fn refuse_if_draining(&self) -> Result<(), ServiceError> {
         if self.draining.load(std::sync::atomic::Ordering::Acquire) {
+            metrics::record_rejected(RejectReason::Draining);
             return Err(ServiceError::busy("server is shutting down", 5));
         }
         Ok(())

@@ -23,6 +23,7 @@ use crate::encoding_helper::helper::segment_file_extension;
 use super::ffmpeg_log::shown_arguments;
 use super::fs_wait::FsWaiter;
 use super::limits::{StartFfmpegError, TranscodeLimits, TranscodeRefused};
+use super::metrics::{self, JobResult, JobTracker, RejectReason};
 use super::ownership::{
     ClaimOutcome, OwnedTranscode, TRANSCODE_OWNERSHIP_TTL_MS, TranscodeGeneration,
     TranscodeOwnership, args_hash, job_for_output, ownership_error,
@@ -546,6 +547,8 @@ struct RunningJob {
     /// The `FerrofinTranscodeJobs` ownership row this job holds on PostgreSQL;
     /// `None` on SQLite or in registry-only tests.
     ownership: Option<OwnedTranscode>,
+    /// DT-11 metrics tracker for this job's gauges and start latency.
+    metrics: Option<JobTracker>,
     /// When [`Self::ownership`] last renewed.
     last_heartbeat: Instant,
     /// The highest segment number this generation committed under its fence.
@@ -589,6 +592,7 @@ impl RunningJob {
             start_number: 0,
             log_path,
             ownership: None,
+            metrics: None,
             last_heartbeat: Instant::now(),
             published_segment: -1,
         }
@@ -1726,11 +1730,15 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                     .init_path_for(&ext)
                     .unwrap_or_else(|| job.staging.join(format!("{stem}-1{ext}")));
                 let (segments, staging) = (scan.clone(), job.staging.clone());
-                let synced = tokio::task::spawn_blocking(move || {
-                    sync_segments(&segments, Some(&init), &staging)
+                let (synced, closed_at) = tokio::task::spawn_blocking(move || {
+                    let result = sync_segments(&segments, Some(&init), &staging);
+                    let closed = segments
+                        .last()
+                        .and_then(|(_, path)| std::fs::metadata(path).ok()?.modified().ok());
+                    (result, closed)
                 })
                 .await
-                .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())));
+                .unwrap_or_else(|error| (Err(std::io::Error::other(error.to_string())), None));
                 if let Err(error) = synced {
                     tracing::warn!(
                         path = %job.staging.display(),
@@ -1739,8 +1747,16 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                     );
                     continue;
                 }
-                match job.owned.publish_segment(highest).await {
+                let publish = job.owned.publish_segment(highest).await;
+                match publish {
                     Ok(PublishOutcome::Published | PublishOutcome::Noop) => {
+                        let published = matches!(publish, Ok(PublishOutcome::Published));
+                        if published
+                            && let Some(closed) = closed_at
+                            && let Ok(delay) = std::time::SystemTime::now().duration_since(closed)
+                        {
+                            metrics::record_segment_publish_seconds(delay.as_secs_f64());
+                        }
                         let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
                         if let Some(running) = jobs
                             .iter_mut()
@@ -1757,6 +1773,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                             .and_then(|entry| entry.running.as_mut())
                         {
                             running.published_segment = running.published_segment.max(highest);
+                            if published && let Some(tracker) = running.metrics.as_mut() {
+                                tracker.record_first_publish();
+                            }
                         }
                     }
                     Ok(PublishOutcome::LostFence) => {
@@ -1837,6 +1856,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 if !force && running.child.has_exited() {
                     if let Some(owned) = running.ownership.take() {
                         exited.push(owned);
+                    }
+                    if let Some(tracker) = running.metrics.take() {
+                        tracker.finish(JobResult::Finished);
                     }
                     continue;
                 }
@@ -1935,6 +1957,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             jobs.iter_mut()
                 .filter_map(|job| {
                     let running = job.running.as_mut()?;
+                    if let Some(tracker) = running.metrics.as_mut() {
+                        tracker.mark_handoff();
+                    }
                     if running.child.has_exited() {
                         let live = job.live_stream.take()?;
                         return Some((
@@ -1972,11 +1997,18 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// Panics if the job-registry mutex has been poisoned.
     pub async fn finish_drain(&self) {
         let jobs = std::mem::take(&mut *self.jobs.lock().expect("jobs lock poisoned"));
-        for job in jobs {
+        for mut job in jobs {
             if let Some(running) = job.running.as_ref()
                 && !running.child.has_exited()
             {
                 Self::stop_process(&job.handle, &running.child, &running.controller).await;
+            }
+            if let Some(tracker) = job
+                .running
+                .as_mut()
+                .and_then(|running| running.metrics.take())
+            {
+                tracker.finish(JobResult::Finished);
             }
             if let Some(live_stream) = job.live_stream {
                 live_stream.release().await;
@@ -2145,11 +2177,11 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             let Some(manager) = manager.upgrade() else {
                 return;
             };
-            survive_panic(
+            Box::pin(survive_panic(
                 "transcode_controls",
                 &mut failing,
                 manager.update_transcoding_jobs(),
-            )
+            ))
             .await;
         }
     }
@@ -2431,7 +2463,13 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         // a count that stays: a start cancelled by a client disconnect drops
         // it, so its job is still reaped.
         let (evicted, mut replaced) =
-            self.register_job_for_user(&handle, state.encodes_any_stream(), live_stream)?;
+            match self.register_job_for_user(&handle, state.encodes_any_stream(), live_stream) {
+                Ok(found) => found,
+                Err(refused) => {
+                    metrics::record_rejected(RejectReason::AtCapacity);
+                    return Err(refused.into());
+                }
+            };
         let _startup = TranscodeRequestGuard {
             manager: self,
             handle: handle.clone(),
@@ -2457,6 +2495,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         // pod's live owner makes this request attach to its generation (DT-09),
         // never start a second encoder (HA-11). A remotely assigned worker
         // adopts the row its requester already reserved under `assigned_fence`.
+        let claim_started_at = Instant::now();
         let claim = match match assigned_fence {
             Some(fence) => {
                 self.adopt_ownership(&handle, output_path, &arguments, state, fence)
@@ -2575,6 +2614,20 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 )));
             }
         }
+
+        let accelerator = if uses_hardware_encoder(&arguments) {
+            metrics::accelerator_label(hardware_acceleration_type)
+        } else {
+            "none"
+        };
+        let takeover_base_ms = ownership
+            .as_ref()
+            .and_then(OwnedTranscode::takeover_base_ms);
+        let mut job_tracker = Some(JobTracker::start(
+            JobTracker::placement(assigned_fence.is_some()),
+            accelerator,
+            takeover_base_ms,
+        ));
 
         let prepared =
             prepare_transcode_output(program, state, output_path, &arguments, &log_dir).await;
@@ -2728,11 +2781,15 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         }
 
         // 6. Store the live job so kill/cleanup can reach the child + cache dir.
+        if let Some(tracker) = job_tracker.as_mut() {
+            tracker.mark_running();
+        }
         self.attach_running(
             &handle,
             RunningJob {
                 start_number,
                 ownership,
+                metrics: job_tracker.take(),
                 last_heartbeat: Instant::now(),
                 published_segment,
                 ..RunningJob::new(
@@ -2754,6 +2811,12 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             None => target.to_path_buf(),
         };
         self.wait_for_first_output(&handle, &target).await?;
+        let start_elapsed = claim_started_at.elapsed();
+        self.with_running_mut(&handle, |running| {
+            if let Some(tracker) = running.metrics.as_ref() {
+                tracker.record_start(start_elapsed);
+            }
+        });
         self.publish_segments_now().await;
 
         self.wait_for_progressive_buffer(&handle, state).await;
@@ -3470,6 +3533,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             .as_mut()
             .and_then(|running| running.ownership.take());
         if let Some(mut running) = running {
+            if let Some(tracker) = running.metrics.take() {
+                tracker.finish(JobResult::Finished);
+            }
             // Stop rolling deletion before process and partial-file teardown.
             drop(running.segment_cleaner.take());
             tracing::info!(
@@ -4141,6 +4207,21 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                     && j.handle.path.eq_ignore_ascii_case(&handle.path)
             })
             .and_then(|j| j.running.as_ref())
+            .map(f)
+    }
+
+    fn with_running_mut<R>(
+        &self,
+        handle: &TranscodingJobHandle,
+        f: impl FnOnce(&mut RunningJob) -> R,
+    ) -> Option<R> {
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        jobs.iter_mut()
+            .find(|j| {
+                j.handle.job_type == handle.job_type
+                    && j.handle.path.eq_ignore_ascii_case(&handle.path)
+            })
+            .and_then(|j| j.running.as_mut())
             .map(f)
     }
 }

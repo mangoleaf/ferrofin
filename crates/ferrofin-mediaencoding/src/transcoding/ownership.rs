@@ -18,6 +18,7 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::media_encoding::{OUTPUT_HASH_VERSION, TranscodeNeed};
 
 use super::limits::{TranscodeLimits, TranscodeRefused};
+use super::metrics::{self, FailoverReason, RejectReason};
 
 /// How long a transcode ownership lease lasts without a heartbeat. Short so a
 /// crashed pod's job is recoverable quickly; renewed well inside it.
@@ -160,6 +161,31 @@ pub enum ClaimOutcome {
         /// The assignment's fence.
         fence: i64,
     },
+}
+
+/// Classifies an existing non-live row as a takeover for DT-11, with the age
+/// (ms) of the expired lease at `now_ms` (0 when there is no expired lease).
+fn takeover_reason(row: &TranscodeJob, now_ms: i64) -> Option<(FailoverReason, i64)> {
+    match row.state.as_str() {
+        "handoff" => Some((FailoverReason::Handoff, 0)),
+        "starting" | "running" => {
+            if row.owner_instance_id.is_some() {
+                (row.lease_expires_at_ms <= now_ms).then(|| {
+                    (
+                        FailoverReason::LeaseExpired,
+                        now_ms.saturating_sub(row.lease_expires_at_ms),
+                    )
+                })
+            } else {
+                Some((FailoverReason::Shutdown, 0))
+            }
+        }
+        "failed" if row.error.as_deref() == Some("lease expired") => Some((
+            FailoverReason::LeaseExpired,
+            now_ms.saturating_sub(row.lease_expires_at_ms).max(0),
+        )),
+        _ => None,
+    }
 }
 
 /// The pod's handle on the transcode ownership table.
@@ -377,6 +403,7 @@ impl TranscodeOwnership {
                 segment_extension: extension.to_owned(),
                 pending_assignment: false,
             },
+            takeover_base_ms: None,
         }))
     }
 
@@ -403,6 +430,7 @@ impl TranscodeOwnership {
             let row = existing.expect("a live row exists");
             transaction.commit().await?;
             if row.hash_version != job.hash_version {
+                metrics::record_rejected(RejectReason::HashMismatch);
                 return Ok(ClaimOutcome::HashMismatch {
                     existing: row.hash_version,
                     expected: job.hash_version,
@@ -423,6 +451,7 @@ impl TranscodeOwnership {
                 "transcode output is being reaped; retry shortly".to_owned(),
             ));
         }
+        let takeover = existing.as_ref().and_then(|row| takeover_reason(row, now));
 
         // Cluster-wide admission (design section 6.6): count active encode rows
         // across pods under the admission lock in the same writer transaction.
@@ -441,6 +470,7 @@ impl TranscodeOwnership {
             if job.encodes != 0 {
                 if limits.server > 0 && counts.active_jobs >= i64::from(limits.server) {
                     transaction.rollback().await?;
+                    metrics::record_rejected(RejectReason::AtCapacity);
                     return Ok(ClaimOutcome::Refused(TranscodeRefused::Server));
                 }
                 if job.user_id.is_some()
@@ -448,6 +478,7 @@ impl TranscodeOwnership {
                     && counts.active_user_jobs >= i64::from(limits.per_user)
                 {
                     transaction.rollback().await?;
+                    metrics::record_rejected(RejectReason::AtCapacity);
                     return Ok(ClaimOutcome::Refused(TranscodeRefused::User));
                 }
             }
@@ -485,10 +516,12 @@ impl TranscodeOwnership {
                 let Some(chosen) = chosen else {
                     transaction.rollback().await?;
                     if local_hw_full {
+                        metrics::record_rejected(RejectReason::NoCapableNode);
                         return Err(DbError::TranscodeOwnership(
                             "no free hardware transcode slot on this node".to_owned(),
                         ));
                     }
+                    metrics::record_rejected(RejectReason::NoCapableNode);
                     return Err(DbError::TranscodeOwnership(format!(
                         "placement has no slot or encoder for {} on this node",
                         need.output_codec.unwrap_or("copy")
@@ -534,6 +567,7 @@ impl TranscodeOwnership {
                 ));
             };
             if row.hash_version != job.hash_version {
+                metrics::record_rejected(RejectReason::HashMismatch);
                 return Ok(ClaimOutcome::HashMismatch {
                     existing: row.hash_version,
                     expected: job.hash_version,
@@ -541,6 +575,9 @@ impl TranscodeOwnership {
             }
             return Ok(ClaimOutcome::Attached(TranscodeGeneration::from_row(&row)));
         };
+        if let Some((reason, _)) = takeover {
+            metrics::record_failover(reason);
+        }
 
         if target_owner != self.owner {
             // Name the generation now too, so readers during the mailbox
@@ -648,6 +685,7 @@ impl TranscodeOwnership {
             token: acquired.fence,
             ttl_ms: self.ttl_ms,
             generation,
+            takeover_base_ms: takeover.map(|(_, base_ms)| base_ms),
         }))
     }
 
@@ -890,6 +928,8 @@ pub struct OwnedTranscode {
     token: i64,
     ttl_ms: i64,
     generation: TranscodeGeneration,
+    /// For a takeover: the expired-lease age (ms) at acquire, for DT-11's gap.
+    takeover_base_ms: Option<i64>,
 }
 
 impl OwnedTranscode {
@@ -911,6 +951,13 @@ impl OwnedTranscode {
         &self.generation
     }
 
+    /// The expired-lease age (ms) when this acquisition took over a dead or
+    /// handed-off generation, for the takeover-gap metric.
+    #[must_use]
+    pub fn takeover_base_ms(&self) -> Option<i64> {
+        self.takeover_base_ms
+    }
+
     /// Renews the lease and records the last published segment when known.
     ///
     /// # Errors
@@ -920,7 +967,7 @@ impl OwnedTranscode {
             Ok(self.publish_segment(segment).await? != PublishOutcome::LostFence)
         } else {
             let mut connection = self.db.writer().acquire().await?;
-            cluster_transcodes::heartbeat(
+            let renewed = cluster_transcodes::heartbeat(
                 &mut connection,
                 &self.output_id,
                 &self.owner,
@@ -928,7 +975,11 @@ impl OwnedTranscode {
                 None,
                 self.ttl_ms,
             )
-            .await
+            .await?;
+            if !renewed {
+                metrics::record_lease_lost();
+            }
+            Ok(renewed)
         }
     }
 
@@ -941,7 +992,7 @@ impl OwnedTranscode {
     /// A database error.
     pub async fn publish_segment(&self, segment: i64) -> Result<PublishOutcome, DbError> {
         let mut connection = self.db.writer().acquire().await?;
-        cluster_transcodes::publish_segment(
+        let outcome = cluster_transcodes::publish_segment(
             &mut connection,
             &self.output_id,
             &self.owner,
@@ -949,7 +1000,11 @@ impl OwnedTranscode {
             segment,
             self.ttl_ms,
         )
-        .await
+        .await?;
+        if outcome == PublishOutcome::LostFence {
+            metrics::record_lease_lost();
+        }
+        Ok(outcome)
     }
 
     /// Records this job's ffmpeg pid once spawned.
@@ -958,14 +1013,18 @@ impl OwnedTranscode {
     /// A database error.
     pub async fn set_process_id(&self, process_id: i64) -> Result<bool, DbError> {
         let mut connection = self.db.writer().acquire().await?;
-        cluster_transcodes::set_process_id(
+        let updated = cluster_transcodes::set_process_id(
             &mut connection,
             &self.output_id,
             &self.owner,
             self.token,
             process_id,
         )
-        .await
+        .await?;
+        if !updated {
+            metrics::record_lease_lost();
+        }
+        Ok(updated)
     }
 
     /// Gives the row back without ending the output: owner cleared, lease

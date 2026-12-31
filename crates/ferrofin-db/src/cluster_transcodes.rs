@@ -993,6 +993,26 @@ pub struct OwnerLoad {
     pub active_hw_jobs: i64,
 }
 
+/// Rows assigned to a pod but not yet running (starting, no process id, an
+/// unexpired lease), for the DT-11 queue-depth gauge.
+///
+/// # Errors
+/// A database error.
+pub async fn queue_depth(conn: &mut Conn<'_>) -> Result<i64> {
+    const SQL: &str = concat!(
+        r#"SELECT COUNT(*) FROM "FerrofinTranscodeJobs"
+           WHERE "State" = 'starting'
+             AND "ProcessId" IS NULL
+             AND "OwnerInstanceId" IS NOT NULL
+             AND "LeaseExpiresAtMs" > "#,
+        now_ms_sql!()
+    );
+    sql::query_scalar::<i64>(SQL)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(DbError::from)
+}
+
 /// Every owner's active encode-slot load, for placement (section 6.3).
 ///
 /// # Errors

@@ -232,4 +232,6 @@ onto the approved phase 1-3 slice (migrations 0071-0075).
 
 - DT-11 metrics/dashboard, DT-12/DT-14 RWX performance gates, the real
   rolling-update gate with an active HLS client, and final PR integration
-  remain for the metrics/perf and PR slices.
+  remain for the metrics/perf and PR slices. The metrics/dashboard and gate
+  slices are recorded in `postgres-transcode-phase6-7-notes.md`; the live
+  performance and cluster runs still remain before final PR integration.

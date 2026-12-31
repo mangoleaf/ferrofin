@@ -53,6 +53,7 @@ fn exposed() -> BTreeSet<String> {
         ferrofin_server::metrics_wiring::GAUGE_NAMES,
         ferrofin_core::scan_metrics::METRIC_NAMES,
         ferrofin_providers::metrics::METRIC_NAMES,
+        ferrofin_mediaencoding::transcoding::metrics::METRIC_NAMES,
     ] {
         for name in list {
             names.insert((*name).to_owned());
@@ -90,6 +91,11 @@ const LABELS: &[&str] = &[
     "outcome",
     "pass",
     "provider",
+    // Transcode jobs, failures and placement (DT-11).
+    "state",
+    "placement",
+    "accelerator",
+    "reason",
 ];
 
 /// The PromQL keywords and grouping modifiers that look like identifiers.

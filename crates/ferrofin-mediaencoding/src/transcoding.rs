@@ -4,6 +4,7 @@ mod ffmpeg_log;
 pub mod fs_wait;
 pub mod limits;
 pub mod manager;
+pub mod metrics;
 pub mod ownership;
 pub mod placement;
 pub mod progress;

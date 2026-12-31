@@ -1,0 +1,31 @@
+# RWX performance budget (DT-12/DT-14, design postgres-transcode-design.md 10.3).
+#
+# PROPOSED ONLY: owner decision O-7 has not settled these numbers yet. This file
+# is the decision record the design names: when the owner accepts or changes the
+# budget, edit this file, not the gate code. The gate measures and reports every
+# cell; a cell whose budget is `null` is measured but not gated.
+
+[decision]
+status = "proposed"
+owner_decision = "O-7"
+source = "docs/investigations/postgres-transcode-design.md section 10.3"
+fallback = "local scratch (emptyDir) for encoding plus a bounded handoff ring on RWX (design section 10.5); chosen only if this gate fails"
+
+[budget]
+# owner publishes a segment, a reader on another node reads it
+publish_to_readable_p95_ms = 500
+# first playlist request to first segment body, 1080p H.264, N = 20
+ttff_1080p_p95_ms = 5000
+# same for 4K HEVC
+ttff_4k_hevc_p95_ms = 10000
+# request for a far-ahead segment to its body
+seek_p95_ms = 3000
+# failover gap measured in segment durations (design section 8.4)
+failover_gap_max_segment_durations = 2
+# sustained write throughput of one job vs its stream bitrate
+sustained_write_min_bitrate_multiple = 3
+# aggregate write throughput for 4 jobs
+aggregate_write_min_mb_s = 60
+# metadata operations (create/rename/unlink of small files)
+metadata_op_p95_ms = 20
+metadata_op_p99_ms = 100

@@ -44,6 +44,7 @@ const LIBRARY_COUNT_EVERY_N_TICKS: u64 = 4;
 pub fn install_subsystem_instruments(scan_duration_buckets: Option<&[f64]>) {
     ferrofin_core::scan_metrics::install(scan_duration_buckets);
     ferrofin_providers::metrics::install();
+    ferrofin_mediaencoding::transcoding::metrics::install();
 }
 
 /// The sampler-fed gauges' names ([`register_gauges`]), for the dashboard
@@ -249,6 +250,23 @@ pub fn spawn_sampler(
                             .collect(),
                     ),
                     Err(e) => tracing::debug!(error = %e, "metrics sampler: item counts failed"),
+                }
+            }
+
+            // Transcode queue depth: rows assigned but not running (DT-11).
+            match db.pool().acquire().await {
+                Ok(mut connection) => {
+                    match ferrofin_db::cluster_transcodes::queue_depth(&mut connection).await {
+                        Ok(depth) => {
+                            ferrofin_mediaencoding::transcoding::metrics::set_queue_depth(depth);
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "metrics sampler: transcode queue depth failed");
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "metrics sampler: no reader for transcode queue depth");
                 }
             }
         }

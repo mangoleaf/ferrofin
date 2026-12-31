@@ -54,7 +54,7 @@ prometheus --config.file=contrib/metrics/prometheus.yml     # scrapes localhost:
 ```
 
 Then import into Grafana (each carries a `datasource` variable — pick your Prometheus),
-or let the Helm chart provision all three for a Grafana dashboard sidecar
+or let the Helm chart provision them for a Grafana dashboard sidecar
 (`dashboards.enabled`, see `charts/ferrofin/README.md`):
 
 - **`grafana-golden-signals.json`** (uid `ferrofin-golden-signals`) — the at-a-glance
@@ -70,8 +70,12 @@ or let the Helm chart provision all three for a Grafana dashboard sidecar
   [Library scans dashboard](#library-scans-dashboard). Golden Signals carries a
   compact *Library scans* row (in progress, time since the last scheduled scan,
   scans by trigger, provider failures) that links to it.
+- **`grafana-transcode.json`** (uid `ferrofin-transcode`) — distributed-transcode
+  jobs by state, outcomes, starts by placement/accelerator, start and publish
+  latency heatmaps, failover rate and gap, lease lost, rejections, queue depth
+  and GPU busy per pod; see [Transcode dashboard](#transcode-dashboard).
 
-All three carry the `ferrofin` tag, a dashboard-links dropdown to each other (carrying
+They all carry the `ferrofin` tag, a dashboard-links dropdown to each other (carrying
 the variables across) and a **`job`** variable that every query is scoped to, so a
 Prometheus that also scrapes a Jellyfin (or several Ferrofins) never mixes them:
 
@@ -258,6 +262,29 @@ Label sets:
   `http-fetch` goes through the plugin host, not a rate limiter, so it is neither
   counted here nor able to add label values.
 
+### Distributed transcoding (DT-11, ferrofin-specific)
+
+Recorded by `ferrofin-mediaencoding::transcoding::metrics` (installed by the
+composition root with the other subsystem instruments; nothing is recorded when
+metrics are disabled). Per-node values are per-process: Prometheus's target
+labels (`pod`, `instance`) aggregate them, and no metric label carries an
+instance, output id, item id or path. Counters seed every bounded label
+combination at zero on install. The queue depth is refreshed by the background
+sampler (the observable callback only reads an atomic).
+
+| Metric | Type | Labels (bounded) | Meaning |
+|---|---|---|---|
+| `ferrofin_transcode_jobs` | observable gauge | `state` (`starting`/`running`/`handoff`) | jobs owned by this pod |
+| `ferrofin_transcode_jobs_total` | counter | `result` (`started`/`finished`/`failed`) | job outcomes |
+| `ferrofin_transcode_job_start_seconds` | histogram | `placement` (`local`/`remote`), `accelerator` (`none`/`vaapi`/`qsv`/`nvenc`) | acquire to first segment |
+| `ferrofin_transcode_segment_publish_seconds` | histogram | — | segment close to fenced commit |
+| `ferrofin_transcode_failover_total` | counter | `reason` (`lease_expired`/`handoff`/`shutdown`) | takeovers |
+| `ferrofin_transcode_takeover_gap_seconds` | histogram | — | lease expiry to first new segment |
+| `ferrofin_transcode_lease_lost_total` | counter | — | zero-row renew/commit (lost fence) |
+| `ferrofin_transcode_rejected_total` | counter | `reason` (`no_capable_node`/`at_capacity`/`draining`/`hash_mismatch`) | refusals |
+| `ferrofin_transcode_queue_depth` | observable gauge | — | rows assigned but not running |
+| `ferrofin_transcode_gpu_busy` | observable gauge | `accelerator` (`none`/`vaapi`/`qsv`/`nvenc`) | 0/1 per pod and accelerator |
+
 ## Library scans dashboard
 
 `grafana-library-scans.json` (uid `ferrofin-library-scans`, default range 24 h) has
@@ -319,6 +346,14 @@ left behind.
 To check a server on demand instead of waiting for its next scheduled scan, run
 [`gates/verify/scan-behaviour.sh`](../../gates/verify/README.md): it drives scratch changes through one
 library and asserts on these same counters.
+
+## Transcode dashboard
+
+`grafana-transcode.json` (uid `ferrofin-transcode`, default range 6 h) has
+`job` and `instance` variables and charts: jobs by state, job outcomes, queue
+depth, starts by placement and accelerator, GPU busy per pod, start latency
+heatmap, segment publish latency heatmap, failover rate by reason, takeover gap
+p95, lease lost and rejections by reason.
 
 ## Divergences — .NET metrics deliberately NOT ported (never faked)
 
