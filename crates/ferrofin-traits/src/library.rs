@@ -3733,6 +3733,12 @@ pub trait RemoteSimilarItemsProvider: Send + Sync {
     /// Whether this provider serves `item_kind`.
     fn supports(&self, item_kind: BaseItemKind) -> bool;
 
+    /// Whether the provider takes part at all. One a disabled plugin supplies
+    /// answers `false`: neither it nor what is cached of it is then used.
+    async fn is_enabled(&self) -> bool {
+        true
+    }
+
     /// How long the manager may reuse this provider's results from disk.
     /// `None` disables caching for it. Async because upstream's
     /// `CacheDuration` reads the plugin's settings each time it is asked.

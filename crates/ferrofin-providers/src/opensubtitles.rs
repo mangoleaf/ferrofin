@@ -1662,7 +1662,12 @@ fn read_as_string(body: &[u8], content_type: Option<&str>) -> Result<Option<Stri
 
 /// OpenSubtitles' hash: file size plus the little-endian 64-bit words in
 /// the first and last 64 KiB, with wrapping addition (including overlap).
-async fn movie_hash(path: &str) -> std::io::Result<Option<String>> {
+///
+/// `None` for a file under 64 KiB, which has no hash.
+///
+/// # Errors
+/// The file cannot be read.
+pub async fn movie_hash(path: &str) -> std::io::Result<Option<String>> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let mut file = tokio::fs::File::open(path).await?;
     let size = file.metadata().await?.len();

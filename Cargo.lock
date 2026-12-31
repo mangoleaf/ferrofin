@@ -1518,6 +1518,7 @@ dependencies = [
  "futures-util",
  "icu_collator",
  "image",
+ "indexmap 2.14.2",
  "libc",
  "lofty",
  "notify",
@@ -1985,6 +1986,7 @@ name = "ferrofin-wasm"
 version = "0.4.1"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "crc32fast",
  "ferrofin-common",

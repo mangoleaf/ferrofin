@@ -25,6 +25,7 @@ pub mod access;
 pub mod bindings;
 pub mod capabilities;
 pub mod contract;
+mod media_sources;
 mod page_access;
 mod people;
 pub mod runtime;
@@ -377,6 +378,8 @@ pub struct LoadedPlugin {
     image_types: Vec<ImageType>,
     /// Whether it answers the Identify dialog (the `identify` world).
     searches: bool,
+    /// Which optional sources it is.
+    sources: contract::Sources,
     /// The `.wasm` file the plugin was loaded from, under whatever name it was
     /// dropped in as; uninstalling the plugin deletes it.
     pub artifact: std::path::PathBuf,
@@ -604,7 +607,7 @@ impl WasmPluginHost {
                 let taken = plugins.iter().any(|p| {
                     p.provider_info
                         .as_ref()
-                        .is_some_and(|i| i.name.eq_ignore_ascii_case(&info.name))
+                        .is_some_and(|i| provider_key(&i.name) == provider_key(&info.name))
                 });
                 let violation = provider_name_violation(&info.name)
                     .or_else(|| taken.then(|| "is already taken".to_owned()));
@@ -694,6 +697,47 @@ impl WasmPluginHost {
             .collect()
     }
 
+    /// The plugins that find subtitles, as the subtitle manager's providers.
+    /// Inert under the same conditions as
+    /// [`metadata_providers`](Self::metadata_providers), as the next two are.
+    #[must_use]
+    pub fn subtitle_providers(&self) -> Vec<Arc<dyn ferrofin_traits::subtitles::SubtitleProvider>> {
+        self.sources(|sources| sources.subtitles)
+            .map(|source| Arc::new(source) as Arc<_>)
+            .collect()
+    }
+
+    /// The plugins that find lyrics, as the lyrics manager's providers.
+    #[must_use]
+    pub fn lyric_providers(&self) -> Vec<Arc<dyn ferrofin_traits::stubs::LyricProvider>> {
+        self.sources(|sources| sources.lyrics)
+            .map(|source| Arc::new(source) as Arc<_>)
+            .collect()
+    }
+
+    /// The plugins that name similar titles, as the similar-items manager's
+    /// providers.
+    #[must_use]
+    pub fn similar_providers(
+        &self,
+    ) -> Vec<Arc<dyn ferrofin_traits::library::RemoteSimilarItemsProvider>> {
+        self.sources(|sources| sources.similar)
+            .map(|source| Arc::new(media_sources::SimilarSource::new(source)) as Arc<_>)
+            .collect()
+    }
+
+    /// The plugins that are the source `offers` tells, under the name of their
+    /// `provider-info`: one without it is listed nowhere, so it is none.
+    fn sources(
+        &self,
+        offers: fn(&contract::Sources) -> bool,
+    ) -> impl Iterator<Item = WasmMetadataProvider> {
+        self.plugins
+            .iter()
+            .filter(move |plugin| plugin.provider_info.is_some() && offers(&plugin.sources))
+            .map(|plugin| self.provider(plugin))
+    }
+
     fn provider(&self, plugin: &Arc<LoadedPlugin>) -> WasmMetadataProvider {
         WasmMetadataProvider {
             plugin: Arc::clone(plugin),
@@ -704,6 +748,7 @@ impl WasmPluginHost {
             image_download_timeout: std::time::Duration::from_secs(u64::from(
                 self.settings.image_timeout_secs,
             )),
+            content_cap: self.settings.write_content_mb as usize * 1024 * 1024,
         }
     }
 
@@ -993,6 +1038,13 @@ fn display_name_violation(name: &str) -> Option<String> {
     None
 }
 
+/// What a provider is known by where its name is not shown: the ids of its
+/// subtitles and lyrics and the folder of its cached similar items are made of
+/// the name in lower case, the folder without what no folder can be called.
+fn provider_key(name: &str) -> String {
+    ferrofin_util::path_helper::get_valid_filename(&name.to_lowercase())
+}
+
 /// Why a (trimmed) declared provider name is unacceptable regardless of
 /// what else is loaded: unnameable, oversized, or impersonating a built-in
 /// fetcher. `None` = acceptable. The "already taken by another plugin" half
@@ -1006,7 +1058,7 @@ fn provider_name_violation(name: &str) -> Option<String> {
     }
     if ferrofin_providers::library_options::fetcher_names::ALL
         .iter()
-        .any(|r| r.eq_ignore_ascii_case(name))
+        .any(|r| provider_key(r) == provider_key(name))
     {
         return Some("collides with a built-in fetcher".to_owned());
     }
@@ -1024,6 +1076,7 @@ struct Interrogated {
     scan_targets: Vec<String>,
     provider_info: Option<bindings::types::ProviderDescriptor>,
     searches: bool,
+    sources: contract::Sources,
     declared_egress: Vec<String>,
     access: access::Groups,
     page_rules: page_access::PageRules,
@@ -1094,6 +1147,7 @@ fn interrogate(
         scan_targets,
         provider_info,
         searches: guest.remote_search(store)?.is_some(),
+        sources: guest.sources(store)?,
         declared_egress: guest.call_declared_egress(store)?,
         access,
         page_rules,
@@ -1300,6 +1354,7 @@ fn load_one(
         scan_targets,
         provider_info,
         searches,
+        sources,
         declared_egress,
         access,
         page_rules,
@@ -1362,6 +1417,7 @@ fn load_one(
         provider_info,
         image_types,
         searches,
+        sources,
         artifact: path.to_path_buf(),
         state_path,
         egress,
@@ -1804,6 +1860,9 @@ struct WasmMetadataProvider {
     image_download_cap: usize,
     /// Operator bound on one artwork GET (`FERROFIN_WASM_IMAGE_TIMEOUT_SECS`).
     image_download_timeout: std::time::Duration,
+    /// Operator cap on one subtitle or lyrics file, in bytes
+    /// (`FERROFIN_WASM_WRITE_CONTENT_MB`).
+    content_cap: usize,
 }
 
 /// How long a [`WasmMetadataProvider`] trusts its (enabled, config)
@@ -1990,6 +2049,19 @@ impl WasmMetadataProvider {
             (enabled, config)
         };
         Ok(enabled.then_some(config))
+    }
+
+    /// Whether the plugin takes part: it is enabled, as far as that can be told.
+    async fn takes_part(&self) -> bool {
+        matches!(self.gate().await, Ok(Some(_)))
+    }
+
+    /// Whether items of `kind` are among those it is a provider for.
+    fn serves(&self, kind: ferrofin_model::data::BaseItemKind) -> bool {
+        self.plugin.provider_info.as_ref().is_some_and(|info| {
+            let kind = format!("{kind:?}");
+            info.supported_kinds.contains(&kind)
+        })
     }
 
     /// Logs that a value of the guest's answer cannot be used: a warning the
@@ -2334,10 +2406,7 @@ impl ferrofin_providers::RemoteSearchProvider for WasmMetadataProvider {
     }
 
     fn supports(&self, item_kind: ferrofin_model::data::BaseItemKind) -> bool {
-        self.plugin.provider_info.as_ref().is_some_and(|info| {
-            let kind = format!("{item_kind:?}");
-            info.supported_kinds.contains(&kind)
-        })
+        self.serves(item_kind)
     }
 
     /// The plugin reads the library in this call as in the background, for
@@ -2973,6 +3042,9 @@ impl WasmPluginHost {
                     name: info.name.clone(),
                     kinds: info.supported_kinds.clone(),
                     image_types: p.image_types.clone(),
+                    subtitles: p.sources.subtitles,
+                    lyrics: p.sources.lyrics,
+                    similar: p.sources.similar,
                 })
             })
             .collect()
@@ -3312,6 +3384,17 @@ mod tests {
                 .unwrap()
                 .contains("built-in fetcher")
         );
+        // An id a search gives out finds its provider by this name.
+        for source in [
+            "open subtitles",
+            "LrcLib Lyrics",
+            "ListenBrainz",
+            "Local Genre/Tag",
+            // As its folder is called.
+            "Local Genre Tag",
+        ] {
+            assert!(provider_name_violation(source).is_some(), "{source}");
+        }
         assert!(
             provider_name_violation(&"x".repeat(PROVIDER_NAME_MAX + 1))
                 .unwrap()

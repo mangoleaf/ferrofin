@@ -19,6 +19,7 @@ use std::sync::Arc;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::entities::ImageType;
 use ferrofin_traits::events::EventManager;
+use ferrofin_traits::library::SimilarItemsQuery;
 use ferrofin_traits::plugins::{PluginManager, PluginRequestHandler as _};
 use ferrofin_wasm::capabilities::Collaborators;
 use ferrofin_wasm::{WasmPluginHost, WasmSettings};
@@ -80,6 +81,31 @@ async fn get(
     let reply = dispatcher.handle(host.plugins()[0].descriptor.id, request);
     let reply = reply.await.unwrap().expect("known plugin");
     (reply.status, String::from_utf8(reply.body).unwrap())
+}
+
+/// A search by hand for a movie's subtitles in `language`.
+fn subtitle_request(language: &str) -> ferrofin_traits::subtitles::SubtitleSearchRequest {
+    ferrofin_traits::subtitles::SubtitleSearchRequest {
+        item_id: uuid::Uuid::from_u128(0xB0B),
+        language: language.to_owned(),
+        two_letter_iso_language_name: None,
+        is_perfect_match: None,
+        is_automated: false,
+        search_all_providers: None,
+        content_type: ferrofin_traits::subtitles::SubtitleMediaType::Movie,
+        name: None,
+        series_name: None,
+        production_year: None,
+        parent_index_number: None,
+        index_number: None,
+        index_number_end: None,
+        provider_ids: std::collections::HashMap::new(),
+        runtime_ticks: None,
+        media_path: None,
+        imdb_id: None,
+        disabled_subtitle_fetchers: Vec::new(),
+        subtitle_fetcher_order: Vec::new(),
+    }
 }
 
 /// Builds the example guest and returns the component artifact path, or
@@ -367,6 +393,74 @@ async fn real_guest_loads_runs_and_reports_rss() {
     );
     assert_eq!(found[0].provider_ids.as_ref().unwrap()["HelloDb"], "bbb-1");
 
+    // ── The optional `subtitles`, `lyrics` and `similar` worlds ─────────
+    let subtitles = host.subtitle_providers();
+    assert_eq!(subtitles.len(), 1);
+    let found = subtitles[0]
+        .search(&ferrofin_traits::subtitles::SubtitleSearchRequest {
+            name: Some("Big Buck Bunny".to_owned()),
+            media_path: Some("/movies/Big Buck Bunny/bbb.mkv".to_owned()),
+            ..subtitle_request("ger")
+        })
+        .await
+        .expect("the search succeeds");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].provider_name.as_deref(), Some("HelloDb"));
+    assert_eq!(found[0].comment.as_deref(), Some("For bbb.mkv"));
+    let file = subtitles[0]
+        .get_subtitles(found[0].id.as_deref().expect("an id"))
+        .await
+        .expect("the download succeeds");
+    assert_eq!(
+        (file.language.as_str(), file.format.as_str()),
+        ("ger", "srt")
+    );
+    assert!(String::from_utf8_lossy(&file.content).contains("Hello from a plugin"));
+
+    let lyrics = host.lyric_providers();
+    assert_eq!(lyrics.len(), 1);
+    let found = lyrics[0]
+        .search(&ferrofin_model::lyrics::LyricSearchRequest {
+            song_name: Some("Bunny Song".to_owned()),
+            artist_names: Some(vec!["The Rabbits".to_owned()]),
+            ..Default::default()
+        })
+        .await
+        .expect("the search succeeds");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].metadata.artist.as_deref(), Some("The Rabbits"));
+    let song = lyrics[0]
+        .get_lyrics(&found[0].id)
+        .await
+        .expect("the download succeeds")
+        .expect("the song it found");
+    assert_eq!(
+        (song.format, song.text),
+        ("lrc".to_owned(), found[0].lyrics.text.clone())
+    );
+
+    let similar = host.similar_providers();
+    assert_eq!(similar.len(), 1);
+    let seed = common::item_row(
+        uuid::Uuid::from_u128(0xB0B),
+        "Big Buck Bunny",
+        ferrofin_model::data::BaseItemKind::Movie,
+    );
+    let page = similar[0]
+        .similar_items_page(
+            &seed,
+            &std::collections::HashMap::new(),
+            &SimilarItemsQuery::default(),
+            1,
+        )
+        .await;
+    let titles: Vec<_> = page
+        .references
+        .iter()
+        .map(|title| (title.provider_name.as_str(), title.provider_id.as_str()))
+        .collect();
+    assert_eq!(titles, [("Tmdb", "45745"), ("Tmdb", "133701")]);
+
     // ── E3: the metadata-lookup export through the scanner's seam ──────
     let providers = host.metadata_providers();
     assert_eq!(providers.len(), 1);
@@ -641,11 +735,63 @@ async fn a_real_guest_reads_every_field_of_an_item() {
     assert_eq!(status, 404);
 }
 
+/// A similar-items manager that asks the plugin's own `similar` world before it
+/// answers, as the server's does where the plugin is ticked, and counts the
+/// times that took as long as a page waits.
+struct AsksThePluginFirst {
+    plugin: Arc<dyn ferrofin_traits::library::RemoteSimilarItemsProvider>,
+    waited: Arc<std::sync::atomic::AtomicUsize>,
+    inner: ferrofin_core::FerrofinSimilarItemsManager,
+}
+
+#[async_trait::async_trait]
+#[allow(clippy::unimplemented)]
+impl ferrofin_traits::library::SimilarItemsManager for AsksThePluginFirst {
+    async fn get_similar_items(
+        &self,
+        item_id: uuid::Uuid,
+        exclude_artist_ids: &[uuid::Uuid],
+        user_id: Option<uuid::Uuid>,
+        dto_options: &ferrofin_traits::options::DtoOptions,
+        limit: Option<i32>,
+    ) -> Result<Option<Vec<BaseItemEntity>>, ferrofin_traits::error::ServiceError> {
+        let seed = common::item_row(item_id, "", ferrofin_model::data::BaseItemKind::Movie);
+        let (ids, query) = (
+            std::collections::HashMap::new(),
+            SimilarItemsQuery::default(),
+        );
+        let started = std::time::Instant::now();
+        self.plugin.similar_items_page(&seed, &ids, &query, 1).await;
+        if started.elapsed() >= std::time::Duration::from_secs(2) {
+            self.waited
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.inner
+            .get_similar_items(item_id, exclude_artist_ids, user_id, dto_options, limit)
+            .await
+    }
+
+    async fn get_movie_recommendations(
+        &self,
+        _user_id: Option<uuid::Uuid>,
+        _parent_id: uuid::Uuid,
+        _category_limit: i32,
+        _item_limit: i32,
+        _dto_options: &ferrofin_traits::options::DtoOptions,
+    ) -> Result<
+        Vec<ferrofin_traits::library::SimilarItemsRecommendation>,
+        ferrofin_traits::error::ServiceError,
+    > {
+        unimplemented!("stub")
+    }
+}
+
 /// A page of the reference plugin shows what surrounds a film: its segments,
 /// lyrics and poster, the collection and playlist it is in, what is similar and
 /// the libraries. A film above the user's limit is missing from each list and
 /// its total, a stranger's playlist is in none, and an administrator's key finds
-/// the film but not the playlist.
+/// the film but not the playlist. While the plugin asks what is similar, it is
+/// not asked itself: it would wait for its own answer.
 #[tokio::test(flavor = "multi_thread")]
 // One film with everything around it: splitting it would build it twice.
 #[allow(clippy::too_many_lines)]
@@ -762,15 +908,20 @@ async fn a_real_guest_reads_what_surrounds_an_item() {
         db.clone(),
         Arc::new(ferrofin_core::ItemTypeLookup::new()),
     );
+    let waited = Arc::default();
     host.set_runtime_collaborators(Collaborators {
         library,
         users,
         lyrics: Arc::new(lyrics),
         linked_children: Arc::new(links),
-        similar_items: Arc::new(ferrofin_core::FerrofinSimilarItemsManager::new(
-            db,
-            Arc::new(repository.with_root_ids(roots)),
-        )),
+        similar_items: Arc::new(AsksThePluginFirst {
+            plugin: host.similar_providers().remove(0),
+            waited: Arc::clone(&waited),
+            inner: ferrofin_core::FerrofinSimilarItemsManager::new(
+                db,
+                Arc::new(repository.with_root_ids(roots)),
+            ),
+        }),
         images: common::image_processor(&pictures.path().join("cache")),
         ..common::armed(tokio::runtime::Handle::current())
     });
@@ -800,6 +951,7 @@ async fn a_real_guest_reads_what_surrounds_an_item() {
             && !text.contains("Private"),
         "{text}"
     );
+    assert_eq!(waited.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 /// A page of the reference plugin tells an administrator's key who is on the

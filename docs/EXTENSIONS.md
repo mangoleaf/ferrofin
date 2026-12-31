@@ -844,6 +844,41 @@ does (`wit_bindgen::generate!` then needs `generate_all`).
   searches, and asks its plugins then too. Here a plugin answers as in the background, for no user,
   so what it says is not held to what that user may see.
 
+<a id="media-sources"></a>
+**Subtitles, lyrics and similar titles** (contract 0.6.0). A named plugin can also be a source of each of
+these, with three more optional worlds that it includes as it includes `identify`: `subtitles`
+(`subtitle-search`, `subtitle-download`), `lyrics` (`lyric-search`, `lyric-download`) and `similar`
+(`similar-lookup`). It shows under the name in `provider-info`. A `similar` source is asked for the kinds in
+`supported-kinds` only, and declaring them also lists the plugin among the metadata downloaders for those
+kinds; a plugin that is only a source of subtitles or lyrics leaves them empty.
+
+- **Where it is asked.** For subtitles: the subtitle search of a movie or an episode, and the downloads of
+  missing ones, in a scan and by the *Download missing subtitles* task. For lyrics: the lyrics search of a
+  track, and the *Download missing lyrics* task. For similar titles: an item's *More like this*, for the
+  kinds in `supported-kinds`.
+- **Each library decides** which sources its missing subtitles and lyrics are downloaded from, and which
+  name similar titles. Its settings list the plugin among the subtitle downloaders, the lyric providers and
+  the similarity providers, behind the built-in one, to turn off or to move. As in Jellyfin, a new subtitle
+  or lyrics source is on in every library until it is unticked, a similarity provider is off until it is
+  ticked, and a search by hand asks every source, an unticked one too. Disabling the plugin stops them all.
+- **What it is told**: the title, the year or the album and artists, the season and episode numbers, the
+  length and the external ids. For subtitles also the language, the file's name, its size and its
+  OpenSubtitles hash; for lyrics the file's name. Never the folder the file is in.
+- **What it answers**: at most 50 results a search, each with an id of its own choice (up to 512 bytes),
+  which comes back in the download. The server writes the result's provider name itself, wraps the id, and
+  leaves out a subtitle in a format it would not store. A download is held to
+  `FERROFIN_WASM_WRITE_CONTENT_MB` (default 2 MiB) and stored as an uploaded subtitle or lyrics file is; so
+  is all the lyrics text the plugin sends for one search.
+- **Similar titles are ids** (`Tmdb`, `Imdb`, …) with a score, at most 100. The server shows the items of
+  its library that have them and that the viewer may open. It keeps an answer for a week from when it first
+  shows, whoever looks, one that names nothing for a day, and does not repeat a failed lookup for 10
+  minutes. A page waits 2 seconds at most for each plugin: a later answer shows the next time, and while the
+  plugin works on one item no other page waits for it.
+- **It acts for nobody.** The one searching may be any user allowed to manage subtitles or lyrics, and the
+  page may be opened by anyone, so in these calls every function that reads an item or a user is refused,
+  whatever the plugin declares.
+- An error, a trap, a late answer or a disabled plugin leaves the other sources' results as they are.
+
 <a id="plugin-artwork"></a>
 **Artwork** rides the `remote-images` export of a **named** plugin (one with `provider-info`). The
 plugin offers image addresses, never bytes; the server picks and downloads them.
@@ -958,6 +993,11 @@ within that it reads the library without a group: for an administrator, all of i
   is asked about: in a refresh, and in every administrator's [Identify](#identify) search of its kinds,
   picked or not, with the title, year and external ids in it (the dialog starts from the item's own),
   and whenever an administrator opens the [image dialog](#plugin-artwork) of an item of its kinds.
+  A [source of subtitles, lyrics or similar titles](#media-sources) is told, without a group, which video,
+  track or item each search and each missing-subtitle or missing-lyrics download is for, with its title,
+  external ids and file name (a subtitle source the file's size and hash too). A search by hand tells it
+  even in a library where it is unticked. Where it is ticked for similar titles, it is told the title, year
+  and external ids of an item whose page somebody opens. It is not told who.
 - **Who watches what** (`now-playing`, `users`; from the library: `library-background`).
   `PlaybackStart`, `PlaybackProgress` and `PlaybackStopped` name the
   user, the device, the client, the item and the position. `SessionStarted`, `SessionEnded`
@@ -978,7 +1018,8 @@ within that it reads the library without a group: for an administrator, all of i
   the ids of an item whose [Identify](#identify) result from the plugin you pick;
   lyrics and subtitles, which the server saves as files, beside the media
   if the library says so, and its own media segments (`media-content`); its own collections
-  (`own-lists`).
+  (`own-lists`). Without a group: the subtitles and lyrics you or the download tasks take from a
+  plugin that is a [source](#media-sources) of them.
 - **Ways to pass it on.** These need no group. `http-fetch` sends a request on the plugin's behalf (destination
   logged, body bounded), and the server fetches the cast photos and the artwork a plugin names, by
   addresses the plugin chose. The poster of an [Identify](#identify) result and the images it lists in the
