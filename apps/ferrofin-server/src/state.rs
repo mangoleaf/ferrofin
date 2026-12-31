@@ -3011,6 +3011,19 @@ pub async fn build_app_state(
             trigger = "startup"
         ),
     )));
+    // Refresh this pod's session-socket ownership well within its 60 s TTL.
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        Arc::clone(&sessions_impl).run_session_heartbeat(
+            ferrofin_core::session_manager::SESSION_HEARTBEAT_PERIOD,
+            std::future::pending::<()>(),
+        ),
+        tracing::info_span!(
+            parent: None,
+            "session_heartbeat",
+            task = "session_heartbeat",
+            trigger = "startup"
+        ),
+    )));
     // Each playing session's position between its client's reports (C#
     // `SessionInfo.StartAutomaticProgress`), for this host's lifetime.
     background.push(tokio::spawn(tracing::Instrument::instrument(

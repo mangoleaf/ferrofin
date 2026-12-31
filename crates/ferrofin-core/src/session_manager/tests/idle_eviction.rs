@@ -176,12 +176,7 @@ async fn a_session_active_again_during_the_sweep_is_kept() {
         Arc::new(move |_: &str| {
             let mgr = Arc::clone(&callback_manager);
             Box::pin(async move {
-                mgr.with_sessions_mut(None, |sessions| {
-                    for session in sessions.values_mut() {
-                        session.last_activity_date = tick;
-                    }
-                })
-                .await;
+                super::backdate_all_activity(&mgr, tick).await;
                 Ok::<(), ServiceError>(())
             }) as EventFuture
         }),

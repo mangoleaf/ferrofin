@@ -245,6 +245,19 @@ pub trait SessionManager: Send + Sync {
         self.report_session_ended(session_id).await
     }
 
+    /// A live WebSocket opened for `session_id`; on PostgreSQL the manager
+    /// counts it and claims the session's socket ownership. The default is a
+    /// no-op for lightweight test doubles.
+    async fn session_socket_opened(&self, _session_id: &str) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    /// A live WebSocket for `session_id` closed; on PostgreSQL the manager
+    /// releases one socket and clears ownership on the last one.
+    async fn session_socket_closed(&self, _session_id: &str) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
     /// Sends a general command to a controlled session.
     async fn send_general_command(
         &self,

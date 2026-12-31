@@ -530,6 +530,7 @@ fn register_sink(
 /// ends, which drops it from the session pool (upstream `_activeConnections`,
 /// which is why a closed browser tab stops appearing in `GET /Sessions`) and
 /// emits `SessionEnded`. Returns whether the session was ended.
+#[cfg(test)]
 async fn end_session_if_last_socket<F, Fut>(
     bus: &dyn ferrofin_traits::session_bus::SessionMessageBus,
     session_id: &str,
@@ -657,7 +658,7 @@ async fn handle_socket(
     // Raised by the sink when the queue is full; the loop closes the socket.
     let overflowed = std::sync::Arc::new(tokio::sync::Notify::new());
     let (connected, session_ended) = oneshot::channel();
-    let registration = register_sink(&state, caller.as_ref().ok(), &tx, &overflowed, connected);
+    let mut registration = register_sink(&state, caller.as_ref().ok(), &tx, &overflowed, connected);
     log_connect(caller.as_ref(), registration.is_some());
     let caller = caller.ok();
 
@@ -668,6 +669,14 @@ async fn handle_socket(
         && resolve_caller(&state, &info).await.is_err()
     {
         bus.unregister(session_id, *token);
+        let _ = state.sessions.session_socket_closed(session_id).await;
+        registration = None;
+    }
+    if let Some((session_id, bus, _)) = &registration
+        && bus.is_connected(session_id)
+        && let Err(err) = state.sessions.session_socket_opened(session_id).await
+    {
+        tracing::warn!(%err, session_id, "could not record the session socket owner");
     }
     let ended = tokio::select! {
         biased;
@@ -830,10 +839,13 @@ fn log_task_subscription(inbound: Inbound, session: bool) {
 
 async fn unregister_socket(state: &AppState, registration: Option<Registration>) {
     if let Some((sid, bus, token)) = registration {
-        end_session_if_last_socket(bus.as_ref(), &sid, token, || {
-            state.sessions.close_if_needed(&sid)
-        })
-        .await;
+        let last = !bus.unregister(&sid, token);
+        if let Err(err) = state.sessions.session_socket_closed(&sid).await {
+            tracing::warn!(%err, session_id = %sid, "could not release the session socket owner");
+        }
+        if last && let Err(err) = state.sessions.close_if_needed(&sid).await {
+            tracing::debug!(session_id = %sid, %err, "session already ended");
+        }
     }
 }
 

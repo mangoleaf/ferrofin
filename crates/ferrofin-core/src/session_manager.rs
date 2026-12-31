@@ -147,6 +147,10 @@ const DEFAULT_IDLE_SESSION_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 /// until its idle window.
 const OWNER_TTL_MS: i64 = 60_000;
 
+/// How often each pod refreshes its session ownership rows. Comfortably below
+/// [`OWNER_TTL_MS`] so a live pod's ownership never lapses between beats.
+pub const SESSION_HEARTBEAT_PERIOD: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// The fields C# `SessionManager.GetItemInfo` removes from the all-fields set
 /// for the item a session shows, in its order (it removes `People` twice).
 /// `MediaStreams` comes back from the reported media source
@@ -192,6 +196,7 @@ static ITEM_INFO_DTO_OPTIONS: LazyLock<DtoOptions> = LazyLock::new(|| {
 
 /// What a start or progress report says is playing, from which the session's
 /// `NowPlayingItem` is built.
+#[derive(Clone, PartialEq, Eq)]
 #[allow(clippy::struct_field_names)] // the report's `ItemId`, `MediaSourceId`, `LiveStreamId`
 struct NowPlaying {
     item_id: Uuid,
@@ -370,6 +375,9 @@ struct SessionInfo {
     /// `_lastProgressInfo`): started over by each check-in, `None` while
     /// nothing plays or the client reported a pause.
     automatic_progress: Option<AutomaticProgress>,
+    /// Set by a request touch: the idle window to add to the database clock
+    /// when the row is written. Process-local, never stored.
+    pending_idle_window_ms: Option<i64>,
     /// The optimistic-concurrency version of the session's `FerrofinSessions`
     /// row. 0 in the in-memory table on SQLite, which has no row.
     row_version: i64,
@@ -818,92 +826,65 @@ impl FerrofinSessionManager {
         cluster_sessions::durable_sessions(&self.db)
     }
 
-    /// The database clock in milliseconds on PostgreSQL (I2), the process
-    /// clock where nothing durable compares deadlines.
-    async fn deadline_now_ms(&self) -> i64 {
-        if !self.durable_sessions() {
-            return Utc::now().timestamp_millis();
-        }
-        let Ok(mut connection) = self.db.pool().acquire().await else {
-            return Utc::now().timestamp_millis();
-        };
-        match cluster_sessions::database_now_ms(&mut connection).await {
-            Ok(now) => now,
-            Err(err) => {
-                debug!(%err, "database clock unavailable; using the process clock");
-                Utc::now().timestamp_millis()
-            }
-        }
-    }
-
     /// Runs `f` over the session pool. On PostgreSQL the pool is refreshed
     /// from `FerrofinSessions` first, so what `f` sees is a row another pod
     /// wrote, or one a previous process left, not this process's stale copy.
-    async fn with_sessions<R>(&self, f: impl FnOnce(&mut HashMap<String, SessionInfo>) -> R) -> R {
+    /// A database failure is returned, never hidden behind the local pool.
+    async fn with_sessions<R>(
+        &self,
+        f: impl FnOnce(&mut HashMap<String, SessionInfo>) -> R,
+    ) -> Result<R, ServiceError> {
         let mut sessions = self.sessions.lock().await;
         if !self.durable_sessions() {
-            return f(&mut sessions);
+            return Ok(f(&mut sessions));
         }
-        let Ok(mut connection) = self.db.pool().acquire().await else {
-            error!("session rows unavailable; answering from the local pool");
-            return f(&mut sessions);
-        };
-        if let Err(err) = Self::refresh_sessions(&mut connection, &mut sessions).await {
-            error!(%err, "error refreshing sessions; answering from the local pool");
-        }
-        f(&mut sessions)
+        let mut connection = self.db.pool().acquire().await.map_err(db_err)?;
+        Self::refresh_sessions(&mut connection, &mut sessions).await?;
+        Ok(f(&mut sessions))
     }
 
     /// Runs `f` over the session pool in one database transaction on
     /// PostgreSQL, writing the changed rows back before the commit. `user`
     /// takes the admission advisory lock first, so a count inside `f` and the
-    /// insert it admits are one decision across pods (HA-01).
+    /// insert it admits are one decision across pods (HA-01). Any database
+    /// failure is returned and the local pool is restored to its committed
+    /// state; a failed read or write never becomes a successful request.
     async fn with_sessions_mut<R>(
         &self,
         user: Option<Uuid>,
         f: impl FnOnce(&mut HashMap<String, SessionInfo>) -> R,
-    ) -> R {
+    ) -> Result<R, ServiceError> {
         let mut sessions = self.sessions.lock().await;
         if !self.durable_sessions() {
-            return f(&mut sessions);
+            return Ok(f(&mut sessions));
         }
-        let mut transaction = match self.db.begin_row_write().await {
-            Ok(transaction) => transaction,
-            Err(err) => {
-                error!(%err, "session transaction unavailable; answering from the local pool");
-                return f(&mut sessions);
-            }
-        };
+        let mut transaction = self.db.begin_row_write().await?;
         if let Some(user) = user {
             let stored = guid_to_db(user);
-            if let Err(err) = cluster_sessions::lock_admission(&mut transaction, &stored).await {
-                error!(%err, "admission lock unavailable");
-            }
+            cluster_sessions::lock_admission(&mut transaction, &stored).await?;
         }
-        let loaded = match Self::refresh_sessions(&mut transaction, &mut sessions).await {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                error!(%err, "error refreshing sessions");
-                HashMap::new()
-            }
-        };
+        let loaded = Self::refresh_sessions(&mut transaction, &mut sessions).await?;
+        let db_now = cluster_sessions::database_now_ms(&mut transaction).await?;
+        let snapshot = sessions.clone();
         let result = f(&mut sessions);
-        match Self::write_sessions(&mut transaction, &mut sessions, &loaded).await {
-            Ok(()) => {
-                if let Err(err) = transaction.commit().await {
-                    error!(%err, "error committing sessions");
+        let emptied =
+            match Self::write_sessions(&mut transaction, &mut sessions, &loaded, db_now).await {
+                Ok(emptied) => emptied,
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    *sessions = snapshot;
+                    return Err(error.into());
                 }
-            }
-            Err(err) => {
-                // Keep the rows all-or-nothing: the next refresh reloads them
-                // over the pool rather than leaving a half-written session.
-                error!(%err, "error writing sessions; rolling back");
-                if let Err(err) = transaction.rollback().await {
-                    error!(%err, "error rolling back sessions");
-                }
-            }
+            };
+        if let Err(error) = transaction.commit().await {
+            *sessions = snapshot;
+            return Err(db_err(error));
         }
-        result
+        drop(sessions);
+        if !emptied.is_empty() {
+            self.close_emptied_live_streams(emptied).await;
+        }
+        Ok(result)
     }
 
     /// Loads the live rows into the pool and returns them by id: the version
@@ -939,42 +920,98 @@ impl FerrofinSessionManager {
     }
 
     /// Writes the pool's changed sessions and deletes the rows it no longer
-    /// holds. Unchanged rows cost nothing.
+    /// holds, sorted by id so two pods updating the same rows take their locks
+    /// in the same order. Unchanged rows cost nothing. Returns the live-stream
+    /// ids that lost their last viewer.
     async fn write_sessions(
         conn: &mut ferrofin_db::sql::Conn<'_>,
         sessions: &mut HashMap<String, SessionInfo>,
         loaded: &HashMap<String, SessionRecord>,
-    ) -> Result<(), ferrofin_db::DbError> {
+        db_now: i64,
+    ) -> Result<Vec<String>, ferrofin_db::DbError> {
+        const MAX_CONFLICTS: usize = 4;
         let mut live = std::collections::HashSet::new();
-        for (key, session) in sessions.iter_mut() {
+        let mut keys: Vec<String> = sessions.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            let Some(session) = sessions.get_mut(&key) else {
+                continue;
+            };
             live.insert(session.id.clone());
-            let record = session.to_record(key);
+            let mut record = session.to_record(&key);
+            normalize_record_times(
+                &mut record,
+                loaded.get(&session.id),
+                session.pending_idle_window_ms,
+                db_now,
+            );
             match loaded.get(&session.id) {
                 None => {
                     let stored = cluster_sessions::upsert(conn, &record).await?;
-                    session.row_version = stored.row_version;
+                    session.apply_stored(&stored);
                 }
-                Some(old) if *old == record => {}
+                Some(old) if *old == record => {
+                    session.pending_idle_window_ms = None;
+                }
                 Some(old) => {
-                    if let Some(stored) =
-                        cluster_sessions::update(conn, &record, old.row_version).await?
-                    {
-                        session.row_version = stored.row_version;
-                    } else {
-                        // A concurrent writer won the row. This operation's
-                        // state is the newer intent, so it is written over the
-                        // fresh row rather than dropped.
-                        let stored = cluster_sessions::upsert(conn, &record).await?;
-                        session.row_version = stored.row_version;
+                    let mut desired = record;
+                    let mut expected = old.row_version;
+                    let mut stored = None;
+                    for _ in 0..MAX_CONFLICTS {
+                        if let Some(updated) =
+                            cluster_sessions::update(conn, &desired, expected).await?
+                        {
+                            stored = Some(updated);
+                            break;
+                        }
+                        let Some(current) = cluster_sessions::by_id_any(conn, &session.id).await?
+                        else {
+                            return Err(ferrofin_db::DbError::SessionConflict {
+                                id: session.id.clone(),
+                            });
+                        };
+                        desired = cluster_sessions::merge_change(old, &desired, &current);
+                        expected = current.row_version;
                     }
+                    let stored = stored.ok_or_else(|| ferrofin_db::DbError::SessionConflict {
+                        id: session.id.clone(),
+                    })?;
+                    session.apply_stored(&stored);
                 }
             }
         }
-        for id in loaded.keys().filter(|id| !live.contains(*id)) {
-            cluster_sessions::delete(conn, id).await?;
-            cluster_sessions::release_session_from_live_streams(conn, id).await?;
+        let mut deleted: Vec<String> = loaded
+            .keys()
+            .filter(|id| !live.contains(*id))
+            .cloned()
+            .collect();
+        deleted.sort();
+        let mut emptied = Vec::new();
+        for id in deleted {
+            cluster_sessions::delete(conn, &id).await?;
+            let mut streams =
+                cluster_sessions::release_session_from_live_streams(conn, &id).await?;
+            emptied.append(&mut streams);
         }
-        Ok(())
+        emptied.sort();
+        emptied.dedup();
+        Ok(emptied)
+    }
+
+    /// Closes each live stream whose last viewer row was removed, and drops its
+    /// local holder entry. Only a stream currently open on this pod is closed
+    /// here; the tuner's fate is still the media-source manager's.
+    async fn close_emptied_live_streams(&self, emptied: Vec<String>) {
+        for stream_id in emptied {
+            let key = stream_key(&stream_id);
+            self.active_live_stream_sessions.lock().await.remove(&key);
+            if let Some(sources) = &self.media_sources
+                && self.live_stream_is_open(&stream_id).await
+                && let Err(err) = sources.close_live_stream(&stream_id).await
+            {
+                error!(%stream_id, %err, "error closing a live stream whose last viewer left");
+            }
+        }
     }
 
     /// Attaches the session message bus, so sessions whose WebSocket registered
@@ -1059,7 +1096,7 @@ impl FerrofinSessionManager {
     /// `SessionEnded` (C# `ReportSessionEnded`, and the end of
     /// `CloseIfNeededAsync` when `socket_closed`; both end in `OnSessionEnded`,
     /// which disposes the session). An unknown id is a no-op.
-    async fn end_session(&self, session_id: &str, socket_closed: bool) {
+    async fn end_session(&self, session_id: &str, socket_closed: bool) -> Result<(), ServiceError> {
         let removed = self
             .with_sessions_mut(None, |sessions| {
                 let key = sessions
@@ -1068,7 +1105,7 @@ impl FerrofinSessionManager {
                     .map(|(k, _)| k.clone());
                 key.and_then(|k| sessions.remove(&k))
             })
-            .await;
+            .await?;
         if let Some(session) = removed {
             let payload = self.event_payload(&session, socket_closed);
             // Before the event, whose consumers are awaited: a revoked token's
@@ -1079,6 +1116,7 @@ impl FerrofinSessionManager {
             let _ = self.event_manager.publish("SessionEnded", &payload).await;
             self.raise(SessionEvent::SessionEnded);
         }
+        Ok(())
     }
 
     /// Port of `SessionManager.CheckForIdlePlayback`: every session playing
@@ -1091,7 +1129,7 @@ impl FerrofinSessionManager {
     /// own stop does.
     pub async fn check_for_idle_playback(&self, now: DateTime<Utc>) {
         let window = chrono::Duration::minutes(IDLE_PLAYBACK_MINUTES.cast_signed());
-        let idle: Vec<(String, PlaybackStopInfo)> = self
+        let idle: Vec<(String, PlaybackStopInfo)> = match self
             .with_sessions(|sessions| {
                 sessions
                     .values()
@@ -1116,7 +1154,14 @@ impl FerrofinSessionManager {
                     })
                     .collect()
             })
-            .await;
+            .await
+        {
+            Ok(idle) => idle,
+            Err(err) => {
+                warn!(%err, "cannot read sessions for the idle playback check");
+                return;
+            }
+        };
         for (session_id, stop) in idle {
             debug!(session_id, "session has gone idle while playing");
             if let Err(err) = self.on_playback_stopped(&stop).await {
@@ -1129,7 +1174,7 @@ impl FerrofinSessionManager {
     /// on something for more than `threshold_minutes` at `now` is sent a
     /// `Stop` at its position, as from itself.
     pub async fn check_for_inactive_streams(&self, threshold_minutes: i32, now: DateTime<Utc>) {
-        let inactive: Vec<(String, Uuid, Option<i64>)> = self
+        let inactive: Vec<(String, Uuid, Option<i64>)> = match self
             .with_sessions(|sessions| {
                 sessions
                     .values()
@@ -1144,7 +1189,14 @@ impl FerrofinSessionManager {
                     .map(|s| (s.id.clone(), s.user_id, s.play_state.position_ticks))
                     .collect()
             })
-            .await;
+            .await
+        {
+            Ok(inactive) => inactive,
+            Err(err) => {
+                warn!(%err, "cannot read sessions for the inactive-session check");
+                return;
+            }
+        };
         for (session_id, user_id, position_ticks) in inactive {
             debug!(
                 session_id,
@@ -1176,7 +1228,7 @@ impl FerrofinSessionManager {
                 && now - s.last_activity_date > window
                 && !self.has_live_controller(s)
         };
-        let candidates: Vec<String> = self
+        let candidates: Vec<String> = match self
             .with_sessions(|sessions| {
                 sessions
                     .iter()
@@ -1184,14 +1236,21 @@ impl FerrofinSessionManager {
                     .map(|(key, _)| key.clone())
                     .collect()
             })
-            .await;
+            .await
+        {
+            Ok(candidates) => candidates,
+            Err(err) => {
+                warn!(%err, "cannot read sessions for the idle-session sweep");
+                return;
+            }
+        };
         for key in candidates {
             // Checked again just before it ends, since ending each earlier
             // one awaits its `SessionEnded` consumers: a request or a socket
             // since the snapshot keeps the session. This narrows the race
             // with a returning client to the close itself, which only makes
             // it reconnect or its next request start the session again.
-            let Some(session_id) = self
+            let Some(session_id) = (match self
                 .with_sessions(|sessions| {
                     sessions
                         .get(&key)
@@ -1199,7 +1258,13 @@ impl FerrofinSessionManager {
                         .map(|s| s.id.clone())
                 })
                 .await
-            else {
+            {
+                Ok(session_id) => session_id,
+                Err(err) => {
+                    warn!(%err, "cannot re-read a session before ending it");
+                    continue;
+                }
+            }) else {
                 continue;
             };
             debug!(session_id, "ending an idle session with no socket");
@@ -1278,7 +1343,9 @@ impl FerrofinSessionManager {
     /// Deletes the session rows whose idle window passed, releases their
     /// live-stream pairings, and clears the owners whose heartbeat lapsed
     /// (HA-01). One bounded batch per call; the one-minute loop calls it, and
-    /// a test calls it after injecting an expiry.
+    /// a test calls it after injecting an expiry. `SessionEnded` is raised on
+    /// this pod from the expired row itself; broadcasting it to the other pods
+    /// over the session bus is Phase 3 work.
     pub async fn sweep_sessions(&self) {
         if !self.durable_sessions() {
             return;
@@ -1295,13 +1362,16 @@ impl FerrofinSessionManager {
                 }
             };
             let mut emptied = Vec::new();
-            for id in &expired {
-                match cluster_sessions::release_session_from_live_streams(&mut transaction, id)
-                    .await
+            for record in &expired {
+                match cluster_sessions::release_session_from_live_streams(
+                    &mut transaction,
+                    &record.id,
+                )
+                .await
                 {
                     Ok(mut streams) => emptied.append(&mut streams),
                     Err(err) => {
-                        debug!(%err, session_id = %id, "error releasing a dead session's live streams");
+                        debug!(%err, session_id = %record.id, "error releasing a dead session's live streams");
                     }
                 }
             }
@@ -1311,19 +1381,18 @@ impl FerrofinSessionManager {
             }
             (expired, emptied)
         };
-        for id in expired {
+        for record in expired {
             let removed = {
                 let mut sessions = self.sessions.lock().await;
                 let key = sessions
                     .iter()
-                    .find(|(_, session)| session.id == id)
+                    .find(|(_, session)| session.id == record.id)
                     .map(|(key, _)| key.clone());
                 key.and_then(|key| sessions.remove(&key))
             };
-            let Some(session) = removed else {
-                continue;
-            };
-            // The same end-of-session cleanup a closed socket runs.
+            let session = removed.unwrap_or_else(|| SessionInfo::from_record(&record));
+            // The same end-of-session cleanup a closed socket runs, even when
+            // this pod never had the expired session in its memory.
             let _ = self
                 .event_manager
                 .publish("SessionEnded", &self.event_payload(&session, true))
@@ -1331,21 +1400,33 @@ impl FerrofinSessionManager {
             self.raise(SessionEvent::SessionEnded);
         }
         if !emptied.is_empty() {
-            let mut holders = self.active_live_stream_sessions.lock().await;
-            for stream_id in emptied {
-                holders.remove(&stream_id);
-            }
+            self.close_emptied_live_streams(emptied).await;
         }
-        self.heartbeat_owned_sessions().await;
+        self.heartbeat_sessions_logged().await;
     }
 
-    /// Refreshes this pod's ownership of the sessions whose sockets it holds
-    /// and clears the owners whose heartbeat lapsed. Called by the sweep: a
-    /// session row outlives its owner, only the owner fields clear (HA-01).
-    async fn heartbeat_owned_sessions(&self) {
-        if !self.durable_sessions() {
-            return;
+    async fn heartbeat_sessions_logged(&self) {
+        if let Err(err) = self.heartbeat_sessions().await {
+            warn!(%err, "session ownership heartbeat failed");
         }
+    }
+
+    /// Refreshes ownership of every session owned by this pod, clears lapsed
+    /// owners, and reclaims rows this pod still holds a live socket for. Runs
+    /// from [`Self::run_session_heartbeat`] and the one-minute sweep.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn heartbeat_sessions(&self) -> Result<(), ServiceError> {
+        if !self.durable_sessions() {
+            return Ok(());
+        }
+        let instance_id = self.instance_id.clone();
+        let mut transaction = self.db.begin_row_write().await?;
+        cluster_sessions::heartbeat_owned(&mut transaction, &instance_id, OWNER_TTL_MS).await?;
+        cluster_sessions::expire_owners(&mut transaction).await?;
+        transaction.commit().await.map_err(db_err)?;
+
         let ids: Vec<String> = self
             .with_sessions(|sessions| {
                 sessions
@@ -1354,42 +1435,69 @@ impl FerrofinSessionManager {
                     .map(|session| session.id.clone())
                     .collect()
             })
-            .await;
-        let Ok(mut transaction) = self.db.begin_row_write().await else {
-            return;
-        };
-        let instance_id = self.instance_id.clone();
-        for id in ids {
-            match cluster_sessions::heartbeat_owner(
-                &mut transaction,
-                &id,
-                &instance_id,
-                OWNER_TTL_MS,
-            )
-            .await
-            {
-                Ok(0) => {
-                    if let Err(err) = cluster_sessions::claim_owner(
-                        &mut transaction,
-                        &id,
-                        &instance_id,
-                        OWNER_TTL_MS,
-                    )
-                    .await
-                    {
-                        debug!(%err, session_id = %id, "error claiming a session owner");
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => debug!(%err, session_id = %id, "error refreshing a session owner"),
+            .await?;
+        if !ids.is_empty() {
+            let mut transaction = self.db.begin_row_write().await?;
+            for id in ids {
+                cluster_sessions::take_over_owner(
+                    &mut transaction,
+                    &id,
+                    &instance_id,
+                    OWNER_TTL_MS,
+                )
+                .await?;
+            }
+            transaction.commit().await.map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// Runs [`Self::heartbeat_sessions`] every `every` until `shutdown`
+    /// resolves. A transient database error is logged and retried.
+    pub async fn run_session_heartbeat<F>(self: Arc<Self>, every: std::time::Duration, shutdown: F)
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let mut shutdown = std::pin::pin!(shutdown);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = &mut shutdown => return,
+                _ = ticker.tick() => self.heartbeat_sessions_logged().await,
             }
         }
-        if let Err(err) = cluster_sessions::expire_owners(&mut transaction).await {
-            debug!(%err, "error expiring session owners");
+    }
+
+    /// Registers one live socket on the session's row: claims ownership when
+    /// unowned/lapsed and increments `SocketCount`.
+    ///
+    /// # Errors
+    /// A database error.
+    async fn record_socket_opened(&self, session_id: &str) -> Result<(), ServiceError> {
+        if !self.durable_sessions() {
+            return Ok(());
         }
-        if let Err(err) = transaction.commit().await {
-            error!(%err, "error committing session owner heartbeats");
+        let mut transaction = self.db.begin_row_write().await?;
+        let instance_id = self.instance_id.clone();
+        cluster_sessions::add_socket(&mut transaction, session_id, &instance_id, OWNER_TTL_MS)
+            .await?;
+        transaction.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Releases one live socket from the session's row.
+    ///
+    /// # Errors
+    /// A database error.
+    async fn record_socket_closed(&self, session_id: &str) -> Result<(), ServiceError> {
+        if !self.durable_sessions() {
+            return Ok(());
         }
+        let mut transaction = self.db.begin_row_write().await?;
+        cluster_sessions::release_socket(&mut transaction, session_id).await?;
+        transaction.commit().await.map_err(db_err)?;
+        Ok(())
     }
 
     /// Advances the position of every playing session by a second each second
@@ -1398,14 +1506,21 @@ impl FerrofinSessionManager {
     /// composition root spawns this and aborts it when the host is torn down.
     pub async fn run_automatic_progress(self: Arc<Self>) {
         loop {
-            let next = self
+            let next = match self
                 .with_sessions(|sessions| {
                     sessions
                         .values()
                         .filter_map(|s| s.automatic_progress.as_ref().map(|p| p.due))
                         .min()
                 })
-                .await;
+                .await
+            {
+                Ok(next) => next,
+                Err(err) => {
+                    warn!(%err, "cannot read sessions for automatic progress");
+                    None
+                }
+            };
             let due = async {
                 match next {
                     Some(due) => tokio::time::sleep_until(due).await,
@@ -1425,7 +1540,7 @@ impl FerrofinSessionManager {
     /// a stop that arrives meanwhile is not undone, which upstream's timer can
     /// do.
     async fn advance_positions(&self, now: tokio::time::Instant) {
-        let payloads: Vec<String> = self
+        let payloads: Vec<String> = match self
             .with_sessions_mut(None, |sessions| {
                 let mut payloads = Vec::new();
                 let mut not_transcoding = Vec::new();
@@ -1458,7 +1573,14 @@ impl FerrofinSessionManager {
                 }
                 payloads
             })
-            .await;
+            .await
+        {
+            Ok(payloads) => payloads,
+            Err(err) => {
+                warn!(%err, "cannot save automatic progress");
+                return;
+            }
+        };
         for payload in &payloads {
             let _ = self
                 .event_manager
@@ -1497,16 +1619,12 @@ impl FerrofinSessionManager {
     /// Records session activity, creating the session on first contact
     /// (C# `LogSessionActivity` → `GetSessionInfo`/`CreateSessionInfo`).
     ///
-    /// Returns what `project` takes from the session, read while the session
-    /// lock is held, rather than a clone of the in-memory [`SessionInfo`]: this
-    /// runs on every authenticated request and every websocket token resolve.
-    /// [`Self::to_dto`] gives the wire [`SessionInfoDto`]; a caller that wants
-    /// only the session id projects just that, and builds no DTO.
-    ///
-    /// The device is read only when the request creates the session.
+    /// Returns the session as committed (with its stored id and database
+    /// timestamps), whether it was idle before this request, and whether this
+    /// request created it. The device is read only when the session is new.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_lines)] // C#'s GetSessionInfo and CreateSessionInfo under one guard
-    async fn upsert_session<T>(
+    async fn upsert_session(
         &self,
         app_name: &str,
         app_version: &str,
@@ -1514,13 +1632,13 @@ impl FerrofinSessionManager {
         device_name: &str,
         remote_endpoint: &str,
         user: Option<&UserEntity>,
-        project: impl FnOnce(&Self, &SessionInfo) -> T + Send,
-    ) -> Result<T, ServiceError> {
+    ) -> Result<(SessionInfo, bool, bool), ServiceError> {
         if device_id.is_empty() {
             return Err(ServiceError::invalid_input("deviceId is required"));
         }
 
         let now = Utc::now();
+        let process_now_ms = now.timestamp_millis();
         let user_id = match user {
             // C# `SessionInfo.UserId` is `Guid.Empty` when no user is signed in.
             None => Uuid::nil(),
@@ -1536,22 +1654,15 @@ impl FerrofinSessionManager {
         } else {
             device_name
         };
-
         let durable = self.durable_sessions();
-        let deadline_now = self.deadline_now_ms().await;
         let idle_window_ms = self
             .idle_session_window_ms
             .load(std::sync::atomic::Ordering::Relaxed);
-        let owner_instance = self.instance_id.clone();
         let user_name_value = user.map(|u| u.username.clone());
-        let mut project = Some(project);
-        // `touch` records one request on a session and projects the caller's
-        // value out of it. It runs at most once per call.
-        let mut touch = |session: &mut SessionInfo, is_new: bool| {
-            // `LogSessionActivity` raises `SessionActivity` when the session had
-            // been idle past the interval. `CreateSessionInfo` leaves a new
-            // session's `LastActivityDate` at `DateTime.MinValue`, so a new one
-            // raises it too.
+        // `touch` records one request on a session. Timestamps here are only
+        // markers relative to `process_now_ms`; the row write replaces them
+        // with the database clock.
+        let touch = |session: &mut SessionInfo, is_new: bool| {
             let was_idle = is_new || now - session.last_activity_date > SESSION_ACTIVITY_INTERVAL;
             session.user_id = user_id;
             session.user_name.clone_from(&user_name_value);
@@ -1562,134 +1673,149 @@ impl FerrofinSessionManager {
             session.client = Some(app_name.to_owned());
             session.application_version = Some(app_version.to_owned());
             session.last_activity_date = now;
-            // The idle window and the owner heartbeat are deadlines: written
-            // from the database clock so every pod agrees (I2, HA-15).
-            session.expires_at_ms = deadline_now + idle_window_ms;
-            session.heartbeat_at_ms = deadline_now;
-            if self.has_live_controller(session) {
-                session.owner_instance_id = Some(owner_instance.clone());
-                session.owner_expires_at_ms = deadline_now + OWNER_TTL_MS;
-            }
+            session.expires_at_ms = process_now_ms + idle_window_ms;
+            session.heartbeat_at_ms = process_now_ms;
+            session.pending_idle_window_ms = Some(idle_window_ms);
             if !session.has_custom_device_name || session.device_name.is_none() {
                 session.device_name = Some(reported_device_name.to_owned());
             }
             if user.is_none() {
                 session.additional_users.clear();
             }
-            let projected = project.take().expect("touch runs once")(self, session);
-            let started_payload = is_new.then(|| self.event_payload(session, false));
-            (projected, was_idle, started_payload)
+            was_idle
         };
 
-        // Fast path: the session already exists (in the pool, or as a row).
-        let existing = Box::pin(self.with_sessions_mut(None, |sessions| {
-            sessions.get_mut(&key).map(|session| {
-                let (projected, was_idle, _) = touch(session, false);
-                (projected, was_idle)
-            })
-        }))
-        .await;
-        let (projected, was_idle, started_payload) = if let Some((projected, was_idle)) = existing {
-            (projected, was_idle, None)
+        // Fast path: the session exists in the rows (or the local pool). If it
+        // vanishes between the read and the transaction, fall through to the
+        // first-contact branch, which re-checks inside its own transaction.
+        let known_locally = {
+            let sessions = self.sessions.lock().await;
+            sessions.contains_key(&key)
+        };
+        let exists = if known_locally {
+            true
         } else {
-            // First contact. The device is read only now, and without the
-            // guard, so a request on a known session reads nothing from it.
-
-            // The custom device name, if the device has one persisted.
-            let custom_name = self
-                .device_manager
-                .get_device_options(device_id)
+            self.with_sessions(|sessions| sessions.contains_key(&key))
                 .await?
-                .and_then(|o| o.custom_name);
-
-            // A newly created session inherits the device's last reported
-            // capabilities (C# `OnSessionStarted` -> `ReportCapabilities(info,
-            // caps, saveCapabilities: false)`). That is what makes the device
-            // manager's capabilities map load-bearing: a session recreated
-            // after its socket closed still advertises
-            // `SupportsRemoteControl`, so the client does not vanish from the
-            // cast menu until it re-posts `/Sessions/Capabilities/Full`.
-            let device_capabilities = self
-                .device_manager
-                .get_capabilities(Some(device_id))
-                .await?;
-
-            // SQLite's in-process gate is already held by the authenticate
-            // path that called this; PostgreSQL takes the per-user advisory
-            // lock in the insert transaction instead.
-            let admission_user = user
-                .filter(|u| durable && u.max_active_sessions >= 1)
-                .map(|_| user_id);
-
-            // A concurrent first request may have created the session while
-            // the device was read: the first insert wins, as with C#'s
-            // `GetOrAdd`, and only that request starts the session.
-            let outcome = Box::pin(self.with_sessions_mut(admission_user, |sessions| {
-                if let Some(session) = sessions.get_mut(&key) {
-                    return Ok(touch(session, false));
-                }
-                if let Some(user) = user
-                    && admission_user.is_some()
-                {
-                    let active = sessions.values().filter(|s| s.user_id == user_id).count();
-                    if i64::try_from(active).unwrap_or(i64::MAX) >= user.max_active_sessions {
-                        warn!(
-                            username = %user.username,
-                            user_id = %user.id,
-                            reason = "max_sessions",
-                            "login failed"
-                        );
-                        return Err(ServiceError::Forbidden(
-                            "user is at their maximum number of sessions".to_owned(),
-                        ));
-                    }
-                }
-                let (device_name, has_custom) = match custom_name {
-                    Some(name) if !name.is_empty() => (name, true),
-                    _ => (reported_device_name.to_owned(), false),
-                };
-                let mut session = SessionInfo {
-                    id: Self::session_id_for_key(&first_seen_key),
-                    user_id,
-                    user_name: user_name_value.clone(),
-                    client: Some(app_name.to_owned()),
-                    device_id: device_id.to_owned(),
-                    device_name: Some(device_name),
-                    application_version: Some(app_version.to_owned()),
-                    remote_end_point: Some(remote_endpoint.to_owned()),
-                    server_id: Some(self.server_id.clone()),
-                    has_custom_device_name: has_custom,
-                    last_activity_date: now,
-                    last_playback_check_in: ferrofin_model::json::datetime::dotnet_min(),
-                    last_playback_check_in_position_ticks: None,
-                    last_paused_date: None,
-                    now_playing_item_id: None,
-                    now_playing_item: None,
-                    play_state: PlayerStateInfo::default(),
-                    playlist_item_id: None,
-                    now_playing_queue: Vec::new(),
-                    now_viewing_item: None,
-                    user_primary_image_tag: None,
-                    additional_users: Vec::new(),
-                    capabilities: device_capabilities,
-                    transcoding_info: None,
-                    automatic_progress: None,
-                    row_version: 0,
-                    owner_instance_id: None,
-                    owner_expires_at_ms: 0,
-                    socket_count: 0,
-                    expires_at_ms: 0,
-                    heartbeat_at_ms: 0,
-                };
-                let touched = touch(&mut session, true);
-                sessions.insert(key.clone(), session);
-                Ok(touched)
-            }))
-            .await;
-            outcome?
         };
+        if exists {
+            let touched = self
+                .with_sessions_mut(None, |sessions| {
+                    sessions.get_mut(&key).map(|session| {
+                        let was_idle = touch(session, false);
+                        (was_idle, false)
+                    })
+                })
+                .await?;
+            if let Some((was_idle, is_new)) = touched {
+                let session = {
+                    let sessions = self.sessions.lock().await;
+                    sessions.get(&key).cloned()
+                }
+                .ok_or_else(|| ServiceError::not_found(format!("session {key}")))?;
+                if let Some(user) = user {
+                    self.stamp_user_activity(user, user_id, now).await?;
+                }
+                if was_idle {
+                    self.raise(SessionEvent::SessionActivity);
+                }
+                return Ok((session, was_idle, is_new));
+            }
+        }
 
-        if let Some(payload) = started_payload {
+        // First contact. The device is read only now, and without the guard,
+        // so a request on a known session reads nothing from it.
+        let custom_name = self
+            .device_manager
+            .get_device_options(device_id)
+            .await?
+            .and_then(|o| o.custom_name);
+        let device_capabilities = self
+            .device_manager
+            .get_capabilities(Some(device_id))
+            .await?;
+
+        // SQLite's in-process gate is already held by the authenticate path
+        // that called this; PostgreSQL takes the per-user advisory lock in the
+        // insert transaction instead.
+        let admission_user = user
+            .filter(|u| durable && u.max_active_sessions >= 1)
+            .map(|_| user_id);
+        let outcome = self
+            .with_sessions_mut(
+                admission_user,
+                |sessions| -> Result<(bool, bool), ServiceError> {
+                    if let Some(session) = sessions.get_mut(&key) {
+                        return Ok((touch(session, false), false));
+                    }
+                    if let Some(user) = user
+                        && admission_user.is_some()
+                    {
+                        let active = sessions.values().filter(|s| s.user_id == user_id).count();
+                        if i64::try_from(active).unwrap_or(i64::MAX) >= user.max_active_sessions {
+                            warn!(
+                                username = %user.username,
+                                user_id = %user.id,
+                                reason = "max_sessions",
+                                "login failed"
+                            );
+                            return Err(ServiceError::Forbidden(
+                                "user is at their maximum number of sessions".to_owned(),
+                            ));
+                        }
+                    }
+                    let (device_name, has_custom) = match custom_name {
+                        Some(name) if !name.is_empty() => (name, true),
+                        _ => (reported_device_name.to_owned(), false),
+                    };
+                    let mut session = SessionInfo {
+                        id: Self::session_id_for_key(&first_seen_key),
+                        user_id,
+                        user_name: user_name_value.clone(),
+                        client: Some(app_name.to_owned()),
+                        device_id: device_id.to_owned(),
+                        device_name: Some(device_name),
+                        application_version: Some(app_version.to_owned()),
+                        remote_end_point: Some(remote_endpoint.to_owned()),
+                        server_id: Some(self.server_id.clone()),
+                        has_custom_device_name: has_custom,
+                        last_activity_date: now,
+                        last_playback_check_in: ferrofin_model::json::datetime::dotnet_min(),
+                        last_playback_check_in_position_ticks: None,
+                        last_paused_date: None,
+                        now_playing_item_id: None,
+                        now_playing_item: None,
+                        play_state: PlayerStateInfo::default(),
+                        playlist_item_id: None,
+                        now_playing_queue: Vec::new(),
+                        now_viewing_item: None,
+                        user_primary_image_tag: None,
+                        additional_users: Vec::new(),
+                        capabilities: device_capabilities.clone(),
+                        transcoding_info: None,
+                        automatic_progress: None,
+                        pending_idle_window_ms: None,
+                        row_version: 0,
+                        owner_instance_id: None,
+                        owner_expires_at_ms: 0,
+                        socket_count: 0,
+                        expires_at_ms: 0,
+                        heartbeat_at_ms: 0,
+                    };
+                    let was_idle = touch(&mut session, true);
+                    sessions.insert(key.clone(), session);
+                    Ok((was_idle, true))
+                },
+            )
+            .await??;
+        let (was_idle, is_new) = outcome;
+        let session = {
+            let sessions = self.sessions.lock().await;
+            sessions.get(&key).cloned()
+        }
+        .ok_or_else(|| ServiceError::not_found(format!("session {key}")))?;
+        if is_new {
+            let payload = self.event_payload(&session, false);
             // C# `OnSessionStarted` publishes `SessionStarted`; consumers are
             // registered on the injected event manager.
             let _ = self.event_manager.publish("SessionStarted", &payload).await;
@@ -1705,7 +1831,7 @@ impl FerrofinSessionManager {
             self.raise(SessionEvent::SessionActivity);
         }
 
-        Ok(projected)
+        Ok((session, was_idle, is_new))
     }
 
     /// `LogSessionActivity`'s user stamp (`SessionManager.cs:262-275`): when
@@ -1768,7 +1894,7 @@ impl FerrofinSessionManager {
                 .cloned()
                 .ok_or_else(|| ServiceError::not_found(format!("session {session_id}")))
         })
-        .await
+        .await?
     }
 
     /// Looks up a live session by its **session id**, copying out what a
@@ -1781,7 +1907,7 @@ impl FerrofinSessionManager {
                 .map(PlaybackSession::of)
                 .ok_or_else(|| ServiceError::not_found(format!("session {session_id}")))
         })
-        .await
+        .await?
     }
 
     /// Resolves the primary + additional users of a session (C# `GetUsers`).
@@ -1806,7 +1932,7 @@ impl FerrofinSessionManager {
 
     /// The users, primary and additional, of every session [`Self::broadcast`]
     /// can deliver to: one with a registered bus sink.
-    async fn receiving_user_ids(&self) -> Vec<Uuid> {
+    async fn receiving_user_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
         self.with_sessions(|sessions| {
             let mut ids = Vec::new();
             for session in sessions.values().filter(|s| self.has_live_controller(s)) {
@@ -1858,7 +1984,7 @@ impl FerrofinSessionManager {
                     .map(|s| s.id.clone())
                     .collect()
             })
-            .await;
+            .await?;
         if targets.is_empty() {
             // Nobody can receive it — don't pay to build a message that would be
             // dropped (Jellyfin's `SendMessageToUserSessions(…, Func<T> dataFn,
@@ -2545,16 +2671,17 @@ impl SessionManager for FerrofinSessionManager {
         remote_endpoint: &str,
         user: Option<&UserEntity>,
     ) -> Result<SessionInfoDto, ServiceError> {
-        self.upsert_session(
-            app_name,
-            app_version,
-            device_id,
-            device_name,
-            remote_endpoint,
-            user,
-            Self::to_dto,
-        )
-        .await
+        let (session, _, _) = self
+            .upsert_session(
+                app_name,
+                app_version,
+                device_id,
+                device_name,
+                remote_endpoint,
+                user,
+            )
+            .await?;
+        Ok(self.to_dto(&session))
     }
 
     async fn log_session_activity_id(
@@ -2566,29 +2693,34 @@ impl SessionManager for FerrofinSessionManager {
         remote_endpoint: &str,
         user: Option<&UserEntity>,
     ) -> Result<Option<String>, ServiceError> {
-        self.upsert_session(
-            app_name,
-            app_version,
-            device_id,
-            device_name,
-            remote_endpoint,
-            user,
-            |_, session| Some(session.id.clone()),
-        )
-        .await
+        let (session, _, _) = self
+            .upsert_session(
+                app_name,
+                app_version,
+                device_id,
+                device_name,
+                remote_endpoint,
+                user,
+            )
+            .await?;
+        Ok(Some(session.id))
     }
 
     async fn on_device_options_updated(&self, device_id: &str, custom_name: Option<&str>) {
         let custom_name = custom_name.filter(|name| !name.trim().is_empty());
-        self.with_sessions_mut(None, |sessions| {
-            for session in sessions.values_mut().filter(|s| s.device_id == device_id) {
-                session.has_custom_device_name = custom_name.is_some();
-                if let Some(name) = custom_name {
-                    session.device_name = Some(name.to_owned());
+        if let Err(err) = self
+            .with_sessions_mut(None, |sessions| {
+                for session in sessions.values_mut().filter(|s| s.device_id == device_id) {
+                    session.has_custom_device_name = custom_name.is_some();
+                    if let Some(name) = custom_name {
+                        session.device_name = Some(name.to_owned());
+                    }
                 }
-            }
-        })
-        .await;
+            })
+            .await
+        {
+            warn!(%err, "could not rename the device on its live sessions");
+        }
     }
 
     async fn on_playback_start(&self, info: &PlaybackStartInfo) -> Result<(), ServiceError> {
@@ -2607,7 +2739,7 @@ impl SessionManager for FerrofinSessionManager {
                 session_id,
                 info.play_session_id.as_deref(),
             )
-            .await;
+            .await?;
         }
 
         // Resolve the library item (best-effort): it names the now-playing
@@ -2660,7 +2792,7 @@ impl SessionManager for FerrofinSessionManager {
                 }
             }
         })
-        .await;
+        .await?;
         self.automatic_progress_restarted.notify_one();
 
         // Record the start on every session user's data (C# OnPlaybackStart:
@@ -2712,7 +2844,7 @@ impl SessionManager for FerrofinSessionManager {
                 session_id,
                 info.play_session_id.as_deref(),
             )
-            .await;
+            .await?;
         }
 
         // C# `GetNowPlayingItem` and `info.Item = current`: the library item
@@ -2746,7 +2878,7 @@ impl SessionManager for FerrofinSessionManager {
                 }
             }
         })
-        .await;
+        .await?;
         self.automatic_progress_restarted.notify_one();
 
         // Persist play-state for every user on the session (C#
@@ -2807,7 +2939,7 @@ impl SessionManager for FerrofinSessionManager {
                     s.automatic_progress = None;
                 }
             })
-            .await;
+            .await?;
             if let Some(live_stream_id) = info.live_stream_id.as_deref() {
                 self.close_live_stream_if_needed(live_stream_id, session_id)
                     .await?;
@@ -2843,7 +2975,7 @@ impl SessionManager for FerrofinSessionManager {
                 set_device_transcoding_info(sessions, &device_id, None);
             }
         })
-        .await;
+        .await?;
 
         // The save's outcome is kept, not returned at once: the live stream is
         // released and the stop published whatever it was. Upstream skips the
@@ -2919,7 +3051,7 @@ impl SessionManager for FerrofinSessionManager {
                     .find(|s| s.id == session_id)
                     .and_then(|s| s.play_state.live_stream_id.clone())
             })
-            .await;
+            .await?;
         let released = match live_stream_id.as_deref() {
             Some(live_stream_id) => {
                 self.close_live_stream_if_needed(live_stream_id, session_id)
@@ -2938,13 +3070,12 @@ impl SessionManager for FerrofinSessionManager {
         }
         // Ended whatever the release returned: a session whose socket is gone
         // is not kept for it.
-        self.end_session(session_id, true).await;
+        self.end_session(session_id, true).await?;
         released
     }
 
     async fn report_session_ended(&self, session_id: &str) -> Result<(), ServiceError> {
-        self.end_session(session_id, false).await;
-        Ok(())
+        self.end_session(session_id, false).await
     }
 
     async fn send_general_command(
@@ -3063,7 +3194,7 @@ impl SessionManager for FerrofinSessionManager {
         // so only theirs are read, from the policy cache: a scan pushes
         // RefreshProgress to administrators once a second per library (gl-1312).
         let mut ids = Vec::new();
-        for id in self.receiving_user_ids().await {
+        for id in self.receiving_user_ids().await? {
             if cached_permission(&self.db, &guid_to_db(id), permission).await? {
                 ids.push(id);
             }
@@ -3090,12 +3221,20 @@ impl SessionManager for FerrofinSessionManager {
     /// (the `/socket` handler's path): the delivery route `broadcast` uses, so
     /// a `false` here means a broadcast would reach nobody.
     async fn has_listener_for_user(&self, user_id: Uuid) -> bool {
-        self.with_sessions(|sessions| {
-            sessions
-                .values()
-                .any(|s| s.contains_user(user_id) && self.has_live_controller(s))
-        })
-        .await
+        match self
+            .with_sessions(|sessions| {
+                sessions
+                    .values()
+                    .any(|s| s.contains_user(user_id) && self.has_live_controller(s))
+            })
+            .await
+        {
+            Ok(found) => found,
+            Err(err) => {
+                warn!(%err, "cannot read sessions for a listener check");
+                false
+            }
+        }
     }
 
     async fn send_message_to_all_sessions(
@@ -3167,7 +3306,7 @@ impl SessionManager for FerrofinSessionManager {
                 }
                 Ok(session.contains_user(user_id))
             })
-            .await?;
+            .await??;
         if already {
             return Ok(());
         }
@@ -3193,7 +3332,7 @@ impl SessionManager for FerrofinSessionManager {
             }
             Ok(())
         })
-        .await
+        .await?
     }
 
     async fn remove_additional_user(
@@ -3214,7 +3353,7 @@ impl SessionManager for FerrofinSessionManager {
             session.additional_users.retain(|u| u.user_id != user_id);
             Ok(())
         })
-        .await
+        .await?
     }
 
     async fn report_now_viewing_item(
@@ -3240,7 +3379,7 @@ impl SessionManager for FerrofinSessionManager {
             session.now_viewing_item = viewing;
             Ok(())
         })
-        .await
+        .await?
     }
 
     async fn authenticate_new_session(
@@ -3271,7 +3410,7 @@ impl SessionManager for FerrofinSessionManager {
                 session.capabilities = capabilities.clone();
                 Ok::<String, ServiceError>(session.device_id.clone())
             })
-            .await?;
+            .await??;
         // Upstream raises it before saving (`ReportCapabilities`,
         // `saveCapabilities: true`); a new session's inherited capabilities
         // take the `false` path in `upsert_session` and raise nothing.
@@ -3290,7 +3429,7 @@ impl SessionManager for FerrofinSessionManager {
         self.with_sessions_mut(None, |sessions| {
             set_device_transcoding_info(sessions, device_id, Some(info.clone()));
         })
-        .await;
+        .await?;
         Ok(())
     }
 
@@ -3298,7 +3437,7 @@ impl SessionManager for FerrofinSessionManager {
         self.with_sessions_mut(None, |sessions| {
             set_device_transcoding_info(sessions, device_id, None);
         })
-        .await;
+        .await?;
         Ok(())
     }
 
@@ -3403,7 +3542,7 @@ impl SessionManager for FerrofinSessionManager {
                 }
                 result
             })
-            .await; // the device reads and the item copies run unlocked
+            .await?; // the device reads and the item copies run unlocked
 
         if controllable_user_to_check.is_some() && !is_api_key {
             let Some(user) = &caller else {
@@ -3436,27 +3575,26 @@ impl SessionManager for FerrofinSessionManager {
     }
 
     async fn get_session_summaries(&self) -> Result<Vec<SessionSummary>, ServiceError> {
-        Ok(self
-            .with_sessions(|sessions| {
-                sessions
-                    .values()
-                    .map(|session| SessionSummary {
-                        user_id: session.user_id,
-                        // The reported item, built or not; one whose build failed shows
-                        // no item, as the listing does. An item whose build would fail
-                        // shows here until a listing has tried it, where a build on the
-                        // report would have shown none.
-                        now_playing_item_id: session
-                            .now_playing_item
-                            .as_ref()
-                            .filter(|item| !item.failed())
-                            .map(|item| item.item_id()),
-                        play_method: session.play_state.play_method,
-                        is_transcoding: session.transcoding_info.is_some(),
-                    })
-                    .collect()
-            })
-            .await)
+        self.with_sessions(|sessions| {
+            sessions
+                .values()
+                .map(|session| SessionSummary {
+                    user_id: session.user_id,
+                    // The reported item, built or not; one whose build failed shows
+                    // no item, as the listing does. An item whose build would fail
+                    // shows here until a listing has tried it, where a build on the
+                    // report would have shown none.
+                    now_playing_item_id: session
+                        .now_playing_item
+                        .as_ref()
+                        .filter(|item| !item.failed())
+                        .map(|item| item.item_id()),
+                    play_method: session.play_state.play_method,
+                    is_transcoding: session.transcoding_info.is_some(),
+                })
+                .collect()
+        })
+        .await
     }
 
     async fn get_session_by_authentication_token(
@@ -3489,16 +3627,17 @@ impl SessionManager for FerrofinSessionManager {
             device.app_version.as_str()
         };
 
-        self.upsert_session(
-            &device.app_name,
-            app_version,
-            effective_device_id,
-            &device.device_name,
-            remote_endpoint,
-            user.as_ref(),
-            Self::to_dto,
-        )
-        .await
+        let (session, _, _) = self
+            .upsert_session(
+                &device.app_name,
+                app_version,
+                effective_device_id,
+                &device.device_name,
+                remote_endpoint,
+                user.as_ref(),
+            )
+            .await?;
+        Ok(self.to_dto(&session))
     }
 
     async fn logout(&self, access_token: &str) -> Result<(), ServiceError> {
@@ -3522,7 +3661,7 @@ impl SessionManager for FerrofinSessionManager {
                     .map(|s| s.id.clone())
                     .collect()
             })
-            .await;
+            .await?;
         for id in ended {
             if let Err(err) = self.report_session_ended(&id).await {
                 error!(session_id = %id, %err, "error reporting session ended");
@@ -3609,40 +3748,22 @@ impl SessionManager for FerrofinSessionManager {
         };
         // On PostgreSQL the rows are the cluster-wide holder set: a viewer on
         // another pod is not in this process's map, so the release is applied
-        // there too and the stream closes only when no row remains (HA-01).
+        // there too. Each registered viewer's release consumes one consumer
+        // (one close call); an id that holds no row only closes when no viewer
+        // remains. A database failure is returned rather than treated as a
+        // successful release.
         let needs_close = if self.durable_sessions() {
             let key = stream_key(live_stream_id);
-            match self.db.begin_row_write().await {
-                Ok(mut transaction) => {
-                    match cluster_sessions::release_live_stream_session(
-                        &mut transaction,
-                        &key,
-                        session_or_play_session_id,
-                        session_or_play_session_id,
-                    )
-                    .await
-                    {
-                        Ok(released) => {
-                            if let Err(err) = transaction.commit().await {
-                                debug!(%err, "error committing a live-stream release");
-                            }
-                            // A release of a registered viewer always lowers the
-                            // stream's consumer count once; an unregistered id only
-                            // closes when no viewer holds the stream (upstream's
-                            // three cases).
-                            !released.removed.is_empty() || released.remaining == 0
-                        }
-                        Err(err) => {
-                            debug!(%err, "error releasing a live-stream viewer; using the local holders");
-                            needs_close
-                        }
-                    }
-                }
-                Err(err) => {
-                    debug!(%err, "no connection to release a live-stream viewer; using the local holders");
-                    needs_close
-                }
-            }
+            let mut transaction = self.db.begin_row_write().await?;
+            let released = cluster_sessions::release_live_stream_session(
+                &mut transaction,
+                &key,
+                session_or_play_session_id,
+                session_or_play_session_id,
+            )
+            .await?;
+            transaction.commit().await.map_err(db_err)?;
+            !released.removed.is_empty() || released.remaining == 0
         } else {
             needs_close
         };
@@ -3661,30 +3782,36 @@ impl SessionManager for FerrofinSessionManager {
         Ok(())
     }
 
+    async fn session_socket_opened(&self, session_id: &str) -> Result<(), ServiceError> {
+        self.record_socket_opened(session_id).await
+    }
+
+    async fn session_socket_closed(&self, session_id: &str) -> Result<(), ServiceError> {
+        self.record_socket_closed(session_id).await
+    }
+
     fn subscribe_session_events(&self) -> Option<tokio::sync::broadcast::Receiver<SessionEvent>> {
         Some(self.session_events.subscribe())
     }
 
     async fn has_active_playback(&self) -> Result<bool, ServiceError> {
-        Ok(self
-            .with_sessions(|sessions| sessions.values().any(|s| s.now_playing_item_id.is_some()))
-            .await)
+        self.with_sessions(|sessions| sessions.values().any(|s| s.now_playing_item_id.is_some()))
+            .await
     }
 
     async fn now_playing_library_item_id(
         &self,
         session_id: &str,
     ) -> Result<Option<Uuid>, ServiceError> {
-        Ok(self
-            .with_sessions(|sessions| {
-                sessions
-                    .values()
-                    .find(|s| s.id == session_id)
-                    .and_then(|s| s.now_playing_item.as_deref())
-                    .filter(|item| item.row.is_some())
-                    .map(|item| item.report.item_id)
-            })
-            .await)
+        self.with_sessions(|sessions| {
+            sessions
+                .values()
+                .find(|s| s.id == session_id)
+                .and_then(|s| s.now_playing_item.as_deref())
+                .filter(|item| item.row.is_some())
+                .map(|item| item.report.item_id)
+        })
+        .await
     }
 }
 
@@ -3694,70 +3821,62 @@ impl FerrofinSessionManager {
     /// Port of `SessionManager.UpdateLiveStreamActiveSessionMappings`, called
     /// from playback start and progress: both directions are stored, so a later
     /// close under either id releases the viewer exactly once. A re-report with a
-    /// new play-session id replaces the old pairing. Unlike upstream, an id the
-    /// server has no open stream for is not registered (see the map's field docs).
+    /// new play-session id replaces the old pairing. On PostgreSQL the pairing
+    /// is also a `FerrofinLiveStreamSessions` row, recorded even when this pod
+    /// is not the one that opened the stream, so another pod's release sees it.
     async fn update_live_stream_session_mapping(
         &self,
         live_stream_id: &str,
         session_id: &str,
         play_session_id: Option<&str>,
-    ) {
+    ) -> Result<(), ServiceError> {
         if live_stream_id.is_empty() || session_id.is_empty() {
-            return;
+            return Ok(());
         }
-        // The stream is looked up under the guard, so a release that closes it
-        // meanwhile finds the entry to drop.
+        // The local holder map drives this process's closes; only a stream
+        // open here belongs in it.
         {
             let mut holders = self.active_live_stream_sessions.lock().await;
-            if !self.live_stream_is_open(live_stream_id).await {
-                return;
-            }
-            let mappings = holders.entry(stream_key(live_stream_id)).or_default();
-            match play_session_id.filter(|id| !id.is_empty()) {
-                Some(play_session_id) => {
-                    if mappings.get(session_id).map(String::as_str) != Some(play_session_id) {
-                        if let Some(stale) =
-                            mappings.insert(session_id.to_owned(), play_session_id.to_owned())
-                            && !stale.is_empty()
-                        {
-                            mappings.remove(&stale);
+            if self.live_stream_is_open(live_stream_id).await {
+                let mappings = holders.entry(stream_key(live_stream_id)).or_default();
+                match play_session_id.filter(|id| !id.is_empty()) {
+                    Some(play_session_id) => {
+                        if mappings.get(session_id).map(String::as_str) != Some(play_session_id) {
+                            if let Some(stale) =
+                                mappings.insert(session_id.to_owned(), play_session_id.to_owned())
+                                && !stale.is_empty()
+                            {
+                                mappings.remove(&stale);
+                            }
+                            mappings.insert(play_session_id.to_owned(), session_id.to_owned());
                         }
-                        mappings.insert(play_session_id.to_owned(), session_id.to_owned());
                     }
-                }
-                // No play session yet: the session alone holds the stream.
-                None => {
-                    mappings
-                        .entry(session_id.to_owned())
-                        .or_insert_with(String::new);
+                    // No play session yet: the session alone holds the stream.
+                    None => {
+                        mappings
+                            .entry(session_id.to_owned())
+                            .or_insert_with(String::new);
+                    }
                 }
             }
         }
-        // On PostgreSQL the pairing is a `FerrofinLiveStreamSessions` row, so
-        // a release on another pod sees it (HA-01).
+        // On PostgreSQL the pairing is cluster-wide: record it even when this
+        // pod does not hold the stream's open state, so a release on any pod
+        // sees the viewer.
         if self.durable_sessions() {
             let key = stream_key(live_stream_id);
             let play_session_id = play_session_id.unwrap_or_default();
-            match self.db.begin_row_write().await {
-                Ok(mut transaction) => {
-                    if let Err(err) = cluster_sessions::add_live_stream_session(
-                        &mut transaction,
-                        &key,
-                        session_id,
-                        play_session_id,
-                    )
-                    .await
-                    {
-                        debug!(%err, "error recording a live-stream viewer");
-                        return;
-                    }
-                    if let Err(err) = transaction.commit().await {
-                        debug!(%err, "error committing a live-stream viewer");
-                    }
-                }
-                Err(err) => debug!(%err, "error opening a live-stream viewer write"),
-            }
+            let mut transaction = self.db.begin_row_write().await?;
+            cluster_sessions::add_live_stream_session(
+                &mut transaction,
+                &key,
+                session_id,
+                play_session_id,
+            )
+            .await?;
+            transaction.commit().await.map_err(db_err)?;
         }
+        Ok(())
     }
 
     /// Whether the server has the live stream `id` open.
@@ -3807,7 +3926,7 @@ impl FerrofinSessionManager {
         let gate = self.session_limit_gate.lock().await;
         let active = self
             .with_sessions(|sessions| sessions.values().filter(|s| s.user_id == user_uuid).count())
-            .await;
+            .await?;
         if i64::try_from(active).unwrap_or(i64::MAX) >= user.max_active_sessions {
             tracing::warn!(
                 username = %user.username,
@@ -3922,7 +4041,7 @@ impl FerrofinSessionManager {
         };
         let created = self.device_manager.create_device(&new_device).await?;
 
-        let mut dto = self
+        let (session, _, _) = self
             .upsert_session(
                 app,
                 app_version,
@@ -3930,9 +4049,9 @@ impl FerrofinSessionManager {
                 device_name,
                 remote_endpoint,
                 Some(&user),
-                Self::to_dto,
             )
             .await?;
+        let mut dto = self.to_dto(&session);
         dto.server_id = Some(self.server_id.clone());
         // The caller adds `ServerId` to make the `AuthenticationResult`; the
         // freshly minted token (persisted on the created `Device` row) is
@@ -3977,6 +4096,59 @@ impl FerrofinSessionManager {
         .fetch_optional(self.db.pool())
         .await
         .map_err(db_err)
+    }
+}
+
+/// Replaces process-clock timestamps with the transaction's database clock:
+/// deadlines and activity stamps are database facts (I2, HA-15).
+fn normalize_record_times(
+    record: &mut SessionRecord,
+    old: Option<&SessionRecord>,
+    pending_idle_window_ms: Option<i64>,
+    db_now: i64,
+) {
+    let min = rows::dotnet_min_ms();
+    match old {
+        None => {
+            record.last_activity_at_ms = db_now;
+            record.heartbeat_at_ms = db_now;
+            record.expires_at_ms =
+                db_now + pending_idle_window_ms.unwrap_or(DEFAULT_IDLE_SESSION_WINDOW_MS);
+            if record.last_playback_check_in_at_ms != min {
+                record.last_playback_check_in_at_ms = db_now;
+            }
+            if record.last_paused_at_ms.is_some() {
+                record.last_paused_at_ms = Some(db_now);
+            }
+        }
+        Some(old) => {
+            if let Some(window) = pending_idle_window_ms {
+                record.last_activity_at_ms = db_now;
+                record.heartbeat_at_ms = db_now;
+                record.expires_at_ms = db_now + window;
+            } else {
+                if record.last_activity_at_ms != old.last_activity_at_ms {
+                    record.last_activity_at_ms = db_now;
+                }
+                if record.heartbeat_at_ms != old.heartbeat_at_ms {
+                    record.heartbeat_at_ms = db_now;
+                }
+                if record.expires_at_ms != old.expires_at_ms {
+                    record.expires_at_ms = old.expires_at_ms;
+                }
+            }
+            if record.last_playback_check_in_at_ms != old.last_playback_check_in_at_ms {
+                record.last_playback_check_in_at_ms = if record.last_playback_check_in_at_ms == min
+                {
+                    min
+                } else {
+                    db_now
+                };
+            }
+            if record.last_paused_at_ms != old.last_paused_at_ms {
+                record.last_paused_at_ms = record.last_paused_at_ms.map(|_| db_now);
+            }
+        }
     }
 }
 

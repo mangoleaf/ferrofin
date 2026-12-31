@@ -29,6 +29,7 @@ CREATE TABLE "FerrofinSessions" (
     "IsPlaying" BIGINT NOT NULL DEFAULT 0,
     "LastActivityAtMs" BIGINT NOT NULL,
     "LastPlaybackCheckInAtMs" BIGINT NOT NULL,
+    "LastPlaybackCheckInPositionTicks" BIGINT,
     "LastPausedAtMs" BIGINT,
     "HeartbeatAtMs" BIGINT NOT NULL,
     "ExpiresAtMs" BIGINT NOT NULL,

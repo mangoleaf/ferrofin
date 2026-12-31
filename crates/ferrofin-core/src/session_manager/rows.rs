@@ -16,6 +16,7 @@ use ferrofin_db::store::opt_guid_to_db;
 use ferrofin_model::dto::BaseItemDto;
 use ferrofin_model::json::datetime::dotnet_min;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use uuid::Uuid;
 
 use super::{NowPlaying, NowPlayingItem, SessionInfo};
@@ -30,16 +31,38 @@ fn date_to_ms(date: DateTime<Utc>) -> i64 {
     date.timestamp_millis()
 }
 
-/// Serializes a value for a JSON column; a value that cannot serialize is
-/// stored as `"null"` rather than failing the session write.
-fn to_json<T: Serialize>(value: &T) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned())
+/// The millisecond value of .NET's `DateTime.MinValue`, the sentinel for a
+/// never-stamped playback check-in.
+pub(super) fn dotnet_min_ms() -> i64 {
+    date_to_ms(dotnet_min())
 }
 
-/// Reads a JSON column, `T::default()` when it is absent or unreadable.
+/// Serializes a value for a JSON column; a value that cannot serialize is
+/// stored as `"null"` rather than failing the session write, with a warning so
+/// the corruption is not silent.
+fn to_json<T: Serialize>(value: &T) -> String {
+    match serde_json::to_string(value) {
+        Ok(text) => text,
+        Err(error) => {
+            warn!(%error, "session JSON column failed to serialize");
+            "null".to_owned()
+        }
+    }
+}
+
+/// Reads a JSON column, `T::default()` when it is absent or unreadable, with a
+/// warning when a stored value cannot be parsed.
 fn from_json<T: for<'de> Deserialize<'de> + Default>(text: Option<&str>) -> T {
-    text.and_then(|text| serde_json::from_str(text).ok())
-        .unwrap_or_default()
+    let Some(text) = text else {
+        return T::default();
+    };
+    match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(error) => {
+            warn!(%error, "session JSON column failed to parse");
+            T::default()
+        }
+    }
 }
 
 /// The now-playing item as the table stores it: what the report named and the
@@ -113,6 +136,7 @@ impl SessionInfo {
             is_playing: i64::from(self.now_playing_item_id.is_some()),
             last_activity_at_ms: date_to_ms(self.last_activity_date),
             last_playback_check_in_at_ms: date_to_ms(self.last_playback_check_in),
+            last_playback_check_in_position_ticks: self.last_playback_check_in_position_ticks,
             last_paused_at_ms: self.last_paused_date.map(date_to_ms),
             heartbeat_at_ms: self.heartbeat_at_ms,
             expires_at_ms: self.expires_at_ms,
@@ -139,7 +163,7 @@ impl SessionInfo {
             has_custom_device_name: record.has_custom_device_name != 0,
             last_activity_date: ms_to_date(record.last_activity_at_ms),
             last_playback_check_in: ms_to_date(record.last_playback_check_in_at_ms),
-            last_playback_check_in_position_ticks: None,
+            last_playback_check_in_position_ticks: record.last_playback_check_in_position_ticks,
             last_paused_date: record.last_paused_at_ms.map(ms_to_date),
             now_playing_item_id: record
                 .now_playing_item_id
@@ -171,6 +195,7 @@ impl SessionInfo {
             socket_count: record.socket_count,
             expires_at_ms: record.expires_at_ms,
             heartbeat_at_ms: record.heartbeat_at_ms,
+            pending_idle_window_ms: None,
         }
     }
 
@@ -181,15 +206,49 @@ impl SessionInfo {
     pub(super) fn merge_record(&mut self, record: &SessionRecord) {
         let item_id = self.now_playing_item_id;
         let rich = self.now_playing_item.clone();
+        let old_report = rich.as_ref().map(|item| item.report.clone());
         let progress = self.automatic_progress.clone();
         let check_in_position = self.last_playback_check_in_position_ticks;
         *self = Self::from_record(record);
         if self.now_playing_item_id == item_id {
-            if let Some(rich) = rich {
-                self.now_playing_item = Some(rich);
+            let same_report = old_report.as_ref().is_some_and(|report| {
+                self.now_playing_item
+                    .as_ref()
+                    .is_some_and(|new| &new.report == report)
+            });
+            if same_report {
+                if let Some(rich) = rich {
+                    let same_reported = serde_json::to_value(&rich.reported).ok()
+                        == serde_json::to_value(
+                            self.now_playing_item
+                                .as_ref()
+                                .and_then(|item| item.reported.clone()),
+                        )
+                        .ok();
+                    if same_reported {
+                        self.now_playing_item = Some(rich);
+                    }
+                }
+                self.automatic_progress = progress;
+                self.last_playback_check_in_position_ticks = check_in_position;
             }
-            self.automatic_progress = progress;
-            self.last_playback_check_in_position_ticks = check_in_position;
         }
+    }
+
+    /// Copies the database clock's stored instants, owner fields and version
+    /// back into the in-memory session after a row was written.
+    pub(super) fn apply_stored(&mut self, record: &SessionRecord) {
+        self.id.clone_from(&record.id);
+        self.row_version = record.row_version;
+        self.owner_instance_id.clone_from(&record.owner_instance_id);
+        self.owner_expires_at_ms = record.owner_expires_at_ms;
+        self.socket_count = record.socket_count;
+        self.last_activity_date = ms_to_date(record.last_activity_at_ms);
+        self.last_playback_check_in = ms_to_date(record.last_playback_check_in_at_ms);
+        self.last_playback_check_in_position_ticks = record.last_playback_check_in_position_ticks;
+        self.last_paused_date = record.last_paused_at_ms.map(ms_to_date);
+        self.heartbeat_at_ms = record.heartbeat_at_ms;
+        self.expires_at_ms = record.expires_at_ms;
+        self.pending_idle_window_ms = None;
     }
 }

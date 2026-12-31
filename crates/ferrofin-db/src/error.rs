@@ -40,6 +40,13 @@ pub enum DbError {
     #[error("invalid bus parameter: {0}")]
     InvalidBusParameter(String),
 
+    /// A session row changed concurrently and the optimistic retries ran out.
+    #[error("session row {id} changed concurrently; the update was not applied")]
+    SessionConflict {
+        /// The session row's id.
+        id: String,
+    },
+
     /// An item was not stored.
     #[error("save item {item}: {source}")]
     ItemNotSaved {

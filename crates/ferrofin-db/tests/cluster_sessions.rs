@@ -34,6 +34,7 @@ fn session(id: &str, key: &str) -> SessionRecord {
         is_playing: 0,
         last_activity_at_ms: 1_000,
         last_playback_check_in_at_ms: 0,
+        last_playback_check_in_position_ticks: None,
         last_paused_at_ms: None,
         heartbeat_at_ms: 1_000,
         expires_at_ms: 9_999_999_999_999,
@@ -168,7 +169,10 @@ async fn sessions_upsert_touch_update_and_expire() {
     let removed = cluster_sessions::expire_sessions(&mut transaction)
         .await
         .expect("sweep");
-    assert_eq!(removed, vec!["id-1".to_owned()]);
+    assert_eq!(
+        removed.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec!["id-1".to_owned()]
+    );
     transaction.commit().await.expect("commit");
 
     let mut conn = db.pool().acquire().await.expect("acquire");
@@ -352,4 +356,81 @@ async fn owner_claim_heartbeat_release_and_lapse_keep_the_row() {
         .await
         .expect("admission lock");
     transaction.commit().await.expect("commit");
+}
+
+#[tokio::test]
+async fn a_stale_row_version_merges_only_the_changed_fields() {
+    let db = test_db().await;
+    let mut transaction = db.begin_row_write().await.expect("begin");
+    let base = cluster_sessions::upsert(&mut transaction, &session("id-conflict", "key-conflict"))
+        .await
+        .expect("insert");
+    transaction.commit().await.expect("commit");
+
+    // Writer A changes the user name.
+    let mut desired_a = base.clone();
+    desired_a.user_name = Some("Alice".to_owned());
+    let mut transaction = db.begin_row_write().await.expect("begin");
+    let after_a = cluster_sessions::update(&mut transaction, &desired_a, base.row_version)
+        .await
+        .expect("update A")
+        .expect("A won");
+    transaction.commit().await.expect("commit");
+
+    // Writer B read the same base and changes the app version; its update
+    // loses the version check, then merges its delta onto the fresh row.
+    let mut desired_b = base.clone();
+    desired_b.application_version = Some("2.0".to_owned());
+    let mut transaction = db.begin_row_write().await.expect("begin");
+    assert!(
+        cluster_sessions::update(&mut transaction, &desired_b, base.row_version)
+            .await
+            .expect("stale update")
+            .is_none(),
+        "B's stale version does not update"
+    );
+    let current = cluster_sessions::by_id_any(&mut transaction, "id-conflict")
+        .await
+        .expect("re-read")
+        .expect("row");
+    let merged = cluster_sessions::merge_change(&base, &desired_b, &current);
+    assert_eq!(merged.user_name.as_deref(), Some("Alice"), "A's field kept");
+    assert_eq!(
+        merged.application_version.as_deref(),
+        Some("2.0"),
+        "B's changed field applied"
+    );
+    let after_b = cluster_sessions::update(&mut transaction, &merged, current.row_version)
+        .await
+        .expect("update merged")
+        .expect("merged update won");
+    transaction.commit().await.expect("commit");
+    assert_eq!(after_b.row_version, after_a.row_version + 1);
+    assert_eq!(after_b.user_name.as_deref(), Some("Alice"));
+    assert_eq!(after_b.application_version.as_deref(), Some("2.0"));
+}
+
+#[tokio::test]
+async fn upsert_never_changes_the_primary_key_on_a_session_key_conflict() {
+    let db = test_db().await;
+    let mut transaction = db.begin_row_write().await.expect("begin");
+    let first = cluster_sessions::upsert(&mut transaction, &session("id-first", "KEY-CASE"))
+        .await
+        .expect("first insert");
+    let mut second = session("id-second", "KEY-CASE");
+    second.application_version = Some("2.0".to_owned());
+    let stored = cluster_sessions::upsert(&mut transaction, &second)
+        .await
+        .expect("conflict upsert");
+    transaction.commit().await.expect("commit");
+    assert_eq!(stored.id, first.id, "the first row's id is kept");
+    assert_eq!(stored.session_key, "KEY-CASE");
+    assert_eq!(stored.application_version.as_deref(), Some("2.0"));
+    let mut connection = db.pool().acquire().await.expect("acquire");
+    assert_eq!(
+        cluster_sessions::by_id_any(&mut connection, "id-second")
+            .await
+            .expect("read"),
+        None
+    );
 }

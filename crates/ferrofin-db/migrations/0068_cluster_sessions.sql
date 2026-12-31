@@ -45,6 +45,7 @@ CREATE TABLE "FerrofinSessions" (
     "IsPlaying" INTEGER NOT NULL DEFAULT 0,
     "LastActivityAtMs" INTEGER NOT NULL,
     "LastPlaybackCheckInAtMs" INTEGER NOT NULL,
+    "LastPlaybackCheckInPositionTicks" INTEGER NULL,
     "LastPausedAtMs" INTEGER NULL,
     "HeartbeatAtMs" INTEGER NOT NULL,
     "ExpiresAtMs" INTEGER NOT NULL,

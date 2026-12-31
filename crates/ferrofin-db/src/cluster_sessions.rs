@@ -24,8 +24,8 @@ macro_rules! session_columns {
     "OwnerExpiresAtMs", "SocketCount", "Capabilities", "PlayState", "NowPlayingItemId",
     "NowPlayingItem", "NowViewingItem", "PlaylistItemId", "NowPlayingQueue", "TranscodingInfo",
     "AdditionalUsers", "UserPrimaryImageTag", "HasCustomDeviceName", "IsPlaying",
-    "LastActivityAtMs", "LastPlaybackCheckInAtMs", "LastPausedAtMs", "HeartbeatAtMs",
-    "ExpiresAtMs", "RowVersion""#
+    "LastActivityAtMs", "LastPlaybackCheckInAtMs", "LastPlaybackCheckInPositionTicks",
+    "LastPausedAtMs", "HeartbeatAtMs", "ExpiresAtMs", "RowVersion""#
     };
 }
 
@@ -87,6 +87,8 @@ pub struct SessionRecord {
     pub last_activity_at_ms: i64,
     /// The last playback report that checked in, in database milliseconds.
     pub last_playback_check_in_at_ms: i64,
+    /// The position that check-in reported, if any.
+    pub last_playback_check_in_position_ticks: Option<i64>,
     /// When playback was paused, in database milliseconds.
     pub last_paused_at_ms: Option<i64>,
     /// The owner's last heartbeat, in database milliseconds.
@@ -140,9 +142,8 @@ pub async fn upsert(conn: &mut Conn<'_>, record: &SessionRecord) -> Result<Sessi
         r#"INSERT INTO "FerrofinSessions" ("#,
         session_columns!(),
         r#") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-               ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)
+               ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
            ON CONFLICT ("SessionKey") DO UPDATE SET
-               "Id" = excluded."Id",
                "UserId" = excluded."UserId",
                "UserName" = excluded."UserName",
                "Client" = excluded."Client",
@@ -168,6 +169,7 @@ pub async fn upsert(conn: &mut Conn<'_>, record: &SessionRecord) -> Result<Sessi
                "IsPlaying" = excluded."IsPlaying",
                "LastActivityAtMs" = excluded."LastActivityAtMs",
                "LastPlaybackCheckInAtMs" = excluded."LastPlaybackCheckInAtMs",
+               "LastPlaybackCheckInPositionTicks" = excluded."LastPlaybackCheckInPositionTicks",
                "LastPausedAtMs" = excluded."LastPausedAtMs",
                "HeartbeatAtMs" = excluded."HeartbeatAtMs",
                "ExpiresAtMs" = excluded."ExpiresAtMs",
@@ -202,6 +204,7 @@ pub async fn upsert(conn: &mut Conn<'_>, record: &SessionRecord) -> Result<Sessi
         .bind(record.is_playing)
         .bind(record.last_activity_at_ms)
         .bind(record.last_playback_check_in_at_ms)
+        .bind(record.last_playback_check_in_position_ticks)
         .bind(record.last_paused_at_ms)
         .bind(record.heartbeat_at_ms)
         .bind(record.expires_at_ms)
@@ -252,6 +255,78 @@ pub async fn by_id(conn: &mut Conn<'_>, id: &str) -> Result<Option<SessionRecord
         .map_err(DbError::from)
 }
 
+/// The session with `id` whatever its expiry, for conflict re-reads.
+///
+/// # Errors
+/// A database error.
+pub async fn by_id_any(conn: &mut Conn<'_>, id: &str) -> Result<Option<SessionRecord>> {
+    const SQL: &str = concat!(
+        r#"SELECT "#,
+        session_columns!(),
+        r#" FROM "FerrofinSessions" WHERE "Id" = ?1"#
+    );
+    sql::query_as::<SessionRecord>(SQL)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(DbError::from)
+}
+
+/// Applies the fields `desired` changed relative to `base` onto `current`, the
+/// row another writer committed: fields this operation did not touch keep the
+/// concurrent writer's values. The primary key and row version come from
+/// `current`.
+#[must_use]
+pub fn merge_change(
+    base: &SessionRecord,
+    desired: &SessionRecord,
+    current: &SessionRecord,
+) -> SessionRecord {
+    macro_rules! keep {
+        ($field:ident) => {
+            if desired.$field != base.$field {
+                desired.$field.clone()
+            } else {
+                current.$field.clone()
+            }
+        };
+    }
+    SessionRecord {
+        id: current.id.clone(),
+        session_key: current.session_key.clone(),
+        user_id: keep!(user_id),
+        user_name: keep!(user_name),
+        client: keep!(client),
+        device_id: keep!(device_id),
+        device_name: keep!(device_name),
+        application_version: keep!(application_version),
+        remote_end_point: keep!(remote_end_point),
+        server_id: keep!(server_id),
+        owner_instance_id: keep!(owner_instance_id),
+        owner_expires_at_ms: keep!(owner_expires_at_ms),
+        socket_count: keep!(socket_count),
+        capabilities: keep!(capabilities),
+        play_state: keep!(play_state),
+        now_playing_item_id: keep!(now_playing_item_id),
+        now_playing_item: keep!(now_playing_item),
+        now_viewing_item: keep!(now_viewing_item),
+        playlist_item_id: keep!(playlist_item_id),
+        now_playing_queue: keep!(now_playing_queue),
+        transcoding_info: keep!(transcoding_info),
+        additional_users: keep!(additional_users),
+        user_primary_image_tag: keep!(user_primary_image_tag),
+        has_custom_device_name: keep!(has_custom_device_name),
+        is_playing: keep!(is_playing),
+        last_activity_at_ms: keep!(last_activity_at_ms),
+        last_playback_check_in_at_ms: keep!(last_playback_check_in_at_ms),
+        last_playback_check_in_position_ticks: keep!(last_playback_check_in_position_ticks),
+        last_paused_at_ms: keep!(last_paused_at_ms),
+        heartbeat_at_ms: keep!(heartbeat_at_ms),
+        expires_at_ms: keep!(expires_at_ms),
+        row_version: current.row_version,
+    }
+}
+
 /// Every live session, in id order.
 ///
 /// # Errors
@@ -289,9 +364,10 @@ pub async fn update(
                "NowPlayingItem" = ?15, "NowViewingItem" = ?16, "PlaylistItemId" = ?17,
                "NowPlayingQueue" = ?18, "TranscodingInfo" = ?19, "AdditionalUsers" = ?20,
                "UserPrimaryImageTag" = ?21, "HasCustomDeviceName" = ?22, "IsPlaying" = ?23,
-               "LastActivityAtMs" = ?24, "LastPlaybackCheckInAtMs" = ?25, "LastPausedAtMs" = ?26,
-               "HeartbeatAtMs" = ?27, "ExpiresAtMs" = ?28, "RowVersion" = "RowVersion" + 1
-           WHERE "Id" = ?29 AND "RowVersion" = ?30
+               "LastActivityAtMs" = ?24, "LastPlaybackCheckInAtMs" = ?25,
+               "LastPlaybackCheckInPositionTicks" = ?26, "LastPausedAtMs" = ?27,
+               "HeartbeatAtMs" = ?28, "ExpiresAtMs" = ?29, "RowVersion" = "RowVersion" + 1
+           WHERE "Id" = ?30 AND "RowVersion" = ?31
            RETURNING *"#;
     sql::query_as::<SessionRecord>(SQL)
         .bind(record.user_id.as_deref())
@@ -319,6 +395,7 @@ pub async fn update(
         .bind(record.is_playing)
         .bind(record.last_activity_at_ms)
         .bind(record.last_playback_check_in_at_ms)
+        .bind(record.last_playback_check_in_position_ticks)
         .bind(record.last_paused_at_ms)
         .bind(record.heartbeat_at_ms)
         .bind(record.expires_at_ms)
@@ -417,6 +494,113 @@ pub async fn heartbeat_owner(
         .rows_affected())
 }
 
+/// Registers one live socket on the session for `instance_id`: claims ownership
+/// when the row is unowned or its owner has lapsed, and counts the socket.
+///
+/// # Errors
+/// A database error.
+pub async fn add_socket(
+    conn: &mut Conn<'_>,
+    id: &str,
+    instance_id: &str,
+    owner_ttl_ms: i64,
+) -> Result<u64> {
+    const SQL: &str = concat!(
+        r#"UPDATE "FerrofinSessions"
+              SET "OwnerInstanceId" = CASE
+                      WHEN "OwnerInstanceId" IS NULL OR "OwnerInstanceId" = ?1
+                           OR "OwnerExpiresAtMs" <= "#,
+        now_ms_sql!(),
+        r#" THEN ?1 ELSE "OwnerInstanceId" END,
+                  "OwnerExpiresAtMs" = CASE
+                      WHEN "OwnerInstanceId" IS NULL OR "OwnerInstanceId" = ?1
+                           OR "OwnerExpiresAtMs" <= "#,
+        now_ms_sql!(),
+        r#" THEN "#,
+        now_ms_sql!(),
+        r#" + ?2 ELSE "OwnerExpiresAtMs" END,
+                  "SocketCount" = "SocketCount" + 1,
+                  "HeartbeatAtMs" = "#,
+        now_ms_sql!(),
+        r#",
+                  "RowVersion" = "RowVersion" + 1
+            WHERE "Id" = ?3"#
+    );
+    Ok(sql::query(SQL)
+        .bind(instance_id)
+        .bind(owner_ttl_ms)
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected())
+}
+
+/// Refreshes ownership of every unexpired session this instance owns.
+///
+/// # Errors
+/// A database error.
+pub async fn heartbeat_owned(
+    conn: &mut Conn<'_>,
+    instance_id: &str,
+    owner_ttl_ms: i64,
+) -> Result<u64> {
+    const SQL: &str = concat!(
+        r#"UPDATE "FerrofinSessions"
+              SET "OwnerExpiresAtMs" = "#,
+        now_ms_sql!(),
+        r#" + ?1, "HeartbeatAtMs" = "#,
+        now_ms_sql!(),
+        r#",
+                  "RowVersion" = "RowVersion" + 1
+            WHERE "OwnerInstanceId" = ?2 AND "OwnerExpiresAtMs" > "#,
+        now_ms_sql!()
+    );
+    Ok(sql::query(SQL)
+        .bind(owner_ttl_ms)
+        .bind(instance_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected())
+}
+
+/// Claims a session whose owner is absent or lapsed for `instance_id` without
+/// changing its socket count (a live socket already counted by `add_socket`).
+///
+/// # Errors
+/// A database error.
+pub async fn take_over_owner(
+    conn: &mut Conn<'_>,
+    id: &str,
+    instance_id: &str,
+    owner_ttl_ms: i64,
+) -> Result<u64> {
+    const SQL: &str = concat!(
+        r#"UPDATE "FerrofinSessions"
+              SET "OwnerInstanceId" = ?1, "OwnerExpiresAtMs" = "#,
+        now_ms_sql!(),
+        r#" + ?2,
+                  "SocketCount" = CASE WHEN "SocketCount" > 0 THEN "SocketCount" ELSE 1 END,
+                  "HeartbeatAtMs" = "#,
+        now_ms_sql!(),
+        r#",
+                  "RowVersion" = "RowVersion" + 1
+            WHERE "Id" = ?3
+              AND ("OwnerInstanceId" IS NULL OR "OwnerInstanceId" = ?1 OR "OwnerExpiresAtMs" <= "#,
+        now_ms_sql!(),
+        r#")"#
+    );
+    Ok(sql::query(SQL)
+        .bind(instance_id)
+        .bind(owner_ttl_ms)
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected())
+}
+
 /// Drops one socket from the session's owner; the last one clears ownership.
 ///
 /// # Errors
@@ -506,10 +690,6 @@ fn admission_key(user_id: &str) -> i64 {
     i64::try_from(hash & 0x7fff_ffff_ffff_ffff).unwrap_or(i64::MAX)
 }
 
-/// The most sessions one sweep deletes: bounded so a large backlog never holds
-/// a long transaction.
-pub const SWEEP_BATCH: i64 = 100;
-
 /// How many session rows there are, expired ones included.
 ///
 /// # Errors
@@ -521,13 +701,13 @@ pub async fn count_all(conn: &mut Conn<'_>) -> Result<i64> {
         .map_err(DbError::from)
 }
 
-/// Deletes up to [`SWEEP_BATCH`] sessions whose idle window passed, and
-/// returns their ids in deletion order so the caller can run the
-/// end-of-session cleanup.
+/// Deletes up to 100 sessions whose idle window passed, and returns the rows
+/// in deletion order so the caller can run the end-of-session cleanup even for
+/// sessions this pod never had in its memory.
 ///
 /// # Errors
 /// A database error.
-pub async fn expire_sessions(conn: &mut Conn<'_>) -> Result<Vec<String>> {
+pub async fn expire_sessions(conn: &mut Conn<'_>) -> Result<Vec<SessionRecord>> {
     const SQL: &str = concat!(
         r#"DELETE FROM "FerrofinSessions"
             WHERE "Id" IN (
@@ -536,9 +716,10 @@ pub async fn expire_sessions(conn: &mut Conn<'_>) -> Result<Vec<String>> {
         now_ms_sql!(),
         r#" ORDER BY "ExpiresAtMs" LIMIT 100
             )
-        RETURNING "Id""#
+        RETURNING "#,
+        session_columns!()
     );
-    sql::query_scalar::<String>(SQL)
+    sql::query_as::<SessionRecord>(SQL)
         .fetch_all(&mut *conn)
         .await
         .map_err(DbError::from)
