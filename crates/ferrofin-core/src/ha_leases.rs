@@ -772,176 +772,203 @@ mod tests {
     }
 
     /// The database-wide writer advisory lock simulates a long scan or
-    /// migration. While another connection holds it past a short TTL, the
+    /// migration. While another connection holds it past a TTL, the
     /// coordination-pool lease heartbeat keeps renewing and the transcode
     /// fenced publish keeps ownership; the old `writer().begin_write()` path
     /// blocks past the TTL and then renews too late (fence lost).
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn postgres_heartbeats_survive_the_database_wide_writer_lock_past_ttl() {
-        let Some(server) = TestServer::from_env() else {
-            return;
-        };
-        let test = server.migrated().await;
-        let db_holder = test.open().await;
-        let db_new = test.open().await;
-        let db_old = test.open().await;
-        let ttl_ms = 500;
+    mod postgres {
+        use super::*;
 
-        let mut lease = HeldLease::acquire_with_ttl(&db_new, "ha:long-writer", "pod-b", ttl_ms)
-            .await
-            .expect("acquire")
-            .expect("lease");
-        let lease_token = lease.token();
-        lease.start_renewal();
+        #[tokio::test]
+        #[allow(clippy::too_many_lines)]
+        async fn postgres_heartbeats_survive_the_database_wide_writer_lock_past_ttl() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let test = server.migrated().await;
+            let db_holder = test.open().await;
+            let db_new = test.open().await;
+            let db_old = test.open().await;
+            // Wide margins over scheduling stalls: every heartbeat interval is
+            // a fifth of the TTL, and the expiry check below polls the database
+            // clock instead of sleeping a fixed remainder.
+            let ttl_ms = 2_000;
+            let step = Duration::from_millis(400);
 
-        let job = TranscodeJob {
-            output_id: "long-writer-out".to_owned(),
-            staging_dir: "/staging".to_owned(),
-            playlist_path: "/hls/long-writer-out.m3u8".to_owned(),
-            ..TranscodeJob::default()
-        };
-        let mut transaction = db_new
-            .begin_coordination_write()
-            .await
-            .expect("coordination tx");
-        let fence = cluster_transcodes::acquire(&mut transaction, &job, "pod-b", ttl_ms)
-            .await
-            .expect("acquire transcode")
-            .expect("fresh transcode row")
-            .fence;
-        transaction.commit().await.expect("commit acquire");
+            let mut lease = HeldLease::acquire_with_ttl(&db_new, "ha:long-writer", "pod-b", ttl_ms)
+                .await
+                .expect("acquire")
+                .expect("lease");
+            let lease_token = lease.token();
+            lease.start_renewal();
 
-        // Hold the database-wide writer lock, as a long scan batch or
-        // migration would.
-        let holder = db_holder
-            .writer()
-            .begin_write()
-            .await
-            .expect("hold database-wide writer lock");
+            let job = TranscodeJob {
+                output_id: "long-writer-out".to_owned(),
+                staging_dir: "/staging".to_owned(),
+                playlist_path: "/hls/long-writer-out.m3u8".to_owned(),
+                ..TranscodeJob::default()
+            };
+            let mut transaction = db_new
+                .begin_coordination_write()
+                .await
+                .expect("coordination tx");
+            let fence = cluster_transcodes::acquire(&mut transaction, &job, "pod-b", ttl_ms)
+                .await
+                .expect("acquire transcode")
+                .expect("fresh transcode row")
+                .fence;
+            transaction.commit().await.expect("commit acquire");
 
-        // The old global-lock path: begin a writer transaction and renew both
-        // records through it. It must not finish while the lock is held.
-        let old_db = db_old.clone();
-        let mut old_path = tokio::spawn(async move {
-            let mut transaction = old_db
+            // Hold the database-wide writer lock, as a long scan batch or
+            // migration would.
+            let holder = db_holder
                 .writer()
                 .begin_write()
                 .await
-                .expect("old global-lock transaction");
-            let lease_ok = cluster_leases::renew(
-                &mut transaction,
-                "ha:long-writer",
-                "pod-b",
-                lease_token,
-                ttl_ms,
-            )
-            .await
-            .expect("old lease renew");
-            let transcode_ok = cluster_transcodes::renew(
-                &mut transaction,
-                "long-writer-out",
-                "pod-b",
-                fence,
-                ttl_ms,
-            )
-            .await
-            .expect("old transcode renew");
-            transaction.commit().await.expect("commit old path");
-            (lease_ok, transcode_ok)
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(150), &mut old_path)
-                .await
-                .is_err(),
-            "the old global-lock path blocks on the database-wide advisory lock"
-        );
+                .expect("hold database-wide writer lock");
 
-        // The new path heartbeats the transcode row every 100 ms for 800 ms
-        // (> 1.6 TTLs) while the global lock is still held; the lease renewal
-        // task runs every TTL/3 alongside it.
-        let new_db = db_new.clone();
-        let beats = tokio::spawn(async move {
-            for segment in 0..8_i64 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let mut transaction = new_db
-                    .begin_coordination_write()
+            // The old global-lock path: begin a writer transaction and renew
+            // both records through it. It must not finish while the lock is
+            // held.
+            let old_db = db_old.clone();
+            let mut old_path = tokio::spawn(async move {
+                let mut transaction = old_db
+                    .writer()
+                    .begin_write()
                     .await
-                    .expect("coordination tx");
-                let outcome = cluster_transcodes::publish_segment(
+                    .expect("old global-lock transaction");
+                let lease_ok = cluster_leases::renew(
+                    &mut transaction,
+                    "ha:long-writer",
+                    "pod-b",
+                    lease_token,
+                    ttl_ms,
+                )
+                .await
+                .expect("old lease renew");
+                let transcode_ok = cluster_transcodes::renew(
                     &mut transaction,
                     "long-writer-out",
                     "pod-b",
                     fence,
-                    segment,
                     ttl_ms,
                 )
                 .await
-                .expect("fenced publish");
-                assert_eq!(outcome, PublishOutcome::Published);
-                transaction.commit().await.expect("commit publish");
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(3), beats)
-            .await
-            .expect("heartbeat loop finished")
-            .expect("heartbeat task");
+                .expect("old transcode renew");
+                transaction.commit().await.expect("commit old path");
+                (lease_ok, transcode_ok)
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), &mut old_path)
+                    .await
+                    .is_err(),
+                "the old global-lock path blocks on the database-wide advisory lock"
+            );
 
-        assert!(
-            !lease.lost(),
-            "the lease heartbeat survived the global writer lock past its TTL"
-        );
-        let mut reader = db_new.pool().acquire().await.expect("reader");
-        let lease_row = cluster_leases::read(&mut reader, "ha:long-writer")
-            .await
-            .expect("read lease")
-            .expect("lease row");
-        let now = cluster_transcodes::db_now_ms(&mut reader)
-            .await
-            .expect("database clock");
-        assert_eq!(lease_row.owner_instance_id.as_deref(), Some("pod-b"));
-        assert_eq!(lease_row.fencing_token, lease_token);
-        assert!(
-            lease_row.expires_at_ms > now,
-            "lease expiry moved forward on the database clock while the writer lock was held"
-        );
-        let row = cluster_transcodes::by_id(&mut reader, "long-writer-out")
-            .await
-            .expect("read transcode row")
-            .expect("transcode row");
-        assert_eq!(row.owner_instance_id.as_deref(), Some("pod-b"));
-        assert_eq!(row.fencing_token, fence);
-        assert_eq!(
-            row.completed_segment, 7,
-            "fenced publishes advanced the cursor"
-        );
-        assert!(
-            row.lease_expires_at_ms > now,
-            "transcode lease stayed live past its TTL while the writer lock was held"
-        );
-        drop(reader);
-
-        // The old path is still blocked after the TTL.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut old_path)
+            // The new path heartbeats the transcode row every 400 ms for
+            // 2.4 s (> one full TTL) while the global lock is still held; the
+            // lease renewal task runs every TTL/3 alongside it.
+            let new_db = db_new.clone();
+            let beats = tokio::spawn(async move {
+                for segment in 0..6_i64 {
+                    tokio::time::sleep(step).await;
+                    let mut transaction = new_db
+                        .begin_coordination_write()
+                        .await
+                        .expect("coordination tx");
+                    let outcome = cluster_transcodes::publish_segment(
+                        &mut transaction,
+                        "long-writer-out",
+                        "pod-b",
+                        fence,
+                        segment,
+                        ttl_ms,
+                    )
+                    .await
+                    .expect("fenced publish");
+                    assert_eq!(outcome, PublishOutcome::Published);
+                    transaction.commit().await.expect("commit publish");
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(20), beats)
                 .await
-                .is_err(),
-            "the old path stayed blocked while the lock was held"
-        );
+                .expect("heartbeat loop finished")
+                .expect("heartbeat task");
 
-        // Stop renewing the transcode row, wait past the TTL with the global
-        // lock still held, then release it: the old path's global-lock
-        // transaction renews too late and its fence is gone.
-        tokio::time::sleep(Duration::from_millis(650)).await;
-        holder.rollback().await.expect("release holder");
-        let (_, old_transcode_ok) = tokio::time::timeout(Duration::from_secs(5), old_path)
+            assert!(
+                !lease.lost(),
+                "the lease heartbeat survived the global writer lock past its TTL"
+            );
+            let mut reader = db_new.pool().acquire().await.expect("reader");
+            let lease_row = cluster_leases::read(&mut reader, "ha:long-writer")
+                .await
+                .expect("read lease")
+                .expect("lease row");
+            let now = cluster_transcodes::db_now_ms(&mut reader)
+                .await
+                .expect("database clock");
+            assert_eq!(lease_row.owner_instance_id.as_deref(), Some("pod-b"));
+            assert_eq!(lease_row.fencing_token, lease_token);
+            assert!(
+                lease_row.expires_at_ms > now,
+                "lease expiry moved forward on the database clock while the writer lock was held"
+            );
+            let row = cluster_transcodes::by_id(&mut reader, "long-writer-out")
+                .await
+                .expect("read transcode row")
+                .expect("transcode row");
+            assert_eq!(row.owner_instance_id.as_deref(), Some("pod-b"));
+            assert_eq!(row.fencing_token, fence);
+            assert_eq!(
+                row.completed_segment, 5,
+                "fenced publishes advanced the cursor"
+            );
+            assert!(
+                row.lease_expires_at_ms > now,
+                "transcode lease stayed live past its TTL while the writer lock was held"
+            );
+            drop(reader);
+
+            // The old path is still blocked.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut old_path)
+                    .await
+                    .is_err(),
+                "the old path stayed blocked while the lock was held"
+            );
+
+            // Stop renewing the transcode row and wait on the database clock
+            // until its lease has expired while the global lock is still held;
+            // releasing the lock then lets the old path renew too late.
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let mut reader = db_new.pool().acquire().await.expect("reader");
+                    let row = cluster_transcodes::by_id(&mut reader, "long-writer-out")
+                        .await
+                        .expect("read transcode row")
+                        .expect("transcode row");
+                    let now = cluster_transcodes::db_now_ms(&mut reader)
+                        .await
+                        .expect("database clock");
+                    if row.lease_expires_at_ms <= now {
+                        break;
+                    }
+                    drop(reader);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
             .await
-            .expect("old path completes once the global lock is free")
-            .expect("old path task");
-        assert!(
-            !old_transcode_ok,
-            "the old global-lock path renewed after expiry and lost its fence"
-        );
-        lease.release().await;
+            .expect("transcode lease expires on the database clock");
+            holder.rollback().await.expect("release holder");
+            let (_, old_transcode_ok) = tokio::time::timeout(Duration::from_secs(10), old_path)
+                .await
+                .expect("old path completes once the global lock is free")
+                .expect("old path task");
+            assert!(
+                !old_transcode_ok,
+                "the old global-lock path renewed after expiry and lost its fence"
+            );
+            lease.release().await;
+        }
     }
 }

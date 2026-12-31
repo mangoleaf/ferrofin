@@ -1,5 +1,5 @@
 //! Connecting to a PostgreSQL database: the options, the checks that say what
-//! to change when it cannot be used, and the two connection pools.
+//! to change when it cannot be used, and the connection pools.
 //!
 //! No error or log line here quotes a setting's value, and none a server's
 //! message about the login, which quotes the user and the database: a connection

@@ -16,8 +16,8 @@ async fn ferrofin_connections(admin: &mut PgConnection, database: &str) -> i64 {
     .expect("count Ferrofin connections")
 }
 
-/// Closing the handle releases the dedicated configuration pool too, not only
-/// the reader and writer pools.
+/// Closing the handle releases the dedicated configuration and coordination
+/// pools too, not only the reader and writer pools.
 #[tokio::test]
 async fn close_closes_every_pool_including_the_configuration_pool() {
     let Some(server) = TestServer::from_env() else {
@@ -28,14 +28,19 @@ async fn close_closes_every_pool_including_the_configuration_pool() {
     let db = test.open().await;
     let transaction = db.begin_key_write().await.expect("begin key write");
     transaction.rollback().await.expect("rollback");
+    let transaction = db
+        .begin_coordination_write()
+        .await
+        .expect("begin coordination write");
+    transaction.rollback().await.expect("rollback");
     db.can_connect().await.expect("read pool");
     db.meta_set("close_probe", "1").await.expect("writer pool");
 
     let mut admin = server.admin().await;
     let before = ferrofin_connections(&mut admin, &database).await;
     assert!(
-        before >= 3,
-        "expected the read, writer and config pools to hold connections, got {before}"
+        before >= 4,
+        "expected the read, writer, config and coordination pools to hold connections, got {before}"
     );
 
     db.close().await;

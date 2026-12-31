@@ -1577,10 +1577,11 @@ mod tests {
         std::fs::write(&segment, b"segment-bytes").unwrap();
         let init = staging.join("shared-out-1.ts");
         std::fs::write(&init, b"init-bytes").unwrap();
-        // A foreign temp file in the shared root is also left for the sweep:
-        // boot has no ownership over it and must not delete across pods.
-        let stale = std::path::PathBuf::from(paths.transcode_path()).join("other-pod.tmp");
-        std::fs::write(&stale, b"x").unwrap();
+        // A foreign root-level temp file is also left untouched: boot has no
+        // ownership over it, and the sweep only prunes inside known output
+        // generation directories, never unknown files at the shared root.
+        let root_tmp = std::path::PathBuf::from(paths.transcode_path()).join("other-pod.tmp");
+        std::fs::write(&root_tmp, b"x").unwrap();
 
         // Boot a second server (pod B) against the same shared transcode root
         // and the cluster database: it must leave pod A's generation intact.
@@ -1623,8 +1624,8 @@ mod tests {
         );
         assert_eq!(std::fs::read(&init).unwrap(), b"init-bytes");
         assert!(
-            stale.is_file(),
-            "another pod's temp entry is left to the sweep"
+            root_tmp.is_file(),
+            "a foreign root-level file is left untouched by boot"
         );
 
         // The ownership row still names pod A's generation and fence.

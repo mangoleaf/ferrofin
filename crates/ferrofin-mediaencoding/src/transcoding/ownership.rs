@@ -467,7 +467,13 @@ impl TranscodeOwnership {
     ) -> Result<ClaimOutcome, DbError> {
         let mut transaction = coordination(&self.db).await?;
         cluster_transcodes::lock_output(&mut transaction, &job.output_id).await?;
-        let existing = cluster_transcodes::by_id(&mut transaction, &job.output_id).await?;
+        // Lock the row as well as the output advisory lock: heartbeats,
+        // finish/release and drain do not take the advisory lock, so
+        // `FOR UPDATE` gives the live/attach decision a snapshot they cannot
+        // change until this transaction commits (same advisory -> row order as
+        // drain, no deadlock with heartbeat row updates).
+        let existing =
+            cluster_transcodes::by_id_for_update(&mut transaction, &job.output_id).await?;
         let now = cluster_transcodes::db_now_ms(&mut transaction).await?;
         if let Some(row) = &existing {
             let decision = cluster_transcodes::retry_decision(row, now);
@@ -631,7 +637,8 @@ impl TranscodeOwnership {
         )
         .await?;
         let Some(acquired) = acquired else {
-            let existing = cluster_transcodes::by_id(&mut transaction, &job.output_id).await?;
+            let existing =
+                cluster_transcodes::by_id_for_update(&mut transaction, &job.output_id).await?;
             if existing.as_ref().is_some_and(|row| row.state == "reaping") {
                 transaction.rollback().await?;
                 return Err(DbError::TranscodeOwnership(
@@ -1918,60 +1925,66 @@ mod tests {
     /// another connection holding the database-wide writer advisory lock past
     /// the job TTL: ownership stays with the same fence and the db-clock lease
     /// stays live.
-    #[tokio::test]
-    async fn owned_transcode_heartbeat_survives_global_writer_lock_on_postgres() {
-        let Some(server) = ferrofin_db::test_support::postgres::TestServer::from_env() else {
-            return;
-        };
-        let test = server.migrated().await;
-        let db_new = test.open().await;
-        let db_holder = test.open().await;
-        let root = tempfile::tempdir().expect("share");
-        let mut ownership = TranscodeOwnership::new(db_new.clone(), "pod-a");
-        ownership.ttl_ms = 300;
-        let request = job(root.path(), "lock-out", 1, "args");
-        let owned = match ownership.claim(&request).await.expect("claim") {
-            ClaimOutcome::Acquired(owned) => owned,
-            other => panic!("fresh row should be acquired: {other:?}"),
-        };
-        let fence = owned.token();
+    mod postgres {
+        use super::*;
 
-        let holder = db_holder
-            .writer()
-            .begin_write()
-            .await
-            .expect("hold database-wide writer lock");
-        for step in 0..6_i64 {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            if step % 2 == 0 {
-                assert_eq!(
-                    owned.publish_segment(step).await.expect("publish"),
-                    PublishOutcome::Published
-                );
-            } else {
-                assert!(
-                    owned.heartbeat(None).await.expect("heartbeat"),
-                    "the transcode fence stayed live past the TTL under the global writer lock"
-                );
+        #[tokio::test]
+        async fn owned_transcode_heartbeat_survives_global_writer_lock_on_postgres() {
+            let Some(server) = ferrofin_db::test_support::postgres::TestServer::from_env() else {
+                return;
+            };
+            let test = server.migrated().await;
+            let db_new = test.open().await;
+            let db_holder = test.open().await;
+            let root = tempfile::tempdir().expect("share");
+            let mut ownership = TranscodeOwnership::new(db_new.clone(), "pod-a");
+            // 2 s TTL with 400 ms steps: five times the scheduling margin
+            // while the loop still runs longer than one full TTL.
+            ownership.ttl_ms = 2_000;
+            let request = job(root.path(), "lock-out", 1, "args");
+            let owned = match ownership.claim(&request).await.expect("claim") {
+                ClaimOutcome::Acquired(owned) => owned,
+                other => panic!("fresh row should be acquired: {other:?}"),
+            };
+            let fence = owned.token();
+
+            let holder = db_holder
+                .writer()
+                .begin_write()
+                .await
+                .expect("hold database-wide writer lock");
+            for step in 0..6_i64 {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                if step % 2 == 0 {
+                    assert_eq!(
+                        owned.publish_segment(step).await.expect("publish"),
+                        PublishOutcome::Published
+                    );
+                } else {
+                    assert!(
+                        owned.heartbeat(None).await.expect("heartbeat"),
+                        "the transcode fence stayed live past the TTL under the global writer lock"
+                    );
+                }
             }
+            let mut reader = db_new.pool().acquire().await.expect("reader");
+            let row = cluster_transcodes::by_id(&mut reader, "lock-out")
+                .await
+                .expect("read")
+                .expect("row");
+            let now = cluster_transcodes::db_now_ms(&mut reader)
+                .await
+                .expect("clock");
+            assert_eq!(row.owner_instance_id.as_deref(), Some("pod-a"));
+            assert_eq!(row.fencing_token, fence);
+            assert!(
+                row.lease_expires_at_ms > now,
+                "the lease is still live after the heartbeat loop ran past its TTL"
+            );
+            assert_eq!(row.completed_segment, 4);
+            holder.rollback().await.expect("release writer lock");
+            owned.finish_and_release("finished", None).await;
         }
-        let mut reader = db_new.pool().acquire().await.expect("reader");
-        let row = cluster_transcodes::by_id(&mut reader, "lock-out")
-            .await
-            .expect("read")
-            .expect("row");
-        let now = cluster_transcodes::db_now_ms(&mut reader)
-            .await
-            .expect("clock");
-        assert_eq!(row.owner_instance_id.as_deref(), Some("pod-a"));
-        assert_eq!(row.fencing_token, fence);
-        assert!(
-            row.lease_expires_at_ms > now,
-            "the lease is still live after 600 ms > 300 ms TTL"
-        );
-        assert_eq!(row.completed_segment, 4);
-        holder.rollback().await.expect("release writer lock");
-        owned.finish_and_release("finished", None).await;
     }
 
     #[test]

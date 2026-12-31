@@ -139,10 +139,12 @@ and segments; boot leaves them untouched. The upstream
 
 Cleanup ownership on the shared root is the DB fence plus the lease-held
 sweep (`ha_transcodes`): `sweep:transcodes` prunes only sealed old generations
-past the client window, terminal rows past retention, stale `.tmp` files and
-orphan trees without a row; a live row's current generation is never deleted,
-and reap/recovery transactions are row-locked/fenced. Test:
+past the client window, terminal rows past retention, stale `.tmp` files inside
+a known output's generation directories and orphan output trees without a row;
+a live row's current generation is never deleted, and reap/recovery
+transactions are row-locked/fenced. Unknown files at the root, including
+root-level `.tmp` entries, are not swept. Test:
 `build_media_encoding_with_cluster_ownership_keeps_another_pods_generation`
 boots a second server configuration against the same root while pod A owns an
-active generation and asserts its playlist/segments/init stay intact along with
-a foreign temp file pending sweep.
+active generation and asserts its playlist/segments/init and a foreign root
+temp file stay intact.

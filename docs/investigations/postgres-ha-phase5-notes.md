@@ -118,7 +118,10 @@ the monotonic fence predicates instead of the global lock.
 
 - `ha_leases` acquire/renew/release, `ha_claims` scan/recording/tuner claims and
   heartbeats, `ownership.rs` transcode heartbeat/fenced publish/assignment and
-  `ha_transcodes` sweep transactions all use the coordination pool.
+  `ha_transcodes`/`ha_drain` fence and sweep transactions use the coordination
+  pool. SyncPlay and Quick Connect still run `still_owned` inside their
+  writer-pool row-locked `begin_row_write()` transactions; those take the lease
+  row lock, not the database-wide writer lock.
 - `ha_drain` hands each owned row off in its own short coordination transaction:
   `lock_output` + `by_id_for_update` (`SELECT ... FOR UPDATE`), re-reads the
   committed cursor under the row lock, then commits `handoff` + `release`
@@ -127,17 +130,25 @@ the monotonic fence predicates instead of the global lock.
   pool.
 - Long scans stay bounded: `save_scanned_items` writes one statement per item
   and repair partitions commit `REPAIR_PARTITION` slices, so the global writer
-  lock is held per short statement, not per scan pass. Migrations are
-  expand-only `CREATE TABLE`/`CREATE INDEX` files under sqlx's own lock, do not
-  alter `FerrofinLeases`/`FerrofinTranscodeJobs`, and keep the schema
-  compatibility level unchanged.
+  lock is held per short statement, not per scan pass. This change adds no
+  migration or schema. Existing expand migrations in the branch are additive
+  `ADD COLUMN`s on `FerrofinTranscodeJobs` (`0073`/`0075`/`0077`) and
+  `FerrofinInstances` (`0074`); they take a brief `ACCESS EXCLUSIVE` lock on
+  that table (metadata-only on PostgreSQL 17), so a pending `ALTER` can briefly
+  queue `FerrofinTranscodeJobs` heartbeats behind its 3 s lock-timeout/retry
+  attempt. They do not rewrite or backfill rows, do not alter `FerrofinLeases`,
+  run under sqlx's own migrator lock, and keep the schema compatibility level
+  unchanged.
 - Failure remains fail-closed on the database clock: if a renewal cannot renew
   past its TTL it marks the lease lost and the work stops.
 
-PostgreSQL regression test
-`postgres_heartbeats_survive_the_database_wide_writer_lock_past_ttl` holds the
-global writer advisory lock on one connection past a short TTL, proves the old
-`writer().begin_write()` path blocks past the TTL and then renews too late
-(fence lost), and proves the lease renewal and transcode fenced publish keep
-their rows through the coordination pool. `owned_transcode_heartbeat_survives_global_writer_lock_on_postgres`
-exercises the same with `TranscodeOwnership`/`OwnedTranscode`.
+PostgreSQL regression tests (both under a `postgres` test module, so the
+PostgreSQL suite counts them as needing a server)
+`ha_leases::tests::postgres::postgres_heartbeats_survive_the_database_wide_writer_lock_past_ttl`
+and
+`ownership::tests::postgres::owned_transcode_heartbeat_survives_global_writer_lock_on_postgres`
+hold the global writer advisory lock on one connection past a TTL with wide
+margins, prove the old `writer().begin_write()` path blocks past the TTL and
+then renews too late (fence lost), and prove the lease renewal and transcode
+fenced publish keep their rows through the coordination pool (the second with
+`TranscodeOwnership`/`OwnedTranscode`).

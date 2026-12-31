@@ -857,8 +857,10 @@ lease-held sweep (`ha_transcodes`, section 8.5):
   playlist, init or segments;
 - `sweep:transcodes` is a database lease; only its holder prunes, and only
   entries the rows fence off - sealed old generations past the client window,
-  terminal rows past retention, stale `.tmp` files, or orphan directories with
-  no row (quarantined and renamed under the per-output lock);
+  terminal rows past retention, stale `.tmp` files inside a known output's
+  generation directories, or orphan output directories with no row (quarantined
+  and renamed under the per-output lock). Unknown files at the transcode root,
+  including root-level `.tmp` files, are left untouched;
 - a live row's current generation (`fence == row.FencingToken`) is never
   deleted, and every reap/recovery transaction is row-locked/fenced against
   concurrent acquire.
@@ -866,8 +868,9 @@ lease-held sweep (`ha_transcodes`, section 8.5):
 The unit test
 `build_media_encoding_with_cluster_ownership_keeps_another_pods_generation`
 boots a second server configuration against the same shared root while pod A
-owns an active generation and asserts the playlist, segment, init and foreign
-temp file are all untouched, with the ownership row still naming pod A.
+owns an active generation and asserts the playlist, segment, init and a foreign
+root-level temp file are all untouched, with the ownership row still naming pod
+A.
 
 ## 9. Shutdown and handoff
 

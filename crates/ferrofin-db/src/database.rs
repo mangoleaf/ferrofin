@@ -93,12 +93,13 @@ pub struct ImageParentRow {
     pub normalization_gain: Option<f64>,
 }
 
-/// A handle to Ferrofin's database, wrapping two connection pools: a
-/// multi-connection **reader** pool ([`Database::pool`]) and a
-/// single-connection **writer** pool ([`Database::writer`]). SQLite adds private
-/// one-connection pools for [`Database::snapshot_to`] and for the WAL
-/// checkpoints, which a background task runs so that no commit on the writer
-/// waits for one.
+/// A handle to Ferrofin's database, wrapping its connection pools: a
+/// multi-connection **reader** pool ([`Database::pool`]), a single-connection
+/// **writer** pool ([`Database::writer`]), a per-key **configuration** pool
+/// and, on PostgreSQL, a **coordination** pool for row-locked HA heartbeats and
+/// fenced writes. SQLite adds private one-connection pools for
+/// [`Database::snapshot_to`] and for the WAL checkpoints, which a background
+/// task runs so that no commit on the writer waits for one.
 ///
 /// SQLite under WAL serves many concurrent readers but exactly one writer at a
 /// time. Funnelling every write through a 1-connection pool turns would-be
@@ -157,7 +158,7 @@ impl BackendParts {
     }
 }
 
-/// What a [`Database`] on SQLite has besides its two pools.
+/// What a [`Database`] on SQLite has besides its reader/writer pools.
 #[derive(Debug, Clone)]
 pub(crate) struct SqliteParts {
     /// One connection, opened on first use, for [`Database::snapshot_to`], so
@@ -415,7 +416,7 @@ impl Database {
         Ok(Self::on_postgres(pools))
     }
 
-    /// The handle over PostgreSQL's two pools.
+    /// The handle over PostgreSQL's pools.
     pub(crate) fn on_postgres(pools: PostgresPools) -> Self {
         Self {
             pool: Pool::Postgres(pools.read),

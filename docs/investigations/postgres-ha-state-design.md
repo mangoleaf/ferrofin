@@ -637,8 +637,12 @@ on a dedicated PostgreSQL coordination pool (`PostgresPools::coord`, the writer
 pool unchanged on SQLite), entered through
 `Database::begin_coordination_write()`:
 
-- lease acquire, renew, release and `still_owned` fence checks
-  (`ha_leases`, `cluster_leases`);
+- lease acquire, renew, release and the `still_owned` fence checks on
+  coordination transactions (`ha_leases`, `cluster_leases`, `ha_transcodes`,
+  `ha_drain`). SyncPlay and Quick Connect still run `still_owned` inside their
+  writer-pool row-locked `begin_row_write()` transactions; those take the lease
+  row lock and wait on a renewal only at that row, not on the database-wide
+  writer lock;
 - scan/recording/tuner claims and heartbeats (`ha_claims`,
   `cluster_scan_requests`, `cluster_livetv`);
 - transcode acquire/heartbeat/fenced segment publish/assignment
@@ -667,13 +671,20 @@ change expiry.
   row) slices. The writer lock is held for short statements, not the scan.
   Even when a batch or admin operation does hold it, lease/ownership heartbeats
   are on the coordination pool and keep renewing.
-- PostgreSQL migrations run on their own connection under sqlx's migrator lock,
-  each migration in its own short transaction with a 3 s `lock_timeout` and a
-  bounded retry/pause loop. Expand migrations never alter `FerrofinLeases` or
-  `FerrofinTranscodeJobs`: they only `CREATE TABLE`/`CREATE INDEX` (plus an
-  idempotent `FerrofinMeta` seed), so lease tables are not locked or rewritten
-  and the previous version remains compatible (schema compatibility level
-  unchanged, section 5.3).
+- This coordination-pool change adds no migration and no schema. PostgreSQL
+  migrations run on their own connection under sqlx's migrator lock, each in
+  its own short transaction with a 3 s `lock_timeout` and a bounded
+  retry/pause loop. Existing expand migrations in this branch are additive:
+  `0073`/`0075`/`0077` add columns to `FerrofinTranscodeJobs` and `0074` adds
+  columns to `FerrofinInstances`; `FerrofinLeases` is not altered. `ADD COLUMN`
+  with defaults is metadata-only on PostgreSQL 17, but each statement takes a
+  brief `ACCESS EXCLUSIVE` lock on its table. A pending `ALTER` on
+  `FerrofinTranscodeJobs` can therefore briefly queue that table's heartbeats
+  behind the lock attempt (bounded by the 3 s lock timeout and retry loop), but
+  migrations do not rewrite or backfill lease/transcode rows, do not hold a
+  long transaction, and are not on the database-wide writer lock path. The
+  previous version remains compatible (schema compatibility level unchanged,
+  section 5.3).
 - If the database is truly unreachable or a row lock is held past the TTL, the
   existing fail-closed deadline applies: the renewal task marks the lease lost
   and the work stops (`ha_leases::HeartbeatDeadline`, `OwnedTranscode` lost-fence
@@ -681,12 +692,12 @@ change expiry.
   prove it holds.
 
 The PostgreSQL regression test
-`postgres_heartbeats_survive_the_database_wide_writer_lock_past_ttl` holds the
-global writer advisory lock on one connection past a short TTL, shows the old
-`writer().begin_write()` path blocks past that TTL and later renews too late
-(fence lost), and proves the lease renewal and transcode fenced publish keep
-owning their rows through the coordination pool. The shared-volume startup
-behaviour is documented in `postgres-transcode-design.md` section 8.7.
+`ha_leases::tests::postgres::postgres_heartbeats_survive_the_database_wide_writer_lock_past_ttl`
+holds the global writer advisory lock on one connection past a short TTL, shows
+the old `writer().begin_write()` path blocks past that TTL and later renews too
+late (fence lost), and proves the lease renewal and transcode fenced publish
+keep owning their rows through the coordination pool. The shared-volume
+startup behaviour is documented in `postgres-transcode-design.md` section 8.7.
 
 ## 5. Migrations and expand/contract (HA-13)
 

@@ -54,11 +54,15 @@ an item, person, genre or studio, because each is stored twice, once for sorting
   may take `I` and `i` for two letters, and the index would miss titles: Ferrofin then makes none,
   removes one that a dump brought, and says so in the log.
 - **Enough connections.** Ferrofin opens up to `FERROFIN_DB_POOL` connections to read (one per CPU
-  core by default), one to write, and up to four for per-key configuration writes. A backup and the
-  "Optimize database" task open one more each while they run. A library scan does so for a moment
-  when it has added many items, and a start until the index of the search is there. During a
-  Kubernetes rolling update there are two servers. PostgreSQL allows 100 connections in all by
-  default (`max_connections`).
+  core by default), one to write, up to four for per-key configuration writes, and up to eight on
+  its coordination pool (lease, claim, transcode-ownership and presence heartbeats and their
+  fenced writes). Each server therefore holds up to `FERROFIN_DB_POOL + 13` pooled connections. A
+  backup and the "Optimize database" task open one more each while they run. A library scan does
+  so for a moment when it has added many items, and a start until the index of the search is there.
+  During a Kubernetes rolling update there are two servers, so budget `2 * (FERROFIN_DB_POOL + 13)`
+  connections plus those ephemeral ones. PostgreSQL allows 100 connections in all by default
+  (`max_connections`), so a high-core host may need to raise `max_connections` or lower
+  `FERROFIN_DB_POOL`.
 - **No `PGHOST`, `PGPASSWORD` or other variables of PostgreSQL's own clients** where Ferrofin runs
   ([the list](CONFIG.md#database)). It does not start with them.
 - **A short way to the PostgreSQL server.** Every query crosses the network between the two, and a
@@ -620,7 +624,7 @@ These start with `cannot use the PostgreSQL database:`.
 | ``the server refused the login: it has no such user, or its `pg_hba.conf` does not allow this user, database, address or TLS mode; check …`` | Add a line for this user, database and address to `pg_hba.conf`, and reload PostgreSQL. If the line starts with `hostssl`, the connection needs TLS. |
 | `the server has no such database: check database.name (FERROFIN_DATABASE_NAME)` | Create the database, or correct the name. |
 | `database.user (FERROFIN_DATABASE_USER) may not connect to the database in database.name (FERROFIN_DATABASE_NAME)` | `GRANT CONNECT ON DATABASE … TO …`, or make the user its owner. |
-| ``the server has no connection left: raise its `max_connections`, or lower `db_pool` (FERROFIN_DB_POOL)`` | As it says. A limit on the user (`CONNECTION LIMIT`) gives the same message. |
+| ``the server has no connection left: raise its `max_connections`, or lower `db_pool` (FERROFIN_DB_POOL)`` | As it says. Each server holds up to `db_pool` read connections plus 13 fixed pooled connections (one writer, four configuration, eight coordination); two servers during a rolling update need `2 * (db_pool + 13)` plus ephemeral ones. A limit on the user (`CONNECTION LIMIT`) gives the same message. |
 | `the server at database.host (FERROFIN_DATABASE_HOST) is starting up or shutting down` | Start Ferrofin again in a moment. |
 | `the server refused the connection with SQLSTATE …; its log says why` | Read PostgreSQL's log. `08P01` comes from [PgBouncer](#pgbouncer). |
 | `the TLS connection failed: …` | `server does not support TLS`: turn TLS on in PostgreSQL, or use `prefer`. `UnknownIssuer`: name the authority that signed the server's certificate in `ssl_root_cert`. `certificate not valid for name`: set `host` to a name in the certificate. |
