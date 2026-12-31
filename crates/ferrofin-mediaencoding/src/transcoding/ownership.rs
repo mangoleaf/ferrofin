@@ -173,18 +173,73 @@ impl TranscodeOwnership {
     }
 
     /// Claims the output for this pod, returning its generation, or attaches
-    /// to the generation another live owner holds.
-    ///
-    /// The acquire and its generation naming happen in one writing
-    /// transaction: on PostgreSQL the database-wide writer lock serialises two
-    /// pods racing for the same output, so exactly one acquires and the other
-    /// attaches (DT-02).
+    /// to the generation another live owner holds (no local placement check;
+    /// used by tests that exercise rows directly).
     ///
     /// # Errors
     /// A database error.
-    #[allow(clippy::too_many_lines)]
     pub async fn claim(&self, job: &TranscodeJob) -> Result<ClaimOutcome, DbError> {
+        self.claim_inner(job, None).await
+    }
+
+    /// Claims the output after checking local placement **only if this pod
+    /// would actually acquire** a new generation. An existing live row is
+    /// attached first (DT-05: a read-only/full/draining/no-encoder pod still
+    /// attaches and serves); the snapshot and the acquire run in the same
+    /// writer transaction, so concurrent starts on one pod cannot both pass
+    /// the cap and overcommit `MaxJobs`/`MaxHwJobs` (R4).
+    ///
+    /// # Errors
+    /// A database error, or a placement refusal typed as
+    /// [`DbError::TranscodeOwnership`].
+    pub async fn claim_with_placement(
+        &self,
+        job: &TranscodeJob,
+        need: &TranscodeNeed<'_>,
+        hardware_job: bool,
+    ) -> Result<ClaimOutcome, DbError> {
+        self.claim_inner(job, Some((need, hardware_job))).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn claim_inner(
+        &self,
+        job: &TranscodeJob,
+        placement: Option<(&TranscodeNeed<'_>, bool)>,
+    ) -> Result<ClaimOutcome, DbError> {
         let mut transaction = self.db.writer().begin_write().await?;
+        let existing = cluster_transcodes::by_id(&mut transaction, &job.output_id).await?;
+        let now = cluster_transcodes::db_now_ms(&mut transaction).await?;
+        let live = existing.as_ref().is_some_and(|row| {
+            row.owner_instance_id.is_some()
+                && row.lease_expires_at_ms > now
+                && !matches!(row.state.as_str(), "finished" | "failed")
+        });
+        if live {
+            let row = existing.expect("a live row exists");
+            transaction.commit().await?;
+            if row.hash_version != job.hash_version {
+                return Ok(ClaimOutcome::HashMismatch {
+                    existing: row.hash_version,
+                    expected: job.hash_version,
+                });
+            }
+            if row.args_hash != job.args_hash {
+                tracing::debug!(
+                    output_id = %job.output_id,
+                    owner = row.owner_instance_id.as_deref().unwrap_or(""),
+                    "attaching to a generation whose planned arguments differ"
+                );
+            }
+            return Ok(ClaimOutcome::Attached(TranscodeGeneration::from_row(&row)));
+        }
+        if let Some((need, hardware_job)) = placement
+            && let Err(refusal) =
+                placement_check(&mut transaction, &self.owner, need, hardware_job).await
+        {
+            transaction.rollback().await?;
+            return Err(refusal);
+        }
         let acquired =
             cluster_transcodes::acquire(&mut transaction, job, &self.owner, self.ttl_ms).await?;
         let Some(acquired) = acquired else {
@@ -200,16 +255,6 @@ impl TranscodeOwnership {
                     existing: row.hash_version,
                     expected: job.hash_version,
                 });
-            }
-            if row.args_hash != job.args_hash {
-                // Another pod's argv for the same output may legitimately
-                // differ (event vs segment/seek plan); attach still waits on
-                // the same generation row, and ArgsHash is diagnostic only.
-                tracing::debug!(
-                    output_id = %job.output_id,
-                    owner = row.owner_instance_id.as_deref().unwrap_or(""),
-                    "attaching to a generation whose planned arguments differ"
-                );
             }
             return Ok(ClaimOutcome::Attached(TranscodeGeneration::from_row(&row)));
         };
@@ -273,7 +318,7 @@ impl TranscodeOwnership {
             fence: acquired.fence,
             staging_dir: staging_string,
             playlist_path: playlist_string,
-            init_path: init_string.clone(),
+            init_path: init_string,
             play_session_id: job.play_session_id.clone(),
             device_id: job.device_id.clone(),
             user_id: job.user_id.clone(),
@@ -306,97 +351,87 @@ impl TranscodeOwnership {
         let row = cluster_transcodes::by_id(&mut connection, output_id).await?;
         Ok(row.as_ref().map(TranscodeGeneration::from_row))
     }
+}
 
-    /// Checks this pod against the cluster placement order for `need` (DT-04).
-    ///
-    /// Returns `Ok(preferred)` where `preferred` is the first candidate another
-    /// pod would be, if this pod may still execute locally. Placement fails
-    /// closed: a pod with no live serving presence row, no remaining slot cap,
-    /// or without an encoder for the job is refused rather than admitted. The
-    /// row's `MaxJobs`/`MaxHwJobs` backstop a capabilities JSON that predates
-    /// the caps or is `{}`.
-    ///
-    /// # Errors
-    /// A database error, or a refusal typed as [`DbError::TranscodeOwnership`].
-    pub async fn check_local_placement(
-        &self,
-        need: &TranscodeNeed<'_>,
-        hardware_job: bool,
-    ) -> Result<Option<String>, DbError> {
-        use ferrofin_traits::media_encoding::{NodeCapacity, TranscodeCapabilities};
+/// Checks `owner` against the cluster placement snapshot on `conn` (the same
+/// transaction that will acquire the row). Fails closed on missing serving
+/// presence, zero capacity, missing encoder and full hardware slots.
+async fn placement_check(
+    conn: &mut ferrofin_db::sql::Conn<'_>,
+    owner: &str,
+    need: &TranscodeNeed<'_>,
+    hardware_job: bool,
+) -> Result<(), DbError> {
+    use ferrofin_traits::media_encoding::{NodeCapacity, TranscodeCapabilities};
 
-        let mut connection = self.db.pool().acquire().await?;
-        let instances = ferrofin_db::cluster::live_instances(&mut connection).await?;
-        let loads = cluster_transcodes::active_load(&mut connection).await?;
-        drop(connection);
-        if !instances
-            .iter()
-            .any(|row| row.id == self.owner && row.role == "serving")
-        {
-            return Err(DbError::TranscodeOwnership(
-                "this pod has no live serving presence row".to_owned(),
-            ));
-        }
-        let mut load_by_owner: std::collections::HashMap<String, (i64, i64)> = loads
-            .into_iter()
-            .map(|load| {
-                (
-                    load.owner_instance_id,
-                    (load.active_jobs, load.active_hw_jobs),
-                )
-            })
-            .collect();
-        let nodes: Vec<NodeCapacity> = instances
-            .into_iter()
-            .map(|row| {
-                let parsed: TranscodeCapabilities =
-                    serde_json::from_str(&row.capabilities).unwrap_or_default();
-                let max_jobs = if parsed.max_jobs > 0 {
-                    parsed.max_jobs
-                } else {
-                    u32::try_from(row.max_jobs.max(0)).unwrap_or(u32::MAX)
-                };
-                let max_hw_jobs = if parsed.max_hw_jobs > 0 {
-                    parsed.max_hw_jobs
-                } else {
-                    u32::try_from(row.max_hw_jobs.max(0)).unwrap_or(u32::MAX)
-                };
-                let capabilities = TranscodeCapabilities {
-                    encoders: parsed.encoders,
-                    hwaccels: parsed.hwaccels,
-                    max_jobs,
-                    max_hw_jobs,
-                };
-                let (active_jobs, active_hw_jobs) =
-                    load_by_owner.remove(&row.id).unwrap_or_default();
-                NodeCapacity {
-                    instance_id: row.id,
-                    role: row.role,
-                    presence_valid: true,
-                    capabilities,
-                    active_jobs: u32::try_from(active_jobs.max(0)).unwrap_or(u32::MAX),
-                    active_hw_jobs: u32::try_from(active_hw_jobs.max(0)).unwrap_or(u32::MAX),
-                }
-            })
-            .collect();
-        let ordered = crate::transcoding::placement::order_candidates(need, &nodes);
-        if !ordered.iter().any(|id| id == &self.owner) {
-            return Err(DbError::TranscodeOwnership(format!(
-                "placement has no slot or encoder for {} on this node",
-                need.output_codec.unwrap_or("copy")
-            )));
-        }
-        if hardware_job
-            && let Some(me) = nodes.iter().find(|node| node.instance_id == self.owner)
-            && me.capabilities.max_hw_jobs > 0
-            && me.active_hw_jobs >= me.capabilities.max_hw_jobs
-        {
-            return Err(DbError::TranscodeOwnership(
-                "no free hardware transcode slot on this node".to_owned(),
-            ));
-        }
-        Ok(ordered.into_iter().next().filter(|id| id != &self.owner))
+    let instances = ferrofin_db::cluster::live_instances(conn).await?;
+    let loads = cluster_transcodes::active_load(conn).await?;
+    if !instances
+        .iter()
+        .any(|row| row.id == owner && row.role == "serving")
+    {
+        return Err(DbError::TranscodeOwnership(
+            "this pod has no live serving presence row".to_owned(),
+        ));
     }
+    let mut load_by_owner: std::collections::HashMap<String, (i64, i64)> = loads
+        .into_iter()
+        .map(|load| {
+            (
+                load.owner_instance_id,
+                (load.active_jobs, load.active_hw_jobs),
+            )
+        })
+        .collect();
+    let nodes: Vec<NodeCapacity> = instances
+        .into_iter()
+        .map(|row| {
+            let parsed: TranscodeCapabilities =
+                serde_json::from_str(&row.capabilities).unwrap_or_default();
+            let max_jobs = if parsed.max_jobs > 0 {
+                parsed.max_jobs
+            } else {
+                u32::try_from(row.max_jobs.max(0)).unwrap_or(u32::MAX)
+            };
+            let max_hw_jobs = if parsed.max_hw_jobs > 0 {
+                parsed.max_hw_jobs
+            } else {
+                u32::try_from(row.max_hw_jobs.max(0)).unwrap_or(u32::MAX)
+            };
+            let capabilities = TranscodeCapabilities {
+                encoders: parsed.encoders,
+                hwaccels: parsed.hwaccels,
+                max_jobs,
+                max_hw_jobs,
+            };
+            let (active_jobs, active_hw_jobs) = load_by_owner.remove(&row.id).unwrap_or_default();
+            NodeCapacity {
+                instance_id: row.id,
+                role: row.role,
+                presence_valid: true,
+                capabilities,
+                active_jobs: u32::try_from(active_jobs.max(0)).unwrap_or(u32::MAX),
+                active_hw_jobs: u32::try_from(active_hw_jobs.max(0)).unwrap_or(u32::MAX),
+            }
+        })
+        .collect();
+    let ordered = crate::transcoding::placement::order_candidates(need, &nodes);
+    if !ordered.iter().any(|id| id == owner) {
+        return Err(DbError::TranscodeOwnership(format!(
+            "placement has no slot or encoder for {} on this node",
+            need.output_codec.unwrap_or("copy")
+        )));
+    }
+    if hardware_job
+        && let Some(me) = nodes.iter().find(|node| node.instance_id == owner)
+        && me.capabilities.max_hw_jobs > 0
+        && me.active_hw_jobs >= me.capabilities.max_hw_jobs
+    {
+        return Err(DbError::TranscodeOwnership(
+            "no free hardware transcode slot on this node".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// One job's held ownership row: output id, owner, fencing token and

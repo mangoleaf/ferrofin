@@ -114,7 +114,7 @@ pub struct AcquiredJob {
     pub completed_segment: i64,
 }
 
-/// Every column of `FerrofinTranscodeJobs`, in table order.
+/// Every column of `FerrofinTranscodeJobs`, in projection order.
 macro_rules! columns {
     () => {
         r#""OutputId", "HashVersion", "OutputKind", "Encodes", "Hardware", "SegmentContainer",
@@ -560,6 +560,18 @@ pub async fn release(
         .map_err(DbError::from)?
         .rows_affected()
         == 1)
+}
+
+/// The database clock in milliseconds, for SQL in the same transaction
+/// (`acquire`'s WHERE clause reads entries at the same instant).
+///
+/// # Errors
+/// A database error.
+pub async fn db_now_ms(conn: &mut Conn<'_>) -> Result<i64> {
+    sql::query_scalar::<i64>(concat!("SELECT ", now_ms_sql!()))
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(DbError::from)
 }
 
 /// The job row, if any.

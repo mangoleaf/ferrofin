@@ -26,17 +26,21 @@ onto the Phase 5 transcode ownership foundation (migrations 0071/0072).
   under another `HashVersion` is refused as typed `Busy`; `ArgsHash` is
   diagnostic only (different legitimate plans for one output, such as event
   versus segment/seek argv, still attach to the same row).
-- **Claim and generations.** `TranscodeOwnership::claim` runs acquire and
-  generation naming in one writing transaction (PostgreSQL's writer pool takes
-  the database-wide write lock, so racing pods serialise; this is coarser than
-  a per-output advisory lock and noted for scale). A fresh acquisition or
-  takeover gets fence `F`, `RunStartSegment = previous CompletedSegment + 1`,
-  and staging `{transcode_root}/{OutputId}/gen-{F:010}` with playlist and init
-  paths inside it. A live row returns `Attached` with the current generation.
-  A terminal row can be re-acquired even before its release completes.
-  Progressive jobs are the documented exception: they are one growing file, so
-  their row keeps the canonical output path (no generation directory) and
-  attach waits on that file.
+- **Claim and generations.** `TranscodeOwnership::claim_with_placement` runs
+  the live-row check, placement admission and acquire/naming in one writer
+  transaction (PostgreSQL's writer pool takes the database-wide write lock, so
+  racing pods and concurrent same-pod starts serialise; this is coarser than a
+  per-output advisory lock and noted for scale). An existing live row attaches
+  **before** any local placement admission: a full, draining or no-encoder pod
+  still attaches and serves read-only (DT-05/O-14). Placement runs only when
+  this pod would actually acquire a new generation, so two concurrent hardware
+  starts on one pod cannot both take the last `MaxHwJobs` slot. A fresh
+  acquisition or takeover gets fence `F`, `RunStartSegment = previous
+  CompletedSegment + 1`, and staging `{transcode_root}/{OutputId}/gen-{F:010}`
+  with playlist and init paths inside it. A terminal row can be re-acquired
+  even before its release completes. Progressive jobs are the documented
+  exception: they are one growing file, so their row keeps the canonical output
+  path (no generation directory) and attach waits on that file.
 - **Staging, single publisher and publish result (DT-02/03).** HLS ffmpeg writes
   segments and its private playlist (`.ffmpeg-{stem}.m3u8`) inside the
   generation directory. A serialized publish pass scans whole segments, fsyncs
@@ -44,11 +48,15 @@ onto the Phase 5 transcode ownership foundation (migrations 0071/0072).
   the SQL result is typed `Published | Noop | LostFence`, where `Noop` means
   the same live fence had already committed that cursor (a concurrent pass or a
   re-acquire below it) and never stops the ffmpeg. Only `LostFence` stops it.
-  After the commit, the playlist is published atomically by writing a temp
-  sibling, fsyncing it, renaming it over the served playlist and fsyncing the
-  directory. `set_process_id` is called immediately after spawn (real child pid
-  from `TranscodeChild::process_id`, or fake script pid), setting
-  `State = 'running'`; a lost fence at that point kills the new child.
+  After the commit (and on every later pass, even with no new segment, and on
+  the pass that releases an exited child) the playlist is published atomically
+  by writing a temp sibling, fsyncing it, renaming it over the served playlist
+  and fsyncing the directory; copy errors are logged and retried by the next
+  pass. A live-playlist request on another pod polls briefly until the served
+  copy matches ffmpeg's writer playlist. `set_process_id` is called immediately
+  after spawn (real child pid from `TranscodeChild::process_id`, or fake script
+  pid), setting `State = 'running'`; a lost fence or a DB failure at that point
+  kills the new child and fails the start.
 - **Read path (DT-05).** Every read resolves the row through
   `TranscodeOwnership::current`; the local job is not a fast path, so a paused
   former owner sees a successor's generation. With ownership configured, a
@@ -62,7 +70,9 @@ onto the Phase 5 transcode ownership foundation (migrations 0071/0072).
 - **Restart safety and cross-pod activity.** `kill_for_restart` on an attached
   entry only detaches the local entry and never lists or deletes the remote
   owner's generation files; an attached seek is refused with typed `Busy` until
-  a takeover protocol exists. Consumer activity and the served frontier are not
+  a takeover protocol exists, including the first seek request arriving on a
+  pod with no local attached entry yet; a foreign seek beyond the wait gap is
+  refused immediately instead of waiting out a timeout. Consumer activity and the served frontier are not
   yet shared across pods, so on PostgreSQL the owner-side idle reaper and
   rolling segment cleaner are disabled (DT-08 will replace them with DB-driven,
   fence-aware cleanup). This also prevents a lonely owner from deleting
@@ -99,10 +109,12 @@ onto the Phase 5 transcode ownership foundation (migrations 0071/0072).
   regressions cover concurrent/duplicate publish (`Noop` without killing),
   different-plan attach, released-generation `-start_number` injection, stale
   local-owner read resolution, progressive attach, same-manager duplicate
-  reuse, bounded attached waits, attached seek/file safety, shared-ownership
-  reaper/cleaner suppression, capability fallback/zero-capacity/hardware-load
-  admission, atomic playlist publish, and the pure deep tie-break/hardware-cap
-  scheduler cases.
+  reuse, bounded attached waits, attached seek/file safety and typed Busy for
+  attached init/foreign seek, shared-ownership reaper/cleaner suppression,
+  capability fallback/zero-capacity/hardware-load admission, attach on a
+  full/draining/no-encoder pod, concurrent hardware-start admission, atomic
+  playlist re-publication on later writer updates and after exit, legacy init
+  readiness, and the pure deep tie-break/hardware-cap scheduler cases.
 
 ## Remaining for the next slices
 
