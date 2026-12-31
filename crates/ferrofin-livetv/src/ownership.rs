@@ -147,7 +147,7 @@ impl HeldCapture {
     }
 
     /// A guard over a single process: nothing to claim, nothing to renew.
-    fn local() -> Self {
+    pub(crate) fn local() -> Self {
         Self {
             ownership: None,
             recording_id: String::new(),

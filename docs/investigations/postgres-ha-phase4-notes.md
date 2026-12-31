@@ -61,3 +61,13 @@ Recorded decisions and deviations from the design draft in
   appending to the same growing recording file. Child processes are killed on
   every exit path by RAII guards. The optional libfaketime HA-15 leg runs when
   `faketime` is installed on the host.
+
+- **Follow-up fixes.** Channel resolution for the tuner key runs only when
+  cluster ownership is attached; a missing channel or lookup error falls
+  through to the normal failed-capture settlement (`retry_counts`,
+  `RETRY_INTERVAL_SECONDS`, cleared pre-padding, no ghost recording) instead of
+  the short cluster-conflict retry. The recording-row write at capture start
+  and the pre-settlement side effects run behind the ownership fence.
+  `cluster_livetv::expire` currently runs before capture claims; a periodic
+  idle sweep remains a Phase 5+ follow-up when an ownership row has no timer
+  that fires again.

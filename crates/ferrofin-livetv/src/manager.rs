@@ -471,6 +471,9 @@ const PROGRAM_UPSERT_GUARD: &str = r#"
 /// tuner that another capture holds.
 const CAPTURE_CONFLICT_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Ceiling for the exponential retry delay of a refused cluster claim.
+const CAPTURE_CONFLICT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// The on-disk locations the Live TV engine reads and writes.
 ///
 /// Ports the three application paths the C# Live TV code reaches for:
@@ -666,6 +669,10 @@ pub struct FerrofinLiveTvManager {
     /// The cluster ownership a capture claims before its tuner opens (HA-07).
     /// Absent on SQLite, where the single process owns every capture.
     ownership: Option<Arc<dyn RecordingOwnership>>,
+    /// Per-timer attempts of the short retry loop after a refused cluster
+    /// claim (another pod's recording, or a busy tuner), for exponential
+    /// backoff.
+    conflict_retries: Arc<Mutex<HashMap<String, u32>>>,
 }
 
 /// The item-layer services the guide refresh needs to keep `BaseItems` in step
@@ -1541,6 +1548,7 @@ impl FerrofinLiveTvManager {
             schedules_direct,
             xmltv,
             ownership: None,
+            conflict_retries: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -7489,6 +7497,10 @@ impl FerrofinLiveTvManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
         self.read_retry_counts_lock().remove(id);
+        self.conflict_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
         for rows in self
             .unparseable_rows
             .lock()
@@ -7523,18 +7535,12 @@ impl FerrofinLiveTvManager {
             }
         }
         // Before the tuner opens: on PostgreSQL one pod owns the recording
-        // and holds its tuner (HA-07).
-        let tuner_key = match self.capture_tuner_key(&info).await {
-            Ok(key) => key,
-            Err(error) => {
-                tracing::warn!(
-                    timer_id = %info.id,
-                    %error,
-                    "live tv: cannot determine the capture's tuner; retrying"
-                );
-                self.retry_capture_later(&info);
-                return Ok(());
-            }
+        // and holds its tuner (HA-07). On SQLite there is no tuner ownership to
+        // claim, and the existing capture path resolves the channel itself.
+        let tuner_key = if self.ownership.is_some() {
+            self.capture_tuner_key(&info).await
+        } else {
+            None
         };
         let active = Arc::clone(&self.active_recordings);
         let firing_id = info.id.clone();
@@ -7557,7 +7563,13 @@ impl FerrofinLiveTvManager {
         )
         .await?
         {
-            ClaimOutcome::Acquired(claims) => claims,
+            ClaimOutcome::Acquired(claims) => {
+                self.conflict_retries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&info.id);
+                claims
+            }
             ClaimOutcome::RecordingHeldByPeer => {
                 tracing::info!(
                     timer_id = %info.id,
@@ -7588,12 +7600,26 @@ impl FerrofinLiveTvManager {
             return;
         }
         let id = info.id.clone();
+        let attempt = {
+            let mut retries = self
+                .conflict_retries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let attempt = retries.entry(id.clone()).or_insert(0);
+            *attempt = attempt.saturating_add(1);
+            *attempt
+        };
+        let multiplier = 1_u32 << (attempt.min(5) - 1);
+        let delay = CAPTURE_CONFLICT_RETRY
+            .saturating_mul(multiplier)
+            .min(CAPTURE_CONFLICT_RETRY_MAX);
         tracing::info!(
             timer_id = %id,
-            retry_in = ?CAPTURE_CONFLICT_RETRY,
+            attempt,
+            retry_in = ?delay,
             "live tv: retrying the recording's capture claim"
         );
-        self.schedule_fire(id, CAPTURE_CONFLICT_RETRY);
+        self.schedule_fire(id, delay);
     }
 
     /// The tuner a capture of `info` would hold, as the ownership's tuner
@@ -7601,19 +7627,21 @@ impl FerrofinLiveTvManager {
     /// tuner and different channels on different hosts do not conflict.
     /// `None` when the channel is unknown or gone (the open itself reports
     /// that).
-    async fn capture_tuner_key(
-        &self,
-        info: &TimerRecordingInfo,
-    ) -> Result<Option<String>, ServiceError> {
+    async fn capture_tuner_key(&self, info: &TimerRecordingInfo) -> Option<String> {
         match crate::guide_repository::channel_stream_source(&self.db, info.channel_id).await {
-            Ok(Some((_, tuner_host_id))) => {
-                Ok(Some(format!("{tuner_host_id}:{}", info.channel_id)))
+            Ok(Some((_, tuner_host_id))) => Some(format!("{tuner_host_id}:{}", info.channel_id)),
+            Ok(None) => None,
+            Err(error) => {
+                // The capture itself re-reads the channel and turns a
+                // resolution or database error into the normal failed-capture
+                // retry budget and backoff.
+                tracing::debug!(
+                    channel_id = %info.channel_id,
+                    %error,
+                    "live tv: cannot read the channel's tuner for the capture claim"
+                );
+                None
             }
-            Ok(None) => Err(ServiceError::not_found(format!(
-                "live tv channel {}",
-                info.channel_id
-            ))),
-            Err(error) => Err(error),
         }
     }
 
@@ -7684,6 +7712,25 @@ impl FerrofinLiveTvManager {
             return Ok(());
         }
 
+        // Keep side effects behind the ownership fence: re-check the token
+        // before touching the target or the library path, then settle under
+        // the same fence in its transaction.
+        if self.ownership.is_some() {
+            let mut transaction = self.db.begin_row_write().await.map_err(|error| {
+                ServiceError::backend(format!("live tv settlement transaction: {error}"))
+            })?;
+            let owned = claims.fence(&mut transaction).await?;
+            if owned {
+                let _ = transaction.commit().await;
+            } else {
+                let _ = transaction.rollback().await;
+                tracing::warn!(
+                    timer_id = %info.id,
+                    "live tv: recording ownership was lost before settlement; discarding it"
+                );
+                return Ok(());
+            }
+        }
         // A zero-byte file is a failed capture, not a recording.
         if crate::dvr::is_empty_file(&target).await {
             let _ = tokio::fs::remove_file(&target).await;
@@ -7744,7 +7791,15 @@ impl FerrofinLiveTvManager {
         // From here on the tuner is open: every exit goes through
         // `finish_capture`, which closes it and de-registers.
         let started = self
-            .start_capture(timer, info, target, &opened, sidecars, reuse_recording)
+            .start_capture(
+                timer,
+                info,
+                target,
+                &opened,
+                sidecars,
+                claims,
+                reuse_recording,
+            )
             .await;
         let (recording_id, outcome) = match started {
             // Cancelled before the first byte: there is nothing to record.
@@ -7788,6 +7843,7 @@ impl FerrofinLiveTvManager {
     /// A timer cancelled since it fired is not started: the capture answered
     /// is cancelled already. Upstream's `AddOrUpdate` puts that timer back and
     /// records it (Jellyfin bug not ported, gl-2319).
+    #[allow(clippy::too_many_arguments)]
     async fn start_capture(
         &self,
         timer: &mut TimerInfoDto,
@@ -7795,6 +7851,7 @@ impl FerrofinLiveTvManager {
         target: &std::path::Path,
         opened: &MediaSourceInfo,
         (series, options): (Option<&std::path::Path>, &LiveTvOptions),
+        claims: &HeldCapture,
         reuse_recording: Option<Uuid>,
     ) -> Result<(Uuid, Arc<std::sync::atomic::AtomicBool>), ServiceError> {
         let _ = opened;
@@ -7802,11 +7859,22 @@ impl FerrofinLiveTvManager {
         let recording =
             ActiveRecording::new(info.id.clone(), target.to_path_buf()).with_info(info.clone());
         let cancel = recording.cancellation();
+        let mut transaction = self.db.begin_row_write().await.map_err(|error| {
+            ServiceError::backend(format!("live tv start transaction: {error}"))
+        })?;
+        if !claims.fence(&mut transaction).await? {
+            let _ = transaction.rollback().await;
+            return Err(ServiceError::busy(
+                "the recording ownership was lost before the capture started",
+                1,
+            ));
+        }
         if reuse_recording.is_some() {
-            crate::dvr_repository::reopen_recording(&self.db, recording_id, target).await?;
+            crate::dvr_repository::reopen_recording_on(&mut transaction, recording_id, target)
+                .await?;
         } else {
-            crate::dvr_repository::insert_recording(
-                &self.db,
+            crate::dvr_repository::insert_recording_on(
+                &mut transaction,
                 recording_id,
                 info,
                 target,
@@ -7814,6 +7882,10 @@ impl FerrofinLiveTvManager {
             )
             .await?;
         }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| ServiceError::backend(format!("live tv start commit: {error}")))?;
         self.active_recordings_lock()
             .insert(info.id.clone(), recording);
         timer.status = RecordingStatus::InProgress;

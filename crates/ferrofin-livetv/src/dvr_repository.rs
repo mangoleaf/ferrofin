@@ -409,6 +409,22 @@ pub async fn insert_recording(
     path: &std::path::Path,
     created: DateTime<Utc>,
 ) -> Result<(), ServiceError> {
+    let mut conn = db.writer().acquire().await.map_err(db_err)?;
+    insert_recording_on(&mut conn, recording_id, timer, path, created).await
+}
+
+/// [`insert_recording`] inside an existing connection/transaction.
+///
+/// # Errors
+/// As [`insert_recording`].
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_recording_on(
+    conn: &mut Conn<'_>,
+    recording_id: Uuid,
+    timer: &crate::dvr::TimerRecordingInfo,
+    path: &std::path::Path,
+    created: DateTime<Utc>,
+) -> Result<(), ServiceError> {
     sql::query(
         r#"INSERT INTO "FerrofinLiveTvRecordings"
            ("Id","ChannelId","TimerId","SeriesTimerId","Name","Overview","StartDate","EndDate",
@@ -446,7 +462,7 @@ pub async fn insert_recording(
     .bind(timer.is_live)
     .bind(timer.is_repeat)
     .bind(timer.is_premiere)
-    .execute(db.writer())
+    .execute(&mut *conn)
     .await
     .map_err(db_err)?;
     Ok(())
@@ -541,8 +557,9 @@ pub async fn in_progress_recording_for_timer(
     }))
 }
 
-/// Reopens an existing recording row for a takeover capture, resetting its
-/// path and start time while keeping its id.
+/// Reopens an existing recording row for a takeover capture: resets its
+/// `Status` to `InProgress` and its `Path`, while keeping its id, start date
+/// and creation time.
 ///
 /// # Errors
 /// Fails when the write fails.
@@ -552,6 +569,18 @@ pub async fn reopen_recording(
     path: &std::path::Path,
 ) -> Result<(), ServiceError> {
     let mut conn = db.writer().acquire().await.map_err(db_err)?;
+    reopen_recording_on(&mut conn, recording_id, path).await
+}
+
+/// [`reopen_recording`] inside an existing connection/transaction.
+///
+/// # Errors
+/// As [`reopen_recording`].
+pub async fn reopen_recording_on(
+    conn: &mut Conn<'_>,
+    recording_id: Uuid,
+    path: &std::path::Path,
+) -> Result<(), ServiceError> {
     sql::query(
         r#"UPDATE "FerrofinLiveTvRecordings"
               SET "Status" = 'InProgress', "Path" = ?2
@@ -559,7 +588,7 @@ pub async fn reopen_recording(
     )
     .bind(guid_to_db(recording_id))
     .bind(path.display().to_string())
-    .execute(&mut conn)
+    .execute(&mut *conn)
     .await
     .map_err(db_err)?;
     Ok(())
