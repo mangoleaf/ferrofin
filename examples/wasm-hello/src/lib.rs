@@ -106,10 +106,13 @@ impl Guest for HelloPlugin {
 
     fn declared_access() -> Vec<String> {
         // All the host lets this plugin do beyond what every plugin may: the
-        // analyze task reads the library and writes a segment, and the
-        // `/around` page reads a poster. The pages need no group for the rest,
-        // as they read for whoever asks.
-        vec!["library-background".to_owned(), "media-content".to_owned()]
+        // analyze task reads the library and writes a segment, the `/around`
+        // page reads a poster, and the `/people` page lists users and what they
+        // play. The pages need no group for the rest, as they read for whoever
+        // asks.
+        ["library-background", "media-content", "users", "now-playing"]
+            .map(str::to_owned)
+            .to_vec()
     }
 
     fn web_access() -> Vec<WebAccessRule> {
@@ -220,6 +223,15 @@ impl Guest for HelloPlugin {
                     }
                 }
             }
+            // Who is on the server, as text: an administrator sees everybody, a
+            // user themselves.
+            ("GET", "/people") => match describe_people() {
+                Ok(text) => text_response(text),
+                Err(refusal) => {
+                    host::log(LogLevel::Debug, &format!("people refused: {refusal}"));
+                    json_response(403, "{\"error\":\"sign in first\"}")
+                }
+            },
             // A series' episodes (`?series=…`), as text: how many the caller may
             // open, then each with its season and episode number.
             ("GET", "/episodes") => {
@@ -445,6 +457,37 @@ fn describe_surroundings(id: &str) -> Result<String, String> {
     match host::item_image(id, "Primary", 0, 300) {
         Ok(jpeg) => text.push_str(&format!("poster {:02x?}\n", &jpeg[..3])),
         Err(missing) => text.push_str(&format!("{missing}\n")),
+    }
+    Ok(text)
+}
+
+/// What the person asking may not open, the users, and what is playing. The
+/// host decides who is told of whom.
+fn describe_people() -> Result<String, String> {
+    let limits = host::caller_limits()?;
+    let mut text = format!(
+        "limits: libraries {}, rating {:?}, sub-rating {:?}, unrated {:?}, tags {}\n",
+        limits.libraries_limited,
+        limits.max_parental_rating,
+        limits.max_parental_sub_rating,
+        limits.blocks_unrated,
+        limits.tags_limited
+    );
+    for user in host::users()? {
+        let (admin, disabled) = (user.is_administrator, user.is_disabled);
+        text.push_str(&format!("user {} admin {admin} disabled {disabled}\n", user.name));
+    }
+    for playing in host::now_playing()? {
+        let nobody = String::new();
+        text.push_str(&format!(
+            "{} plays {} on {} at {:?} paused {} converted {}\n",
+            playing.user_name.as_ref().unwrap_or(&nobody),
+            playing.item_name.as_deref().unwrap_or("something else"),
+            playing.client,
+            playing.position_ticks,
+            playing.is_paused,
+            playing.is_transcoding
+        ));
     }
     Ok(text)
 }

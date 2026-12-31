@@ -3302,6 +3302,7 @@ pub async fn build_app_state(
         collections: Arc::clone(&collections),
         linked_children: Arc::clone(&linked_children_service),
         similar_items: Arc::clone(&similar_items),
+        sessions: Arc::clone(&sessions),
         images: Arc::clone(&image_processor),
         extractor: Arc::new(ferrofin_mediaencoding::FfmpegMediaExtractor::new(
             ffmpeg.ffmpeg.to_string_lossy().into_owned(),

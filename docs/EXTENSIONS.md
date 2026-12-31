@@ -516,12 +516,32 @@ lists every playlist and what is in it.
 There is no function for what `query-items` already answers: search (`search-term`), a person's
 titles (`person`), and the seasons, episodes or tracks in an item (`parent-id`).
 
+<a id="people"></a>
+**The people on the server (`users`, `now-playing`, `caller-limits`)** — read-only, for plugins
+built against 0.6.0:
+
+| Function | What it answers | To an administrator, a task or an event | To a user's web request |
+|---|---|---|---|
+| `users` | Id, name, whether they are an administrator, whether the account is disabled | Everybody, by name (more than 10,000 are an error) | That user |
+| `now-playing` | Who plays what in which app, how far, paused or not, and whether the server converts the stream | Every client that plays something, at most 1,000 | The clients that user is signed in to |
+| `caller-limits` | Whether libraries or tags are limited, the highest parental rating, and which kinds of unrated title are blocked | The administrator's own limits; none for an API key; an error in a task or an event | That user's own |
+
+None of them tells a device's name or id, an address, a token or any other permission.
+`now-playing` leaves the title out when it is not in the library or whoever asks may not open it.
+
+`caller-limits` is for titles from elsewhere, such as a list of upcoming films: the server never
+sees those, so it cannot hold them back. It takes no user id and needs no access group, because it
+tells people only about themselves. The rating is the score `GET /Localization/ParentalRatings`
+gives each rating. A page that cannot tell a title's rating should leave the title out for a viewer
+with a limit.
+
 <a id="who-a-plugin-acts-for"></a>
 **Who a plugin acts for** — the server decides what a plugin's call may reach; the plugin
 can neither lift the limit nor forget it. It holds for every function that takes an item or
 a user (`query-items`, `item-details`, `next-up`, `media-info`,
 [what surrounds an item](#around-an-item), the `extract-*` functions,
-`set-user-data` and the writes below), and for plugins built against 0.5.0 as well:
+`set-user-data` and the writes below), and for plugins built against 0.5.0 as well. The functions
+for [the people](#people) follow it too:
 
 | The plugin is answering | It reaches |
 |---|---|
@@ -541,16 +561,16 @@ session.
 **Declared access (`declared-access`)** — every plugin names the kinds of access it needs,
 and the server refuses everything else: the call returns an error that names the missing
 group, and an event outside them is never delivered. Without any group a plugin can still log,
-keep its own state, fetch from its declared hosts, run its tasks, answer its own pages, hear
-that library items changed or a task ended, and be a
-[named metadata provider](#named-providers), which is asked for metadata and artwork wherever
-the library's settings enable it.
+keep its own state, fetch from its declared hosts, run its tasks, answer its own pages, read the
+limits of whoever asks for a page (`caller-limits`), hear that library items changed or a task
+ended, and be a [named metadata provider](#named-providers), which is asked for metadata and
+artwork wherever the library's settings enable it.
 
 | Group | What it opens |
 |---|---|
 | `library-background` | Reading the whole library, and any user's view of it, while no user is asking: `query-items`, `next-up`, `item-details`, `media-info`, `item-segments`, `item-lyrics`, `item-containers`, `container-items`, `similar-items` and `libraries` in a task, an event, a scan or a metadata lookup. Analyzing items (`scan-targets`). Being asked for the metadata of every item without being a named provider (`provider-info`). |
-| `users` | The `AuthenticationSucceeded` event: who signed in, on which device, from where. The `UserUpdated` event: the id of a user whose name or permissions were changed. |
-| `now-playing` | The events `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`, `SessionStarted` and `SessionEnded`. |
+| `users` | The names and ids of the server's users (`users`). The `AuthenticationSucceeded` event: who signed in, on which device, from where. The `UserUpdated` event: the id of a user whose name or permissions were changed. |
+| `now-playing` | What is playing and who plays it (`now-playing`). The events `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`, `SessionStarted` and `SessionEnded`. |
 | `watch-state-write` | `set-user-data`: marking an item watched, a favorite, or partly watched. |
 | `messages` | Nothing yet. |
 | `own-lists` | `create-collection` and `update-collection`: collections the plugin made. |
@@ -864,9 +884,13 @@ within that it reads the library without a group: for an administrator, all of i
   user, the device, the client, the item and the position. `SessionStarted`, `SessionEnded`
   and `AuthenticationSucceeded` carry the session: the user, the device's name and id, the
   client, and the address it connects from. `UserUpdated` carries a user's id and nothing else.
+  `users` lists every account by name, with who administers the server, and `now-playing` who
+  plays what in which app, without a device or an address.
   `query-items` and `next-up` also tell it,
   for any user, what they have watched, how often and when, and what they liked, marked as
-  favorite or left unfinished, including from before it was installed.
+  favorite or left unfinished, including from before it was installed. Without a group,
+  `caller-limits` tells a page whether the person asking has library, rating or tag limits: enough
+  to guess that an account is a child's.
 - **Changes to your data.** Any user's watched state, favorites and resume position
   (`watch-state-write`); an item's metadata (its parental rating among it) and artwork, when a
   refresh asks the plugin for them (a named provider is asked in the libraries whose settings

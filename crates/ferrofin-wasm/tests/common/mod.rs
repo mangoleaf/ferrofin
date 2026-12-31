@@ -459,8 +459,11 @@ pub struct StubUsers;
 
 #[async_trait::async_trait]
 impl ferrofin_traits::library::UserManager for StubUsers {
+    /// One more than `users` lists.
     async fn get_users(&self) -> Result<Vec<UserEntity>, ServiceError> {
-        unimplemented!("stub")
+        Ok((0..=10_000)
+            .map(|n| test_user(Uuid::from_u128(n)))
+            .collect())
     }
     async fn initialize(&self) -> Result<(), ServiceError> {
         unimplemented!("stub")
@@ -523,12 +526,16 @@ impl ferrofin_traits::library::UserManager for StubUsers {
     async fn get_password_reset_providers(&self) -> Result<Vec<NameIdPair>, ServiceError> {
         unimplemented!("stub")
     }
+    /// Nobody in particular, without a policy.
     async fn get_user_dto(
         &self,
         _user: &UserEntity,
         _server_id: Option<String>,
     ) -> Result<UserDto, ServiceError> {
-        unimplemented!("stub")
+        Ok(UserDto {
+            policy: None,
+            ..Default::default()
+        })
     }
     async fn update_configuration(
         &self,
@@ -1527,6 +1534,190 @@ impl ferrofin_traits::library::SimilarItemsManager for StubRelations {
     }
 }
 
+use ferrofin_db::entities::security::DeviceEntity;
+use ferrofin_model::dto::SessionInfoDto;
+use ferrofin_model::session::{
+    ClientCapabilities, GeneralCommand, MessageCommand, PlayRequest, PlaybackProgressInfo,
+    PlaybackStartInfo, PlaybackStopInfo, PlaystateRequest, SessionMessageType, TranscodingInfo,
+};
+use ferrofin_traits::session::{AuthenticationRequest, AuthenticationResultData};
+
+/// Answers these sessions to whoever asks: what a user may see of them is the
+/// plugin host's to decide.
+#[derive(Default)]
+pub struct StubSessions(pub Vec<SessionInfoDto>);
+
+#[async_trait::async_trait]
+impl ferrofin_traits::session::SessionManager for StubSessions {
+    async fn log_session_activity(
+        &self,
+        _app_name: &str,
+        _app_version: &str,
+        _device_id: &str,
+        _device_name: &str,
+        _remote_endpoint: &str,
+        _user: Option<&UserEntity>,
+    ) -> Result<SessionInfoDto, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn on_playback_start(&self, _info: &PlaybackStartInfo) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn on_playback_progress(
+        &self,
+        _info: &PlaybackProgressInfo,
+        _is_automated: bool,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn on_playback_stopped(&self, _info: &PlaybackStopInfo) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn report_session_ended(&self, _session_id: &str) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_general_command(
+        &self,
+        _controlling_session_id: &str,
+        _session_id: &str,
+        _command: &GeneralCommand,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_message_command(
+        &self,
+        _controlling_session_id: &str,
+        _session_id: &str,
+        _command: &MessageCommand,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_play_command(
+        &self,
+        _controlling_session_id: &str,
+        _session_id: &str,
+        _command: &PlayRequest,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_playstate_command(
+        &self,
+        _controlling_session_id: &str,
+        _session_id: &str,
+        _command: &PlaystateRequest,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_message_to_admin_sessions(
+        &self,
+        _message_type: SessionMessageType,
+        _data: &str,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_message_to_user_sessions(
+        &self,
+        _user_ids: &[Uuid],
+        _message_type: SessionMessageType,
+        _data: &str,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_restart_required_notification(&self) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn add_additional_user(
+        &self,
+        _session_id: &str,
+        _user_id: Uuid,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn remove_additional_user(
+        &self,
+        _session_id: &str,
+        _user_id: Uuid,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn report_now_viewing_item(
+        &self,
+        _session_id: &str,
+        _item_id: &str,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn authenticate_new_session(
+        &self,
+        _request: &AuthenticationRequest,
+    ) -> Result<AuthenticationResultData, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn authenticate_direct(
+        &self,
+        _request: &AuthenticationRequest,
+    ) -> Result<AuthenticationResultData, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn report_capabilities(
+        &self,
+        _session_id: &str,
+        _capabilities: &ClientCapabilities,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn report_transcoding_info(
+        &self,
+        _device_id: &str,
+        _info: &TranscodingInfo,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn clear_transcoding_info(&self, _device_id: &str) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn get_sessions(
+        &self,
+        user_id: Uuid,
+        _device_id: Option<&str>,
+        _active_within_seconds: Option<i32>,
+        _controllable_user_to_check: Option<Uuid>,
+        is_api_key: bool,
+    ) -> Result<Vec<SessionInfoDto>, ServiceError> {
+        // Nobody's list is the whole one only to someone who may see it.
+        assert_eq!(is_api_key, user_id.is_nil());
+        Ok(self.0.clone())
+    }
+    async fn get_session_by_authentication_token(
+        &self,
+        _token: &str,
+        _device_id: &str,
+        _remote_endpoint: &str,
+    ) -> Result<SessionInfoDto, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn logout(&self, _access_token: &str) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn logout_device(&self, _device: &DeviceEntity) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn revoke_user_tokens(
+        &self,
+        _user_id: Uuid,
+        _current_access_token: &str,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn close_live_stream_if_needed(
+        &self,
+        _live_stream_id: &str,
+        _session_or_play_session_id: &str,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+}
+
 /// The server's own image processor, keeping what it makes in `cache`.
 pub fn image_processor(
     cache: &std::path::Path,
@@ -1545,6 +1736,7 @@ pub fn armed(handle: tokio::runtime::Handle) -> Collaborators {
         collections: std::sync::Arc::new(StubCollections::default()),
         linked_children: Arc::new(StubRelations::default()),
         similar_items: Arc::new(StubRelations::default()),
+        sessions: Arc::new(StubSessions::default()),
         images: image_processor(std::path::Path::new("/nonexistent")),
 
         media_streams: std::sync::Arc::new(StubStreams),

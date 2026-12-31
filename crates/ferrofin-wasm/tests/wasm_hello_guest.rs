@@ -729,6 +729,69 @@ async fn a_real_guest_reads_what_surrounds_an_item() {
     );
 }
 
+/// A page of the reference plugin tells an administrator's key who is on the
+/// server and what they play, and a user only about themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_guest_tells_who_is_on_the_server() {
+    use ferrofin_model::dto::{BaseItemDto, SessionInfoDto};
+    use ferrofin_traits::library::UserManager as _;
+    let Some(host) = loaded_guest().await else {
+        return;
+    };
+
+    let film = uuid::Uuid::from_u128(2);
+    let db = ferrofin_db::test_support::test_db().await;
+    let rows = [common::item_row(
+        film,
+        "Heat",
+        ferrofin_model::data::BaseItemKind::Movie,
+    )];
+    let library = common::persisted_library(&db, &rows, None).await;
+    let users = Arc::new(ferrofin_core::FerrofinUserManager::new(db));
+    let mut sessions = Vec::new();
+    for name in ["ada", "ben"] {
+        let mut user = users.create_user(name).await.unwrap();
+        user.max_parental_rating_score = Some(10);
+        users.update_user(&user).await.unwrap();
+        sessions.push(SessionInfoDto {
+            user_id: user.id.parse().unwrap(),
+            user_name: Some(name.to_owned()),
+            client: Some(format!("{name}'s tv")),
+            now_playing_item: Some(BaseItemDto {
+                id: film,
+                name: Some("Heat".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    let ada = sessions[0].user_id;
+    host.set_runtime_collaborators(Collaborators {
+        library,
+        users,
+        sessions: Arc::new(common::StubSessions(sessions)),
+        ..common::armed(tokio::runtime::Handle::current())
+    });
+
+    let (status, text) = get(&host, "/people", "", Some(ada)).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(
+        text,
+        "limits: libraries false, rating Some(10), sub-rating None, unrated [], tags false\n\
+         user ada admin false disabled false\n\
+         ada plays Heat on ada's tv at None paused false converted false\n"
+    );
+    let (_, text) = get(&host, "/people", "", None).await;
+    assert_eq!(
+        text,
+        "limits: libraries false, rating None, sub-rating None, unrated [], tags false\n\
+         user ada admin false disabled false\n\
+         user ben admin false disabled false\n\
+         ada plays Heat on ada's tv at None paused false converted false\n\
+         ben plays Heat on ben's tv at None paused false converted false\n"
+    );
+}
+
 /// A page of the reference plugin lists a series' episodes by season and
 /// number, more than one call returns, for the user who opened it: with no API
 /// key and no private address allowed. Episodes above their limit are neither
