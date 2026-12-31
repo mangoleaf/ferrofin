@@ -21,6 +21,7 @@ chrono.workspace = true
 ferrofin-model.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true }
+serde.workspace = true
 serde_json.workspace = true
 crc32fast.workspace = true
 regex.workspace = true

@@ -257,6 +257,33 @@ interface types {
         clear,
     }
 
+    /// What `update-own-collection` changes. What is `none` stays as it is.
+    record collection-changes {
+        /// The name, at most 256 bytes.
+        name: option<string>,
+        /// The name it is sorted by, at most 256 bytes. An empty one goes back
+        /// to the name.
+        sort-name: option<string>,
+        /// The description, at most 10,000 characters, of plain text with line
+        /// breaks; any other control character is an error. An empty one takes it
+        /// away.
+        overview: option<string>,
+        /// All its items, at most 5000, in the order to show them in: they
+        /// replace those it has, in one step. An item is listed once.
+        item-ids: option<list<string>>,
+        /// The poster: a JPEG, PNG or WebP file of at most 5 MiB, which the
+        /// server must be able to decode under its own limits on images.
+        image: option<list<u8>>,
+    }
+
+    /// The tags a plugin wants on an item.
+    record item-tags {
+        /// The item.
+        item-id: string,
+        /// At most 20 tags of at most 100 characters, without a `|`.
+        tags: list<string>,
+    }
+
     /// Who `send-message` sends to.
     variant message-target {
         /// The user with this id, on every connected device they signed in on.
@@ -1128,7 +1155,7 @@ interface host {
     use types.{log-level, http-request, http-response, item-summary, item-query, item-page,
         item-scope, item-detail, item-link, lyric-line, library-info, user-info, playing-info, user-limits,
         media-segment, media-technical-info, audio-window, audio-chunk, frame-request, video-frame, user-data-update,
-        message-target};
+        message-target, collection-changes, item-tags};
 
     /// Emits a log line into the server's tracing pipeline, tagged with the
     /// plugin's id and name.
@@ -1293,8 +1320,76 @@ interface host {
     /// modify collections it created (the host keeps the ownership ledger).
     create-collection: func(name: string, item-ids: list<string>) -> result<string, string>;
 
-    /// Adds/removes items (≤ 1000 each) on a collection THIS PLUGIN owns.
+    /// Adds/removes items (≤ 1000 each) on a collection THIS PLUGIN owns. A
+    /// collection that is gone is an error, as in `update-own-collection`.
     update-collection: func(collection-id: string, add: list<string>, remove: list<string>) -> result<_, string>;
+
+    /// Changes a collection THIS PLUGIN made. All of `changes` is checked
+    /// before any of it is saved. With `item-ids`, clients show the items in
+    /// that order. What an administrator locked stays: the name or description
+    /// if locked, and in a locked collection the texts and the poster. In a web
+    /// request, only for an administrator.
+    ///
+    /// Once a user deleted a list, every call on it is an error that starts
+    /// with `gone`, also when somebody made a new one of that name: the host
+    /// never makes it again by itself. A list whose date added somebody changed
+    /// counts as gone too, and so does a playlist its user may not open any
+    /// more. `delete-own-list` takes it off the host's record; what anybody
+    /// makes under that id afterwards is not the plugin's. Needs `own-lists`,
+    /// as do the functions up to `set-own-tags`.
+    update-own-collection: func(collection-id: string, changes: collection-changes) -> result<_, string>;
+
+    /// Creates a playlist OWNED BY THIS PLUGIN that belongs to the user
+    /// `owner-id`, and returns its id. `name` is at most 256 bytes. The items,
+    /// at most 5000, are in the order to play them in, and may repeat. Each must
+    /// be one that user may open, and a film, episode, track or other video: a
+    /// series, album or other folder is an error, so name what is in it. A
+    /// `public` playlist is shown to every user, with what each may open. In a
+    /// user's web request, only for that user.
+    create-playlist: func(owner-id: string, name: string, item-ids: list<string>, public: bool) -> result<string, string>;
+
+    /// Renames a playlist THIS PLUGIN made, and gives it new items: all of
+    /// them, in order, as in `create-playlist`. What is `none` stays. In a
+    /// user's web request, only for a playlist of that user.
+    update-playlist: func(playlist-id: string, name: option<string>, item-ids: option<list<string>>) -> result<_, string>;
+
+    /// Deletes a playlist or collection THIS PLUGIN made, never the items in
+    /// it. One that is gone is no error, however often it is asked for.
+    delete-own-list: func(list-id: string) -> result<_, string>;
+
+    /// Makes `tags` the tags of THIS PLUGIN on each item, at most 1000 items a
+    /// call. The host adds those the item does not have, and takes away those
+    /// it added for this plugin before and that are not in the list any more.
+    /// It never takes away a tag somebody else added, even one the plugin
+    /// wants too; only one of its own that somebody took off and put back
+    /// before the next call for that item still counts as its own. Only the
+    /// item itself is tagged, not what is in it. An item that does not exist,
+    /// or whose tags an administrator locked, is passed over.
+    ///
+    /// Returns how many of the items, from the first, are done: fewer than all,
+    /// or none, when the time of the plugin call runs short, or a refresh keeps
+    /// the next one busy for so long. Call again with the rest.
+    ///
+    /// Tags also decide what users with parental controls may see, so a tag
+    /// that is allowed or blocked for any user is an error here, and one that
+    /// became so later stays on the item. In a web request, only for an
+    /// administrator.
+    set-own-tags: func(items: list<item-tags>) -> result<u32, string>;
+
+    /// Queues a refresh of one item, as "Scan for new and updated files" in the
+    /// web client does: it looks for what is new and replaces nothing. A
+    /// series, season, album, artist or photo album (a folder of a photo library)
+    /// is refreshed with what is in it; a library or a plain folder is an error. At most 60 an hour. In a web request, only for
+    /// an administrator; needs `library-background` elsewhere.
+    refresh-item: func(item-id: string) -> result<_, string>;
+
+    /// Adds a line to the server's activity log, which administrators see on
+    /// the dashboard. The host puts the plugin's name in front of `name`. Both
+    /// are plain text on one line, cut at 100 and 500 characters; an empty
+    /// `name` is an error, and so is a plugin name without a letter or digit.
+    /// At most 60 an hour. In a web request, only for an administrator; needs
+    /// `library-background` elsewhere.
+    log-activity: func(name: string, text: string) -> result<_, string>;
 
     /// Puts links on item pages, beside those to TheMovieDb and the others,
     /// in every client that shows them. The list replaces the one the plugin
@@ -1371,7 +1466,9 @@ world plugin {
     ///   it, while no user is asking: `query-items`, `next-up`, `item-details`,
     ///   `media-info`, `item-segments`, `item-lyrics`, `item-containers`,
     ///   `container-items`, `similar-items` and `libraries` in a task, an
-    ///   event, a scan or a metadata lookup. Also to analyze items
+    ///   event, a scan or a metadata lookup. There also to ask for a refresh
+    ///   (`refresh-item`) and to write to the activity log (`log-activity`),
+    ///   which a web request does only for an administrator. Also to analyze items
     ///   (`scan-targets`), and to be asked for the metadata of every item
     ///   without being a named provider (`provider-info`). In a web request
     ///   those functions need no group: they reach what the user asking may
@@ -1386,7 +1483,10 @@ world plugin {
     ///   `SessionStarted` and `SessionEnded`.
     /// - `watch-state-write`: `set-user-data`.
     /// - `messages`: show messages on people's devices (`send-message`).
-    /// - `own-lists`: `create-collection`, `update-collection`.
+    /// - `own-lists`: collections, playlists and tags of the plugin's own
+    ///   (`create-collection`, `update-collection`, `update-own-collection`,
+    ///   `create-playlist`, `update-playlist`, `delete-own-list`,
+    ///   `set-own-tags`).
     /// - `page-rules`: put links on item pages (`set-item-links`).
     /// - `web-scripts`: change the web client's files (`web-transforms`).
     /// - `media-content`: read what is in the media files (`extract-audio`,

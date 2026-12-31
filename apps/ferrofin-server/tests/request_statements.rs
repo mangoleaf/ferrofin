@@ -2144,6 +2144,9 @@ fn plugin_collaborators(harness: &Harness) -> ferrofin_wasm::capabilities::Colla
         lyrics: Arc::clone(&state.lyrics),
         subtitles: Arc::clone(&state.subtitles),
         collections: Arc::clone(&state.collections),
+        playlists: Arc::clone(&state.playlists),
+        providers: Arc::clone(&state.providers),
+        activity: Arc::clone(&state.activity),
         linked_children: Arc::new(ferrofin_core::FerrofinLinkedChildrenService::new(
             harness.db.clone(),
         )),

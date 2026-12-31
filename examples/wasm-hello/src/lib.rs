@@ -26,8 +26,8 @@ wit_bindgen::generate!({
 
 use ferrofin::plugin::host;
 use ferrofin::plugin::types::{
-    CreditedPerson, ItemQuery, ItemScope, LikeChange, LogLevel, MessageTarget, PageAccess,
-    TaskContinuation, TaskTrigger, UserDataUpdate, Weekday, WeeklyTime,
+    CollectionChanges, CreditedPerson, ItemQuery, ItemScope, ItemTags, LikeChange, LogLevel,
+    MessageTarget, PageAccess, TaskContinuation, TaskTrigger, UserDataUpdate, Weekday, WeeklyTime,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 // PluginDescriptor/TaskDescriptor/ItemSummary/MetadataRequest/MetadataResult are hoisted to
@@ -125,10 +125,11 @@ impl Guest for HelloPlugin {
     fn declared_access() -> Vec<String> {
         // All the host lets this plugin do beyond what every plugin may: the
         // analyze task reads the library, writes a segment and puts a link on
-        // item pages, the `/around` page reads a poster, the `/people` page
-        // lists users and what they play, and the `/seen` page writes a watch
-        // state and sends a message. The pages need no group for the rest, as
-        // they read for whoever asks.
+        // item pages, the picks task keeps a collection and tags, the `/around`
+        // page reads a poster, the `/people` page lists users and what they
+        // play, the `/seen` page writes a watch state and sends a message, and
+        // the `/playlist` page keeps a playlist. The pages need no group for
+        // the rest, as they read for whoever asks.
         [
             "library-background",
             "media-content",
@@ -137,6 +138,7 @@ impl Guest for HelloPlugin {
             "page-rules",
             "watch-state-write",
             "messages",
+            "own-lists",
         ]
         .map(str::to_owned)
         .to_vec()
@@ -284,6 +286,24 @@ impl Guest for HelloPlugin {
                     json_response(403, "{\"error\":\"not recorded\"}")
                 }
             },
+            // Keeps a playlist for the caller with the items they name
+            // (`?ids=…,…`, in order). It belongs to them: they can rename, share
+            // or delete it.
+            ("POST", "/playlist") => match keep_playlist(&request) {
+                Ok(id) => json_response(200, &format!("{{\"playlist\":\"{id}\"}}")),
+                Err(refusal) => {
+                    host::log(LogLevel::Debug, &format!("no playlist: {refusal}"));
+                    json_response(403, "{\"error\":\"no playlist\"}")
+                }
+            },
+            // Takes it away again, never the films in it.
+            ("DELETE", "/playlist") => match drop_playlist(&request) {
+                Ok(()) => json_response(204, ""),
+                Err(refusal) => {
+                    host::log(LogLevel::Debug, &format!("not deleted: {refusal}"));
+                    json_response(403, "{\"error\":\"not deleted\"}")
+                }
+            },
             _ => json_response(404, "{\"error\":\"not found\"}"),
         }
     }
@@ -319,6 +339,13 @@ impl Guest for HelloPlugin {
                     minute: 4 * 60,
                 })],
             },
+            TaskDescriptor {
+                id: "picks".to_owned(),
+                name: "Keep the picks".to_owned(),
+                description: "Keeps a collection of the three newest movies, tagged.".to_owned(),
+                category: "Examples".to_owned(),
+                default_triggers: vec![],
+            },
         ]
     }
 
@@ -327,6 +354,7 @@ impl Guest for HelloPlugin {
             "greet" => run_greet().map(|()| TaskStep::Done),
             "analyze" => run_analyze().map(|()| TaskStep::Done),
             "count" => run_count(cursor.as_deref()),
+            "picks" => run_picks().map(|()| TaskStep::Done),
             other => Err(format!("unknown task `{other}`")),
         }
     }
@@ -635,6 +663,96 @@ fn run_analyze() -> Result<(), String> {
     Ok(())
 }
 
+/// Keeps a collection of the plugin's own, newest movie first, and a tag on the
+/// movies in it. Whoever deletes the collection has said no to it, so it is not
+/// made again.
+fn run_picks() -> Result<(), String> {
+    const SORTED_FIRST: &str = "0 Hello picks";
+    // A plain orange PNG.
+    const POSTER: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x03\x08\x02\x00\x00\
+    \x006\x88I\xd6\x00\x00\x00\x10IDATx\xdac\xf8\xbf\x94\x01\x88\x18P(\x00mk\x09\xd9(\
+    \xf8\\\xd9\x00\x00\x00\x00IEND\xaeB`\x82";
+    let newest = host::query_items(&ItemQuery {
+        kinds: vec!["Movie".to_owned()],
+        limit: Some(3),
+        sort_by: Some("DateCreated".to_owned()),
+        sort_descending: true,
+        ..everything()
+    })?;
+    let picks: Vec<String> = newest.items.into_iter().map(|movie| movie.id).collect();
+
+    // Empty once a user deleted the collection: it is not made again.
+    let kept = host::get_state("picks").and_then(|id| String::from_utf8(id).ok());
+    let created = kept.is_none() && !picks.is_empty();
+    let mut tagged: Vec<String> = host::get_state("tagged")
+        .and_then(|ids| String::from_utf8(ids).ok())
+        .map(|ids| ids.lines().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let collection = match kept {
+        None if created => Some(host::create_collection("Hello picks", &[])?),
+        kept => kept.filter(|id| !id.is_empty()),
+    };
+    let picks = if let Some(collection) = collection {
+        host::set_state("picks", Some(collection.as_bytes()))?;
+        let changes = CollectionChanges {
+            name: None,
+            sort_name: Some(SORTED_FIRST.to_owned()),
+            overview: Some("The newest movies.".to_owned()),
+            item_ids: Some(picks.clone()),
+            // Once: whoever gives it another poster keeps that.
+            image: created.then(|| POSTER.to_vec()),
+        };
+        match host::update_own_collection(&collection, &changes) {
+            // Nothing to show: it goes, and comes back with the next movie.
+            Ok(()) if picks.is_empty() => {
+                host::delete_own_list(&collection)?;
+                host::set_state("picks", None)?;
+                picks
+            }
+            Ok(()) => picks,
+            Err(gone) if gone.starts_with("gone") => {
+                host::delete_own_list(&collection)?;
+                host::set_state("picks", Some(b""))?;
+                Vec::new()
+            }
+            Err(refusal) => return Err(refusal),
+        }
+    } else {
+        Vec::new()
+    };
+
+    // The tag goes on the new picks and off the former ones: one the plugin did
+    // not add stays.
+    for pick in &picks {
+        if !tagged.contains(pick) {
+            tagged.push(pick.clone());
+        }
+    }
+    host::set_state("tagged", Some(tagged.join("\n").as_bytes()))?;
+    let wanted: Vec<ItemTags> = tagged
+        .iter()
+        .map(|id| ItemTags {
+            item_id: id.clone(),
+            tags: if picks.contains(id) { vec!["Hello pick".to_owned()] } else { Vec::new() },
+        })
+        .collect();
+    if (host::set_own_tags(&wanted)? as usize) < wanted.len() {
+        return Err("no time left for every tag: the next run goes on".to_owned());
+    }
+    host::set_state("tagged", Some(picks.join("\n").as_bytes()))?;
+
+    if created {
+        for pick in &picks {
+            // Only so many an hour, and nothing here waits for one.
+            if let Err(refusal) = host::refresh_item(pick) {
+                host::log(LogLevel::Warn, &format!("no refresh: {refusal}"));
+            }
+        }
+        host::log_activity("Made a collection", "Hello picks holds the newest movies.")?;
+    }
+    Ok(())
+}
+
 /// Builds a JSON `plugin-response` (the host caps body sizes).
 fn json_response(status: u16, body: &str) -> PluginResponse {
     PluginResponse {
@@ -754,6 +872,34 @@ fn record_seen(request: &PluginRequest) -> Result<u32, String> {
     };
     host::set_user_data(&user, &item, &update)?;
     host::send_message(&MessageTarget::User(user), "Recorded", "It is marked as watched", 5)
+}
+
+/// Keeps one playlist per person: made at first, then given the new items.
+fn keep_playlist(request: &PluginRequest) -> Result<String, String> {
+    let user = request.user_id.as_deref().ok_or("no user asks")?;
+    let ids = request.query.strip_prefix("ids=").ok_or("no ids")?;
+    let ids: Vec<String> = ids.split(',').map(str::to_owned).collect();
+    let key = format!("playlist-{user}");
+    if let Some(kept) = host::get_state(&key).and_then(|id| String::from_utf8(id).ok()) {
+        match host::update_playlist(&kept, None, Some(&ids)) {
+            Ok(()) => return Ok(kept),
+            // They deleted it, and now ask for it again.
+            Err(gone) if gone.starts_with("gone") => host::delete_own_list(&kept)?,
+            Err(refusal) => return Err(refusal),
+        }
+    }
+    let made = host::create_playlist(user, "Hello list", &ids, false)?;
+    host::set_state(&key, Some(made.as_bytes()))?;
+    Ok(made)
+}
+
+/// Deletes the playlist [`keep_playlist`] made for whoever asks.
+fn drop_playlist(request: &PluginRequest) -> Result<(), String> {
+    let user = request.user_id.as_deref().ok_or("no user asks")?;
+    let key = format!("playlist-{user}");
+    let kept = host::get_state(&key).and_then(|id| String::from_utf8(id).ok());
+    host::delete_own_list(&kept.ok_or("no playlist")?)?;
+    host::set_state(&key, None)
 }
 
 /// A series' episodes, read page by page. The host answers and counts only

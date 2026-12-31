@@ -49,7 +49,7 @@ fn every_host_function_and_event_is_classified() {
         .filter_map(|line| line.strip_prefix("    ")?.split_once(": func("))
         .map(|(name, _)| name)
         .collect();
-    assert_eq!(functions.len(), 30, "{functions:?}");
+    assert_eq!(functions.len(), 37, "{functions:?}");
     let events = FORWARDED_EVENTS.into_iter().chain(NEWER_EVENTS);
     for name in functions.into_iter().chain(events).chain([USER_DATA_SAVED]) {
         assert_ne!(

@@ -68,7 +68,7 @@ pub enum Group {
     WatchStateWrite,
     /// Messages on people's devices.
     Messages,
-    /// Collections the plugin made.
+    /// Collections and playlists the plugin made, and tags it added.
     OwnLists,
     /// Links on item pages.
     PageRules,
@@ -128,9 +128,8 @@ impl Group {
             // is asked about every scanned item.
             "query-items" | "next-up" | "item-details" | "media-info" | "item-segments"
             | "item-lyrics" | "item-containers" | "container-items" | "similar-items"
-            | "libraries" | "scan-targets" | "metadata-lookup" | "LibraryChanged" => {
-                Self::LibraryBackground
-            }
+            | "libraries" | "refresh-item" | "log-activity" | "scan-targets"
+            | "metadata-lookup" | "LibraryChanged" => Self::LibraryBackground,
             "users"
             | "AuthenticationSucceeded"
             | "AuthenticationFailed"
@@ -144,7 +143,13 @@ impl Group {
             | "SessionStarted" | "SessionEnded" => Self::NowPlaying,
             "set-user-data" => Self::WatchStateWrite,
             "send-message" => Self::Messages,
-            "create-collection" | "update-collection" => Self::OwnLists,
+            "create-collection"
+            | "update-collection"
+            | "update-own-collection"
+            | "create-playlist"
+            | "update-playlist"
+            | "delete-own-list"
+            | "set-own-tags" => Self::OwnLists,
             "set-item-links" => Self::PageRules,
             "web-transforms" => Self::WebScripts,
             "extract-audio"
@@ -193,7 +198,8 @@ pub(crate) fn undeclared(used: &str, group: Group) -> String {
 pub(crate) struct Access<'a> {
     /// The managers. Check the item, the user or the permission first.
     pub cx: &'a Collaborators,
-    deadline: std::time::Instant,
+    /// When the guest call must be over.
+    pub deadline: std::time::Instant,
     /// The one user the call is held to, `None` when it may reach everything.
     user: Option<Uuid>,
     /// Whether nobody asks: a task, an event, a scan or a metadata lookup.
@@ -318,6 +324,15 @@ impl Access<'_> {
             .map_err(|e| format!("item lookup failed: {e}"))?;
         match ids.iter().find(|id| !visible.contains(id)) {
             Some(id) => Err(format!("no such library item {id}")),
+            None => Ok(()),
+        }
+    }
+
+    /// Checks that no user is asking who is not an administrator, for `what`
+    /// the HTTP API lets only an administrator do.
+    pub fn check_administrator(&self, what: &str) -> Result<(), String> {
+        match self.user {
+            Some(_) => Err(format!("the user may not {what}")),
             None => Ok(()),
         }
     }

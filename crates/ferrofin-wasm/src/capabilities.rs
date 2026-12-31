@@ -108,6 +108,12 @@ pub struct Collaborators {
     pub subtitles: Arc<dyn ferrofin_traits::subtitles::SubtitleManager>,
     /// Collection creation/updates behind the plugin-owned collection fns.
     pub collections: Arc<dyn ferrofin_traits::collections::CollectionManager>,
+    /// The playlists a plugin makes.
+    pub playlists: Arc<dyn ferrofin_traits::collections::PlaylistManager>,
+    /// The save of an item's edited metadata, and of a collection's poster.
+    pub providers: Arc<dyn ferrofin_traits::providers::ProviderManager>,
+    /// The activity log behind `log-activity`.
+    pub activity: Arc<dyn ferrofin_traits::activity::ActivityManager>,
     /// What collections and playlists hold, in their order.
     pub linked_children: Arc<dyn ferrofin_traits::persistence::LinkedChildrenService>,
     /// The "more like this" algorithm behind `similar-items`.
@@ -1751,14 +1757,61 @@ pub fn set_state_capped(
     total_cap: usize,
 ) -> Result<(), String> {
     let path = path.ok_or("state is not available in this context")?;
+    if key.len() > STATE_KEY_MAX {
+        return Err(format!("state key exceeds {STATE_KEY_MAX} bytes"));
+    }
+    if value.as_ref().is_some_and(|v| v.len() > STATE_VALUE_MAX) {
+        return Err(format!("state value exceeds {STATE_VALUE_MAX} bytes"));
+    }
+    change_state(path, total_cap, true, |map| {
+        match value {
+            Some(v) => map.insert(key.to_owned(), to_hex(&v)),
+            None => map.remove(key),
+        };
+        Ok(())
+    })
+}
+
+/// A plugin's state: its own keys, and those the host keeps beside them
+/// (`host:…`). The values are hex.
+pub(crate) type StateMap = std::collections::BTreeMap<String, String>;
+
+/// Changes the state in the file at `path` with `change`, as one write that no
+/// other comes between, and answers what `change` does. Without `save` the file
+/// stays as it is: what `change` answers, or why it cannot be saved, before
+/// something is done that needs it to be.
+///
+/// The map kept for the file is taken, so a change refused at the total cap or
+/// failing on disk keeps nothing, and the next call reads the file.
+///
+/// # Errors
+/// What `change` refuses, more than `total_cap` bytes, or an I/O failure, as
+/// the guest-visible string.
+pub(crate) fn change_state<T>(
+    path: &Path,
+    total_cap: usize,
+    save: bool,
+    change: impl FnOnce(&mut StateMap) -> Result<T, String>,
+) -> Result<T, String> {
     let slot = state_slot(path);
     let mut kept = slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // The slot serialises this process's writers; the lock file, another
     // server's on the same data directory too (a rolling update runs two).
-    let _other_servers = lock_state_file(path);
-    let map = state_after_set(path, &mut kept, key, value, total_cap)?;
+    let _other_servers = if save { lock_state_file(path) } else { None };
+    let mut map = read_state_for_write(path, kept.take())?;
+    let answer = change(&mut map)?;
+    // Logical size: hex stores two chars per byte.
+    let total: usize = map.iter().map(|(k, v)| k.len() + v.len() / 2).sum();
+    if total > total_cap {
+        return Err(format!(
+            "plugin state would exceed {total_cap} bytes in total"
+        ));
+    }
+    if !save {
+        return Ok(answer);
+    }
     let bytes = serde_json::to_vec(&map).map_err(|e| format!("serialize state: {e}"))?;
     let crc = crc32fast::hash(&bytes);
     let mut written = None;
@@ -1782,6 +1835,39 @@ pub fn set_state_capped(
             crc,
             map,
         });
+    Ok(answer)
+}
+
+/// The host's record under `key` in `map`: the empty one if there is none yet.
+///
+/// # Errors
+/// One that does not read, rather than starting it anew.
+pub(crate) fn read_record<R: Default + serde::de::DeserializeOwned>(
+    map: &StateMap,
+    key: &str,
+) -> Result<R, String> {
+    let Some(value) = map.get(key) else {
+        return Ok(R::default());
+    };
+    from_hex(value)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| format!("the server's record `{key}` in the plugin's state is damaged"))
+}
+
+/// Puts `record` under `key` in `map`.
+///
+/// # Errors
+/// A record larger than a state value may be.
+pub(crate) fn put_record(
+    map: &mut StateMap,
+    key: &str,
+    record: &impl serde::Serialize,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(record).map_err(|e| format!("record: {e}"))?;
+    if bytes.len() > STATE_VALUE_MAX {
+        return Err("the server's record of what this plugin made is full".to_owned());
+    }
+    map.insert(key.to_owned(), to_hex(&bytes));
     Ok(())
 }
 
@@ -1816,55 +1902,8 @@ fn lock_state_file(path: &Path) -> Option<std::fs::File> {
     }
 }
 
-/// The would-be state map after setting `key` to `value`, refused at the
-/// same caps as [`set_state_capped`] — WITHOUT writing. `create-collection`
-/// pre-flights its ledger append through this, so a cap refusal happens
-/// before the collection exists rather than after (which would orphan an
-/// unowned, unmanageable collection). Past the key and value caps it takes
-/// the map kept for the file out of `kept` (the pre-flight, which holds no
-/// slot lock, passes none), so a write refused at the total cap or failing
-/// on disk keeps nothing and the next call reads the file.
-fn state_after_set(
-    path: &std::path::Path,
-    kept: &mut Option<KeptState>,
-    key: &str,
-    value: Option<Vec<u8>>,
-    total_cap: usize,
-) -> Result<std::collections::BTreeMap<String, String>, String> {
-    if key.len() > STATE_KEY_MAX {
-        return Err(format!("state key exceeds {STATE_KEY_MAX} bytes"));
-    }
-    if let Some(v) = &value
-        && v.len() > STATE_VALUE_MAX
-    {
-        return Err(format!("state value exceeds {STATE_VALUE_MAX} bytes"));
-    }
-    let mut map = read_state_for_write(path, kept.take())?;
-    match value {
-        Some(v) => {
-            map.insert(key.to_owned(), to_hex(&v));
-        }
-        None => {
-            map.remove(key);
-        }
-    }
-    // Logical size: hex stores two chars per byte.
-    let total: usize = map.iter().map(|(k, v)| k.len() + v.len() / 2).sum();
-    if total > total_cap {
-        return Err(format!(
-            "plugin state would exceed {total_cap} bytes in total"
-        ));
-    }
-    Ok(map)
-}
-
 /// Cap on collection membership operations per call.
 pub(crate) const COLLECTION_IDS_MAX: usize = 1000;
-/// Cap on a created collection's name — the one guest string in the write
-/// family that had no bound (same abuse-guard size as state keys).
-const COLLECTION_NAME_MAX: usize = 256;
-/// The host-reserved state key listing collection ids a plugin owns.
-const OWNED_COLLECTIONS_KEY: &str = "host:collections";
 
 pub(crate) fn parse_uuid(what: &str, raw: &str) -> Result<Uuid, String> {
     raw.parse()
@@ -2006,118 +2045,44 @@ pub fn write_subtitles(
     Ok(())
 }
 
-/// The plugin's owned-collection ledger (host-reserved state).
-fn owned_collections(state_path: Option<&std::path::Path>) -> Vec<String> {
-    state_path
-        .and_then(|p| get_state(Some(p), OWNED_COLLECTIONS_KEY))
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
-}
-
-/// Executes `create-collection` (plugin-owned; recorded in the ledger).
+/// Executes `refresh-item`: the refresh the web client's "Scan for new and
+/// updated files" queues, for an item and what is in it.
 ///
 /// # Errors
-/// Cap violations, missing state, an uninstalled plugin, or a manager failure.
-pub fn create_collection(
+/// No such item, one that holds a part of the library, one refresh too many for
+/// the hour, a manager failure, or [`OUT_OF_TIME`], as the guest-visible string.
+pub(crate) fn refresh_item(
     cx: &Collaborators,
-    plugin_id: &str,
-    state_path: Option<&std::path::Path>,
-    total_cap: usize,
-    name: &str,
-    item_ids: &[String],
-) -> Result<String, String> {
-    if item_ids.len() > COLLECTION_IDS_MAX {
-        return Err(format!("at most {COLLECTION_IDS_MAX} items per call"));
-    }
-    if name.len() > COLLECTION_NAME_MAX {
-        return Err(format!(
-            "collection name exceeds {COLLECTION_NAME_MAX} bytes"
-        ));
-    }
-    let ids: Vec<Uuid> = item_ids
-        .iter()
-        .map(|s| parse_uuid("item id", s))
-        .collect::<Result<_, _>>()?;
-    // Pre-flight the ledger append with a same-size placeholder (every
-    // canonical UUID renders to 36 chars), so a refusal — no state in this
-    // context, an uninstalled plugin, or the state cap — happens BEFORE the
-    // collection exists.
-    let p = state_path.ok_or("state is not available in this context")?;
-    drop(hold_files(cx.plugins.as_ref(), plugin_id)?);
-    let mut prospective = owned_collections(state_path);
-    prospective.push(Uuid::nil().to_string());
-    let bytes = serde_json::to_vec(&prospective).map_err(|e| format!("ledger: {e}"))?;
-    state_after_set(p, &mut None, OWNED_COLLECTIONS_KEY, Some(bytes), total_cap)?;
-    let options = ferrofin_traits::collections::CollectionCreationOptions {
-        name: name.to_owned(),
-        parent_id: None,
-        is_locked: false,
-        item_id_list: ids,
-        user_ids: Vec::new(),
-    };
-    let entity = cx
-        .handle
-        .block_on(cx.collections.create_collection(&options))
-        .map_err(|e| format!("collection create failed: {e}"))?;
-    let id = Uuid::parse_str(&entity.id)
-        .map(|u| u.to_string())
-        .unwrap_or(entity.id);
-    let mut owned = owned_collections(state_path);
-    owned.push(id.clone());
-    let bytes = serde_json::to_vec(&owned).map_err(|e| format!("ledger: {e}"))?;
-    // Not held while the collection is made, which waits on the database: an
-    // uninstall in between leaves the collection to the library, as one made
-    // before the uninstall is.
-    let _hold = hold_files(cx.plugins.as_ref(), plugin_id)?;
-    set_state_capped(state_path, OWNED_COLLECTIONS_KEY, Some(bytes), total_cap)?;
-    Ok(id)
-}
-
-/// Executes `update-collection` — refused for collections the plugin does
-/// not own (the ledger is host-reserved state a guest cannot edit).
-///
-/// # Errors
-/// Ownership/cap violations or a manager failure.
-pub fn update_collection(
-    cx: &Collaborators,
-    state_path: Option<&std::path::Path>,
-    collection_id: &str,
-    add: &[String],
-    remove: &[String],
+    deadline: std::time::Instant,
+    rates: &crate::rates::Rates,
+    item_id: &str,
 ) -> Result<(), String> {
-    if add.len() > COLLECTION_IDS_MAX || remove.len() > COLLECTION_IDS_MAX {
-        return Err(format!("at most {COLLECTION_IDS_MAX} items per call"));
+    use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
+    let id = parse_uuid("item-id", item_id)?;
+    let item = block_on_until(cx, deadline, cx.library.get_item_by_id(id))?
+        .map_err(|e| format!("item lookup failed: {e}"))?
+        .ok_or_else(|| format!("no such library item {id}"))?;
+    if matches!(
+        BaseItemKind::from_stored_type_name(&item.type_),
+        None | Some(
+            BaseItemKind::AggregateFolder
+                | BaseItemKind::BasePluginFolder
+                | BaseItemKind::Channel
+                | BaseItemKind::CollectionFolder
+                | BaseItemKind::Folder
+                | BaseItemKind::ManualPlaylistsFolder
+                | BaseItemKind::PlaylistsFolder
+                | BaseItemKind::UserRootFolder
+                | BaseItemKind::UserView
+        )
+    ) {
+        return Err(format!("{id} is a library or folder, not one item"));
     }
-    let cid = parse_uuid("collection-id", collection_id)?;
-    // Compare the canonical rendering, not the raw guest string, so a
-    // valid-but-unhyphenated UUID is not spuriously refused (the ledger
-    // stores canonical ids).
-    let canonical = cid.to_string();
-    if !owned_collections(state_path)
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case(&canonical))
-    {
-        return Err(format!(
-            "collection {collection_id} is not owned by this plugin — plugins may only \
-modify collections they created"
-        ));
-    }
-    let to_uuid = |v: &[String]| -> Result<Vec<Uuid>, String> {
-        v.iter().map(|s| parse_uuid("item id", s)).collect()
-    };
-    let add = to_uuid(add)?;
-    let remove = to_uuid(remove)?;
-    if !add.is_empty() {
-        cx.handle
-            .block_on(cx.collections.add_to_collection(cid, &add))
-            .map_err(|e| format!("collection add failed: {e}"))?;
-    }
-    if !remove.is_empty() {
-        cx.handle
-            .block_on(cx.collections.remove_from_collection(cid, &remove))
-            .map_err(|e| format!("collection remove failed: {e}"))?;
-    }
-    Ok(())
+    rates.refresh()?;
+    let mode = MetadataRefreshMode::Default;
+    let options = MetadataRefreshOptions::for_item_refresh(mode, mode, false, false, false);
+    block_on_until(cx, deadline, cx.library.queue_item_refresh(&item, &options))?
+        .map_err(|e| format!("refresh not queued: {e}"))
 }
 
 #[cfg(test)]

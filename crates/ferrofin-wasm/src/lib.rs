@@ -28,8 +28,10 @@ pub mod contract;
 mod item_links;
 mod media_sources;
 pub mod messages;
+mod own_lists;
 mod page_access;
 mod people;
+pub mod rates;
 pub mod runtime;
 mod surroundings;
 mod tasks;
@@ -1431,7 +1433,7 @@ fn load_one(
         // Load-time calls can't fetch at all; the real policy is read below.
         egress: Arc::new(capabilities::EgressPolicy::default()),
         groups: access::Groups::new(), // likewise
-        sent: Arc::default(),
+        rates: Arc::default(),
         state_total_cap: settings.state_limit_mb as usize * 1024 * 1024,
         write_content_cap: settings.write_content_mb as usize * 1024 * 1024,
         subtitle_extract_cap: settings.subtitle_extract_mb as usize * 1024 * 1024,
@@ -1897,7 +1899,7 @@ fn validate_on_this_thread(
         state_path: None, // validation is throwaway — no persistence
         egress: Arc::new(capabilities::EgressPolicy::default()),
         groups: access::Groups::new(),
-        sent: Arc::default(),
+        rates: Arc::default(),
         state_total_cap: settings.state_limit_mb as usize * 1024 * 1024,
         write_content_cap: settings.write_content_mb as usize * 1024 * 1024,
         subtitle_extract_cap: settings.subtitle_extract_mb as usize * 1024 * 1024,

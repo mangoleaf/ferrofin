@@ -84,6 +84,24 @@ pub trait CollectionManager: Send + Sync {
         item_ids: &[Uuid],
     ) -> Result<(), ServiceError>;
 
+    /// Makes `item_ids` the collection's items, in that order, each once, in
+    /// one save: nobody sees it without them in between. The same list again
+    /// saves nothing. Upstream has no such call; a plugin orders its own
+    /// collections with it.
+    ///
+    /// The default refuses, so that a manager without it does not look like one
+    /// that did it.
+    async fn set_collection_items(
+        &self,
+        collection_id: Uuid,
+        item_ids: &[Uuid],
+    ) -> Result<(), ServiceError> {
+        let _ = (collection_id, item_ids);
+        Err(ServiceError::backend(
+            "ordering a collection is not configured",
+        ))
+    }
+
     /// Gets the collections visible to `user` that manually link the given item
     /// (`ICollectionManager.GetCollectionsContainingItem`); callers sort.
     async fn get_collections_containing_item(
