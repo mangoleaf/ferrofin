@@ -626,7 +626,7 @@ fn config_reader_wat() -> String {
     (type $get-config (func (result string)))
     (export "get-config" (func (type $get-config)))
   ))
-  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (import "ferrofin:plugin/host@0.6.0" (instance $host (type $host-interface)))
   (alias export $host "get-config" (func $get-config))
   (core module $mem
     (memory (export "memory") 1)
@@ -950,7 +950,7 @@ fn host_caller_wat() -> String {
     (type $extract (func (param "item-id" string) (param "stream-index" u32) (result (result (list u8) (error string)))))
     (export "extract-subtitle-track" (func (type $extract)))
   ))
-  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (import "ferrofin:plugin/host@0.6.0" (instance $host (type $host-interface)))
   (alias export $host "get-state" (func $get-state))
   (alias export $host "extract-subtitle-track" (func $extract))
   (core module $mem
@@ -1828,12 +1828,13 @@ async fn a_web_request_reaches_the_library_as_its_own_caller() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_is_held_to_its_declared_access() {
     let declared = ["library-background", "web-scripts"];
-    let current = host_caller_wat().replace("host@0.5.0", "host@0.6.0");
-    let current = common::declaring(&current, &declared);
-    let older = common::declaring(&host_caller_wat(), &declared).replace(
-        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff",
-        "11111111-1111-1111-1111-111111111111",
-    );
+    let current = common::declaring(&host_caller_wat(), &declared);
+    let older = common::with_0_5_types(&current)
+        .replace("host@0.6.0", "host@0.5.0")
+        .replace(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff",
+            "11111111-1111-1111-1111-111111111111",
+        );
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "a", &current);
     write_fixture(dir.path(), "b", &older);
@@ -2689,7 +2690,7 @@ fn policy_writer_wat() -> String {
     (type $write (func (param "item-id" string) (param "segments" (list $segment)) (result (result (error string)))))
     (export "write-media-segments" (func (type $write)))
   ))
-  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (import "ferrofin:plugin/host@0.6.0" (instance $host (type $host-interface)))
   (alias export $host "write-media-segments" (func $write))
   (core module $mem
     (memory (export "memory") 1)

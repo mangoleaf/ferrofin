@@ -230,6 +230,14 @@ impl LibraryManager for OneMovieLibrary {
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
         unimplemented!("stub")
     }
+    async fn provider_ids_for_items(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<(String, String)>>, ServiceError> {
+        let ids = [("Tmdb", "12345"), ("Imdb", "tt1")];
+        let ids = ids.map(|(name, id)| (name.to_owned(), id.to_owned()));
+        Ok(item_ids.iter().map(|id| (*id, ids.to_vec())).collect())
+    }
     async fn update_items(
         &self,
         _items: &[BaseItemEntity],
@@ -1202,9 +1210,24 @@ pub async fn persisted_movie_library(
     ))
 }
 
+/// `fixture` with the types of the 0.5.0 contract, whose `item-summary` ends
+/// at the watch position.
+pub fn with_0_5_types(fixture: &str) -> String {
+    let last = "(field \"playback-position-ticks\" (option s64))";
+    let start = fixture.find(last).expect("the summary's fields") + last.len();
+    let end = fixture
+        .find("))\n  (export $item \"item-summary\"")
+        .expect("the summary's end");
+    format!("{}{}", &fixture[..start], &fixture[end..])
+}
+
 /// `fixture` as a guest toolchain ships it: importing the `host` interface of
 /// the contract `version` it was built for.
 pub fn built_for(version: &str, fixture: &str) -> Vec<u8> {
+    let fixture = match version {
+        "0.5.0" => with_0_5_types(fixture),
+        _ => fixture.to_owned(),
+    };
     let imports = format!(
         "(component (import \"ferrofin:plugin/host@{version}\" \
          (instance (export \"get-config\" (func (result string)))))"

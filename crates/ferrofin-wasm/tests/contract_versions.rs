@@ -157,6 +157,23 @@ fn every_export(version: &str) -> Vec<String> {
         played: Some(true),
         is_favorite: None,
         playback_position_ticks: None,
+        artists: Vec::new(),
+        album_artists: Vec::new(),
+        album: None,
+        index_number: None,
+        parent_index_number: None,
+        tags: Vec::new(),
+        provider_ids: Vec::new(),
+        media_type: Some("Video".to_owned()),
+        overview: Some("A rabbit.".to_owned()),
+        tagline: None,
+        official_rating: None,
+        original_title: None,
+        sort_name: None,
+        studios: Vec::new(),
+        series_name: None,
+        season_name: None,
+        episode_title: None,
     };
     let request = types::PluginRequest {
         method: "GET".to_owned(),
@@ -344,6 +361,19 @@ macro_rules! every_host_function {
     }};
 }
 
+/// `answer` as a 0.5.0 plugin gets it: without what 0.6.0 added to the one
+/// item in it, which follows the watch position.
+fn in_0_5(answer: &str) -> String {
+    let last = "playback-position-ticks: ";
+    match answer.split_once(last) {
+        Some((item, rest)) => {
+            let (position, _added) = rest.split_once(", ").expect("0.6.0 fields");
+            format!("{item}{last}{position} }}])")
+        }
+        None => answer.to_owned(),
+    }
+}
+
 /// The 0.5.0 adapter hands every call to the current implementation: same
 /// answers, so the same checks and limits.
 #[tokio::test(flavor = "multi_thread")]
@@ -367,7 +397,8 @@ async fn every_host_function_answers_alike_whatever_the_contract() {
             answers
         };
         let new = run(false);
-        assert_eq!(run(true), new);
+        let expected: Vec<String> = new.iter().map(|answer| in_0_5(answer)).collect();
+        assert_eq!(run(true), expected);
         let refused: Vec<&String> = new.iter().filter(|a| a.starts_with("Err")).collect();
         assert_eq!(refused, Vec::<&String>::new());
     })

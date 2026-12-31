@@ -453,7 +453,8 @@ the destination logged, the response capped at the plugin's memory limit, and �
 crucially — **gated by the plugin's own declared egress allowlist**, below), `query-items`
 (a read-only item projection — filterable by kind/genre/user state, sortable, user-scopable
 so the user's library access and parental limits apply and per-user played/favorite/resume
-fields populate; max 1000 rows per call), `next-up` (the user's next-episodes queue),
+fields populate; carrying what most plugins need: media type, overview, tagline, ratings,
+studios, tags, series/season names and numbers, artists, album and external provider ids; max 1000 rows per call), `next-up` (the user's next-episodes queue),
 `get-state`/`set-state` (a small per-plugin key/value store — 256 B keys, 1 MiB values,
 8 MiB total by default (`FERROFIN_WASM_STATE_LIMIT_MB`) — for per-user settings and
 cursors; the admin never sees it), and `write-media-segments` (scoped to the plugin's

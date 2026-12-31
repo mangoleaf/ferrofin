@@ -561,24 +561,26 @@ pub fn query_items(
             .map_err(|e| format!("item query failed: {e}"))?,
     };
 
-    // Per-user enrichment: one batch read for all returned items.
+    // Per-user enrichment and external ids: one batch read each for all
+    // returned items.
+    let ids: Vec<Uuid> = entities
+        .iter()
+        .filter_map(|e| Uuid::parse_str(&e.id).ok())
+        .collect();
     let user_data = match user_id {
-        Some(uid) => {
-            let ids: Vec<Uuid> = entities
-                .iter()
-                .filter_map(|e| Uuid::parse_str(&e.id).ok())
-                .collect();
-            block_on_until(cx, deadline, cx.user_data.get_user_data_batch(&ids, uid))?
-                .map_err(|e| format!("user data read failed: {e}"))?
-        }
+        Some(uid) => block_on_until(cx, deadline, cx.user_data.get_user_data_batch(&ids, uid))?
+            .map_err(|e| format!("user data read failed: {e}"))?,
         None => std::collections::HashMap::new(),
     };
+    let mut provider_ids = block_on_until(cx, deadline, cx.library.provider_ids_for_items(&ids))?
+        .map_err(|e| format!("provider id read failed: {e}"))?;
 
     Ok(entities
         .into_iter()
         .map(|e| {
-            let ud = Uuid::parse_str(&e.id).ok().and_then(|u| user_data.get(&u));
-            summarize(&e, ud)
+            let id = Uuid::parse_str(&e.id).unwrap_or_default();
+            let providers = provider_ids.remove(&id).unwrap_or_default();
+            summarize(&e, user_data.get(&id), providers)
         })
         .collect())
 }
@@ -642,11 +644,23 @@ fn parse_sort_by(sort: &str) -> Result<ferrofin_model::live_tv::ItemSortBy, Stri
     })
 }
 
-/// Projects one entity (+ optional per-user data) into the WIT summary.
+/// Splits a stored pipe-delimited multi-value column, dropping empties.
+fn split_multi(stored: Option<&str>) -> Vec<String> {
+    stored
+        .into_iter()
+        .flat_map(|s| s.split('|').filter(|p| !p.is_empty()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Projects one entity (+ optional per-user data and its external ids) into
+/// the WIT summary.
 pub(crate) fn summarize(
     e: &ferrofin_db::entities::base_items::BaseItemEntity,
     user_data: Option<&ferrofin_model::dto::UserItemDataDto>,
+    mut provider_ids: Vec<(String, String)>,
 ) -> ItemSummary {
+    provider_ids.sort();
     ItemSummary {
         id: Uuid::parse_str(&e.id).map_or_else(|_| e.id.clone(), |u| u.to_string()),
         name: e.name.clone().unwrap_or_default(),
@@ -659,12 +673,7 @@ pub(crate) fn summarize(
             .and_then(|p| Uuid::parse_str(p).ok())
             .map(|u| u.to_string()),
         run_time_ticks: e.run_time_ticks,
-        genres: e.genres.as_deref().map_or_default(|g| {
-            g.split('|')
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        }),
+        genres: split_multi(e.genres.as_deref()),
         premiere_date: e.premiere_date.map(|d| d.to_rfc3339()),
         date_created: e.date_created.map(|d| d.to_rfc3339()),
         community_rating: e.community_rating,
@@ -673,6 +682,23 @@ pub(crate) fn summarize(
         played: user_data.map(|u| u.played),
         is_favorite: user_data.map(|u| u.is_favorite),
         playback_position_ticks: user_data.map(|u| u.playback_position_ticks),
+        artists: split_multi(e.artists.as_deref()),
+        album_artists: split_multi(e.album_artists.as_deref()),
+        album: e.album.clone(),
+        index_number: e.index_number.and_then(|n| i32::try_from(n).ok()),
+        parent_index_number: e.parent_index_number.and_then(|n| i32::try_from(n).ok()),
+        tags: split_multi(e.tags.as_deref()),
+        provider_ids,
+        media_type: e.media_type.clone(),
+        overview: e.overview.clone(),
+        tagline: e.tagline.clone(),
+        official_rating: e.official_rating.clone(),
+        original_title: e.original_title.clone(),
+        sort_name: e.sort_name.clone(),
+        studios: split_multi(e.studios.as_deref()),
+        series_name: e.series_name.clone(),
+        season_name: e.season_name.clone(),
+        episode_title: e.episode_title.clone(),
     }
 }
 
@@ -1639,8 +1665,70 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use super::{EgressPolicy, GuestHttp, PrivateAllowList, http_fetch};
+    use super::{EgressPolicy, GuestHttp, PrivateAllowList, http_fetch, summarize};
     use crate::bindings::types::HttpRequest;
+    use ferrofin_db::entities::base_items::BaseItemEntity;
+
+    #[test]
+    fn summarize_projects_audio_metadata_and_sorted_provider_ids() {
+        let item = BaseItemEntity {
+            id: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEFF01".to_owned(),
+            name: Some("Track".to_owned()),
+            type_: "Audio".to_owned(),
+            artists: Some("Artist A|Artist B".to_owned()),
+            album_artists: Some("Album Artist|Second".to_owned()),
+            album: Some("Album".to_owned()),
+            index_number: Some(4),
+            parent_index_number: Some(2),
+            tags: Some("rock|favorite".to_owned()),
+            genres: Some("Rock||Pop".to_owned()),
+            media_type: Some("Audio".to_owned()),
+            overview: Some("An overview".to_owned()),
+            tagline: Some("A tagline".to_owned()),
+            official_rating: Some("PG".to_owned()),
+            original_title: Some("Original".to_owned()),
+            sort_name: Some("Track, The".to_owned()),
+            studios: Some("Studio A|Studio B".to_owned()),
+            series_name: Some("Series".to_owned()),
+            season_name: Some("Season 1".to_owned()),
+            episode_title: Some("Episode".to_owned()),
+            ..BaseItemEntity::default()
+        };
+        let summary = summarize(
+            &item,
+            None,
+            vec![
+                ("MusicBrainzTrack".to_owned(), "track-1".to_owned()),
+                ("MusicBrainzRecording".to_owned(), "rec-1".to_owned()),
+            ],
+        );
+        assert_eq!(summary.name, "Track");
+        assert_eq!(summary.kind, "Audio");
+        assert_eq!(summary.artists, vec!["Artist A", "Artist B"]);
+        assert_eq!(summary.album_artists, vec!["Album Artist", "Second"]);
+        assert_eq!(summary.album.as_deref(), Some("Album"));
+        assert_eq!(summary.index_number, Some(4));
+        assert_eq!(summary.parent_index_number, Some(2));
+        assert_eq!(summary.tags, vec!["rock", "favorite"]);
+        assert_eq!(summary.genres, vec!["Rock", "Pop"]);
+        assert_eq!(summary.media_type.as_deref(), Some("Audio"));
+        assert_eq!(summary.overview.as_deref(), Some("An overview"));
+        assert_eq!(summary.tagline.as_deref(), Some("A tagline"));
+        assert_eq!(summary.official_rating.as_deref(), Some("PG"));
+        assert_eq!(summary.original_title.as_deref(), Some("Original"));
+        assert_eq!(summary.sort_name.as_deref(), Some("Track, The"));
+        assert_eq!(summary.studios, vec!["Studio A", "Studio B"]);
+        assert_eq!(summary.series_name.as_deref(), Some("Series"));
+        assert_eq!(summary.season_name.as_deref(), Some("Season 1"));
+        assert_eq!(summary.episode_title.as_deref(), Some("Episode"));
+        assert_eq!(
+            summary.provider_ids,
+            vec![
+                ("MusicBrainzRecording".to_owned(), "rec-1".to_owned()),
+                ("MusicBrainzTrack".to_owned(), "track-1".to_owned()),
+            ]
+        );
+    }
 
     /// A listener on `127.0.0.1`, and a socket that holds the same port on
     /// `::1` (gl-1522; `ferrofin-providers`' `mock_http::loopback_listener`).

@@ -355,6 +355,41 @@ interface types {
         is-favorite: option<bool>,
         /// Per-user: resume position in ticks (query `user-id` required).
         playback-position-ticks: option<s64>,
+        /// Artist names, in stored order (music).
+        artists: list<string>,
+        /// Album artist names, in stored order (music).
+        album-artists: list<string>,
+        /// Album name (music).
+        album: option<string>,
+        /// Episode number in its season, or track number on its disc.
+        index-number: option<s32>,
+        /// Season number of an episode, or disc number of a track.
+        parent-index-number: option<s32>,
+        /// Tags.
+        tags: list<string>,
+        /// Ids at external providers, as (provider, id) pairs sorted by
+        /// provider: `("Tmdb", "603")`, `("MusicBrainzRecording", "…")`.
+        provider-ids: list<tuple<string, string>>,
+        /// The media type (`Video`, `Audio`, `Book`, `Photo`), when it has one.
+        media-type: option<string>,
+        /// Plot or description.
+        overview: option<string>,
+        /// Tagline.
+        tagline: option<string>,
+        /// Parental rating, e.g. `PG-13`.
+        official-rating: option<string>,
+        /// The title in its original language.
+        original-title: option<string>,
+        /// The name the item is sorted by.
+        sort-name: option<string>,
+        /// Studio names.
+        studios: list<string>,
+        /// Name of the series (episodes and seasons).
+        series-name: option<string>,
+        /// Name of the season (episodes).
+        season-name: option<string>,
+        /// Title of the episode shown (Live TV programmes).
+        episode-title: option<string>,
     }
 
     /// Filters for `query-items`. Empty/absent fields mean "no filter".
