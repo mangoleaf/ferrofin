@@ -40,7 +40,7 @@ use ferrofin_providers::library_options::fetcher_names;
 use ferrofin_providers::long_text;
 use ferrofin_providers::metadata_merge::{
     ALL_LOCKABLE_FIELDS, MetadataResult, RefreshAnswers, RefreshMerge, merge_provider_ids,
-    merge_refresh, settle_sort_name,
+    merge_refresh, pass_credits, settle_sort_name,
 };
 use ferrofin_providers::remote_fold::{
     RemoteAnswer, RemoteFold, ask_dynamic, fill_ids, provider_order, valid_id,
@@ -246,6 +246,9 @@ fn dynamic_lookup(
         production_year: item.production_year.and_then(|y| i32::try_from(y).ok()),
         path: item.path.clone(),
         provider_ids: ids.to_vec(),
+        language: work.policy.metadata_language(),
+        country: work.policy.country_code(),
+        ..Default::default()
     }
 }
 
@@ -545,7 +548,9 @@ impl LibraryScanner {
                 && policy.image_enabled(name, fetcher_names::FANART),
             dynamic_images: images
                 && self.dynamic_providers.iter().any(|provider| {
-                    provider.library_gated() && policy.image_enabled(name, provider.name())
+                    provider.library_gated()
+                        && !provider.image_types(name).is_empty()
+                        && policy.image_enabled(name, provider.name())
                 }),
             images: plan.remote_images,
         }
@@ -1203,7 +1208,7 @@ impl LibraryScanner {
             (MusicAnswer::default(), 0)
         };
         let answered = answer.temp.is_some();
-        let merged = match answer.temp {
+        let mut merged = match answer.temp {
             Some(mut temp) if !stored.is_locked => {
                 // What upstream's `temp` starts with (`MetadataService.cs:
                 // 794-798`).
@@ -1245,7 +1250,7 @@ impl LibraryScanner {
                 title: stored.name.as_deref(),
                 album: None,
             };
-            let mut left_out = long_text::leave_out(limit, &mut row, None, file);
+            let mut left_out = long_text::leave_out(limit, &mut row, merged.people.as_mut(), file);
             if long_text::leave_out_ids(limit, &mut ids) {
                 left_out.push("ProviderIds");
             }
@@ -1355,6 +1360,13 @@ impl LibraryScanner {
             .await?;
         if stamp && work.draw {
             left_to_draw.insert(work.id);
+        }
+        // `SaveItemAsync` writes the credits a provider answered with (only a
+        // plugin has any). On an album with an artist `SetPeople` replaces them
+        // right after ([`Self::set_album_people`]).
+        if work.kind == MusicKind::Album && album_people(&row).is_none() {
+            let written = self.persist_people(work.id, merged.people).await;
+            self.enrich_written_people(written).await;
         }
         self.save_metadata_sidecars(
             work.id,
@@ -1728,6 +1740,7 @@ impl LibraryScanner {
         MusicAnswer {
             temp: answered.then(|| MetadataResult {
                 provider_ids: fold.result.provider_ids,
+                people: pass_credits(None, &fold.result.credits, true),
                 ..MetadataResult::of(temp)
             }),
             audiodb_images,
@@ -1937,18 +1950,13 @@ impl LibraryScanner {
         );
         let needs = |name| {
             fetch.images == ImageFetch::All
-                || ferrofin_providers::library_options::image_types_for_fetcher(
-                    work.kind.type_name(),
-                    name,
+                || preferences.has_room(
+                    ferrofin_providers::library_options::image_types_for_fetcher(
+                        work.kind.type_name(),
+                        name,
+                    ),
+                    |kind| stored.iter().filter(|i| i.image_type == kind).count(),
                 )
-                .iter()
-                .any(|kind| {
-                    stored
-                        .iter()
-                        .filter(|image| image.image_type == *kind)
-                        .count()
-                        < preferences.limit(*kind)
-                })
         };
         let mut found: Vec<ferrofin_providers::TmdbImage> = Vec::new();
         let mut fanart_found = Vec::new();
@@ -2078,7 +2086,7 @@ impl LibraryScanner {
         for (name, candidates) in sources {
             if let Some(candidates) = candidates {
                 let mut downloaded = super::artwork::acquire_images(
-                    tmdb,
+                    super::artwork::Source::BuiltIn(tmdb),
                     &dir,
                     candidates,
                     preferences,
@@ -2090,8 +2098,10 @@ impl LibraryScanner {
                 self.fill_image_metadata(work.id, &mut downloaded).await;
                 images.extend(downloaded);
             } else {
+                let title = row.name.as_deref().unwrap_or_default();
                 self.apply_dynamic_images(
                     row,
+                    std::future::ready(Some(dynamic_lookup(work, row, title, ids))),
                     &mut images,
                     FetcherPolicy {
                         only_image_provider: Some(name),

@@ -571,7 +571,8 @@ pub fn for_item<F: std::future::Future>(
 
 /// The item of the enclosing [`for_item`] scope, as a log field: recorded as
 /// `item_id`, and left out outside a scope.
-pub(crate) fn request_item() -> Option<tracing::field::DisplayValue<uuid::Uuid>> {
+#[must_use]
+pub fn request_item() -> Option<tracing::field::DisplayValue<uuid::Uuid>> {
     REQUEST_ITEM
         .try_with(|id| tracing::field::display(*id))
         .ok()

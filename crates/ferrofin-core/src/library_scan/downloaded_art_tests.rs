@@ -193,6 +193,7 @@ impl Fixture {
             // No biography lookup.
             needs_details: false,
             image_url: Some(format!("{}{path}", self.host)),
+            image_from_plugin: false,
             provider_id: None,
         }
     }

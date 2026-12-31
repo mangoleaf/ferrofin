@@ -911,7 +911,7 @@ mod tests {
     use sqlx::{Connection as _, SqliteConnection};
 
     use super::{Json, date_time, dotnet_double, rewrite};
-    use crate::export::DOCKER;
+    use crate::export::Layout;
 
     const MOVIE: &str = "MediaBrowser.Controller.Entities.Movies.Movie";
 
@@ -1131,7 +1131,7 @@ mod tests {
         ])
         .await;
 
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 0);
+        assert_eq!(rewrite(&mut conn, &Layout::docker()).await.unwrap(), 0);
         for (id, .., blob) in rows {
             assert_eq!(data(&mut conn, id).await.as_deref(), Some(blob), "{id}");
         }
@@ -1229,11 +1229,11 @@ mod tests {
         ])
         .await;
 
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 14);
+        assert_eq!(rewrite(&mut conn, &Layout::docker()).await.unwrap(), 14);
         for (id, .., expected) in &cases {
             assert_eq!(data(&mut conn, id).await, *expected, "{id}");
         }
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 0);
+        assert_eq!(rewrite(&mut conn, &Layout::docker()).await.unwrap(), 0);
     }
 
     /// Rows of odd shapes: `Data` that is not JSON or not an object, which no
@@ -1300,7 +1300,7 @@ mod tests {
             r#"INSERT INTO "LinkedChildren" VALUES ('d4', 0, '476be447-f73a-ab89-ee4e-91d8a6c8cc5c', 3)"#,
         ])
         .await;
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 6);
+        assert_eq!(rewrite(&mut conn, &Layout::docker()).await.unwrap(), 6);
         for (id, .., expected) in &cases {
             assert_eq!(
                 data(&mut conn, id).await.as_deref(),
@@ -1316,7 +1316,7 @@ mod tests {
             r#"INSERT INTO "BaseItems" VALUES ('E1', 'MediaBrowser.Controller.Entities.Video', NULL, NULL, 0, 0, NULL, NULL)"#,
         ])
         .await;
-        assert_eq!(rewrite(&mut bare, &DOCKER).await.unwrap(), 1);
+        assert_eq!(rewrite(&mut bare, &Layout::docker()).await.unwrap(), 1);
         assert_eq!(
             data(&mut bare, "E1").await.as_deref(),
             Some(format!(r#"{{"AdditionalParts":[],"LocalAlternateVersions":[],"LinkedAlternateVersions":[],"SubtitleFiles":[],"AudioFiles":[],"HasSubtitles":false,"IsPlaceHolder":false,"VideoType":"VideoFile",{tail}}}"#).as_str())
@@ -1327,13 +1327,13 @@ mod tests {
     #[tokio::test]
     async fn a_database_without_the_columns_is_left_alone() {
         let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 0);
+        assert_eq!(rewrite(&mut conn, &Layout::docker()).await.unwrap(), 0);
         run(&mut conn, &[
             r#"CREATE TABLE "BaseItems" ("Type" TEXT, "Path" TEXT, "Data" TEXT)"#,
             r#"INSERT INTO "BaseItems" VALUES ('MediaBrowser.Controller.Entities.Folder', '/x', NULL)"#,
         ])
         .await;
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 0);
+        assert_eq!(rewrite(&mut conn, &Layout::docker()).await.unwrap(), 0);
     }
 
     #[test]

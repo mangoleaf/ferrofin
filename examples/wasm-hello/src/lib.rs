@@ -6,13 +6,28 @@
 wit_bindgen::generate!({
     // The single source of truth for the contract — the host's WIT file.
     path: "../../crates/ferrofin-wasm/wit",
-    world: "plugin",
+    // Every plugin has the `plugin` world. The others are optional: `identify`
+    // answers the Identify dialog, and the next three are sources of subtitles,
+    // lyrics and similar titles. A plugin without any sets `world: "plugin"`
+    // alone.
+    inline: "
+        package hello:ferrofin;
+        world hello {
+            include ferrofin:plugin/plugin@0.6.0;
+            include ferrofin:plugin/identify@0.6.0;
+            include ferrofin:plugin/subtitles@0.6.0;
+            include ferrofin:plugin/lyrics@0.6.0;
+            include ferrofin:plugin/similar@0.6.0;
+        }
+    ",
+    world: "hello:ferrofin/hello",
+    generate_all,
 });
 
 use ferrofin::plugin::host;
-use ferrofin::plugin::types::LogLevel;
+use ferrofin::plugin::types::{CreditedPerson, ItemQuery, ItemScope, LogLevel, PageAccess};
 use std::sync::atomic::{AtomicU64, Ordering};
-// PluginDescriptor/TaskDescriptor/ItemSummary/MetadataResult are hoisted to
+// PluginDescriptor/TaskDescriptor/ItemSummary/MetadataRequest/MetadataResult are hoisted to
 // the crate root by `generate!` (the world `use`s them), so no import.
 
 /// Events observed since load (the host delivers only while enabled).
@@ -104,6 +119,25 @@ impl Guest for HelloPlugin {
         vec!["*".to_owned()]
     }
 
+    fn declared_access() -> Vec<String> {
+        // All the host lets this plugin do beyond what every plugin may: the
+        // analyze task reads the library and writes a segment, the `/around`
+        // page reads a poster, and the `/people` page lists users and what they
+        // play. The pages need no group for the rest, as they read for whoever
+        // asks.
+        ["library-background", "media-content", "users", "now-playing"]
+            .map(str::to_owned)
+            .to_vec()
+    }
+
+    fn web_access() -> Vec<WebAccessRule> {
+        // The host refuses everyone else before `handle_request` runs.
+        vec![WebAccessRule {
+            path_prefix: "/count/reset".to_owned(),
+            access: PageAccess::Administrator,
+        }]
+    }
+
     fn provider_info() -> Option<ProviderDescriptor> {
         // The reference plugin IS a (tiny) named provider: its
         // metadata_lookup recognizes one demo title, and this name is what
@@ -112,6 +146,9 @@ impl Guest for HelloPlugin {
         Some(ProviderDescriptor {
             name: "HelloDb".to_owned(),
             supported_kinds: vec!["Movie".to_owned()],
+            // What remote_images offers. Without these the plugin would be in
+            // no library's image fetcher list and never asked for an image.
+            image_types: ["Primary", "Logo", "Banner"].map(str::to_owned).to_vec(),
         })
     }
 
@@ -136,7 +173,7 @@ impl Guest for HelloPlugin {
 
     fn handle_request(request: PluginRequest) -> PluginResponse {
         // The plugin's own URL space (/Plugins/{id}/web/…). Reachable
-        // ANONYMOUSLY — gate anything sensitive on the resolved identity.
+        // ANONYMOUSLY, except for the pages `web_access` names.
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/hello") => {
                 let greeting =
@@ -155,12 +192,76 @@ impl Guest for HelloPlugin {
                 }
                 json_response(200, &format!("{{\"visits\":{count}}}"))
             }
-            // Admin-only example: reset the counter.
-            ("POST", "/count/reset") if request.is_admin => {
+            // For administrators, by the rule in `web_access`.
+            ("POST", "/count/reset") => {
                 let _ = host::set_state("visits", None);
                 json_response(204, "")
             }
-            ("POST", "/count/reset") => json_response(403, "{\"error\":\"admin only\"}"),
+            // The ids of the movies the caller may open. No check of who is
+            // asking: the host holds the query to them, and refuses it when
+            // nobody is signed in.
+            ("GET", "/movies") => {
+                match host::query_items(&ItemQuery {
+                    kinds: vec!["Movie".to_owned()],
+                    sort_by: Some("SortName".to_owned()),
+                    ..everything()
+                }) {
+                    // A UUID needs no JSON escaping.
+                    Ok(page) => {
+                        let ids: Vec<_> =
+                            page.items.iter().map(|m| format!("\"{}\"", m.id)).collect();
+                        json_response(200, &format!("[{}]", ids.join(",")))
+                    }
+                    Err(refusal) => {
+                        host::log(LogLevel::Debug, &format!("movies refused: {refusal}"));
+                        json_response(403, "{\"error\":\"no access to the library\"}")
+                    }
+                }
+            }
+            // Everything the host tells about one item (`?id=…`), as text: its
+            // summary, then its cast, images, chapters and file versions.
+            ("GET", "/item") => {
+                let id = request.query.trim_start_matches("id=").to_owned();
+                match describe_item(id) {
+                    Ok(text) => text_response(text),
+                    Err(refusal) => {
+                        host::log(LogLevel::Debug, &format!("item refused: {refusal}"));
+                        json_response(404, "{\"error\":\"no such item\"}")
+                    }
+                }
+            }
+            // What surrounds one item (`?id=…`), as text.
+            ("GET", "/around") => {
+                let id = request.query.trim_start_matches("id=").to_owned();
+                match describe_surroundings(&id) {
+                    Ok(text) => text_response(text),
+                    Err(refusal) => {
+                        host::log(LogLevel::Debug, &format!("item refused: {refusal}"));
+                        json_response(404, "{\"error\":\"no such item\"}")
+                    }
+                }
+            }
+            // Who is on the server, as text: an administrator sees everybody, a
+            // user themselves.
+            ("GET", "/people") => match describe_people() {
+                Ok(text) => text_response(text),
+                Err(refusal) => {
+                    host::log(LogLevel::Debug, &format!("people refused: {refusal}"));
+                    json_response(403, "{\"error\":\"sign in first\"}")
+                }
+            },
+            // A series' episodes (`?series=…`), as text: how many the caller may
+            // open, then each with its season and episode number.
+            ("GET", "/episodes") => {
+                let series = request.query.trim_start_matches("series=").to_owned();
+                match list_episodes(series) {
+                    Ok(text) => text_response(text),
+                    Err(refusal) => {
+                        host::log(LogLevel::Debug, &format!("episodes refused: {refusal}"));
+                        json_response(403, "{\"error\":\"no access to the library\"}")
+                    }
+                }
+            }
             _ => json_response(404, "{\"error\":\"not found\"}"),
         }
     }
@@ -203,29 +304,137 @@ impl Guest for HelloPlugin {
         }
     }
 
-    fn remote_images(item: ItemSummary) -> Result<Vec<ImageCandidate>, String> {
-        // The reference artwork source: one Primary candidate for the demo
-        // title. The HOST downloads the URL (through this plugin's declared
-        // egress) — the guest never touches image bytes.
-        if item.kind == "Movie" && item.name.contains("Bunny") {
-            return Ok(vec![ImageCandidate {
-                kind: "Primary".to_owned(),
-                url: "https://peach.blender.org/wp-content/uploads/bbb-splash.png".to_owned(),
-                width: Some(1920),
-                height: Some(1080),
-                language: None,
-            }]);
+    fn remote_images(request: MetadataRequest) -> Result<Vec<ImageCandidate>, String> {
+        // The reference artwork source for the demo title, the best image of
+        // each type first. The HOST picks by the library's settings and
+        // downloads the URL (through this plugin's declared egress) — the
+        // guest never touches image bytes. A real source would pick by
+        // `request.language` too: a logo has text on it.
+        if request.item.kind != "Movie" || !request.item.name.contains("Bunny") {
+            return Ok(Vec::new());
         }
-        Ok(vec![])
+        let image = |kind: &str, file: &str, width, height| ImageCandidate {
+            kind: kind.to_owned(),
+            url: format!("https://peach.blender.org/wp-content/uploads/{file}"),
+            width: Some(width),
+            height: Some(height),
+            language: None,
+        };
+        Ok(vec![
+            image("Primary", "bbb-splash.png", 1920, 1080),
+            image("Logo", "title_anouncement.jpg", 1920, 960),
+            image("Banner", "title_anouncement.jpg", 1920, 960),
+        ])
+    }
+
+    /// The same film for the Identify dialog. Picking the result gives the
+    /// item its id, which `metadata_lookup` is then asked by.
+    fn remote_search(request: SearchRequest) -> Result<Vec<SearchResult>, String> {
+        let known = request
+            .provider_ids
+            .iter()
+            .any(|(name, id)| name == "HelloDb" && id == "bbb-1");
+        if !known && !request.name.to_lowercase().contains("bunny") {
+            return Ok(Vec::new());
+        }
+        Ok(vec![SearchResult {
+            name: "Big Buck Bunny".to_owned(),
+            production_year: Some(2008),
+            overview: Some("A big rabbit deals with three tiny bullies.".to_owned()),
+            premiere_date: Some("2008-04-10".to_owned()),
+            // The administrator's browser loads this, from a host
+            // `declared-egress` names.
+            image_url: Some(
+                "https://peach.blender.org/wp-content/uploads/bbb-splash.png".to_owned(),
+            ),
+            provider_ids: vec![("HelloDb".to_owned(), "bbb-1".to_owned())],
+        }])
+    }
+
+    /// Subtitles for the demo film, in whatever language is asked for: the id
+    /// carries it to the download.
+    fn subtitle_search(request: SubtitleRequest) -> Result<Vec<SubtitleResult>, String> {
+        if !request.name.contains("Bunny") {
+            return Ok(Vec::new());
+        }
+        Ok(vec![SubtitleResult {
+            id: format!("bbb-1/{}", request.language),
+            name: "Big Buck Bunny (2008)".to_owned(),
+            format: "srt".to_owned(),
+            author: Some("Hello Ferrofin".to_owned()),
+            comment: request.file_name.map(|file| format!("For {file}")),
+            community_rating: None,
+            download_count: None,
+            frame_rate: None,
+            is_hash_match: false,
+            is_forced: false,
+            is_hearing_impaired: false,
+            is_ai_translated: false,
+            is_machine_translated: false,
+        }])
+    }
+
+    fn subtitle_download(id: String) -> Result<SubtitleFile, String> {
+        // A client sends the id back: take nothing in it for granted.
+        let language = id.strip_prefix("bbb-1/").ok_or("no such subtitle")?;
+        Ok(SubtitleFile {
+            language: language.to_owned(),
+            format: "srt".to_owned(),
+            is_forced: false,
+            is_hearing_impaired: false,
+            content: b"1\n00:00:01,000 --> 00:00:04,000\nHello from a plugin\n".to_vec(),
+        })
+    }
+
+    fn lyric_search(request: LyricRequest) -> Result<Vec<LyricResult>, String> {
+        if !request.name.contains("Bunny") {
+            return Ok(Vec::new());
+        }
+        Ok(vec![LyricResult {
+            id: "bunny-song".to_owned(),
+            title: Some("Bunny Song".to_owned()),
+            artist: request.artists.into_iter().next(),
+            album: request.album,
+            run_time_ticks: request.run_time_ticks,
+            is_synced: true,
+            lyrics: bunny_song(),
+        }])
+    }
+
+    fn lyric_download(id: String) -> Result<Option<LyricFile>, String> {
+        Ok((id == "bunny-song").then(bunny_song))
+    }
+
+    /// Two films like the demo one. The host shows those the library has.
+    fn similar_lookup(request: SimilarRequest) -> Result<Vec<SimilarResult>, String> {
+        host::log(
+            LogLevel::Info,
+            &format!("asked for titles like {}", request.name),
+        );
+        if !request.name.contains("Bunny") {
+            return Ok(Vec::new());
+        }
+        let title = |id: &str, score| SimilarResult {
+            provider: "Tmdb".to_owned(),
+            id: id.to_owned(),
+            score: Some(score),
+        };
+        // Sintel, Tears of Steel.
+        Ok(vec![title("45745", 0.9), title("133701", 0.7)])
     }
 
     fn metadata_lookup(
-        item: ItemSummary,
-        _provider_ids: Vec<(String, String)>,
+        request: MetadataRequest,
     ) -> Result<Option<MetadataResult>, String> {
-        // The reference "metadata source": recognizes one demo title. Real
+        let item = request.item;
+        // The reference "metadata source": recognizes one demo title, or the
+        // id it gave the film before, whatever a user has named it since. Real
         // plugins would consult their database (via http-fetch) here.
-        if item.kind == "Movie" && item.name.contains("Bunny") {
+        let known = item
+            .provider_ids
+            .iter()
+            .any(|(name, id)| name == "HelloDb" && id == "bbb-1");
+        if item.kind == "Movie" && (known || item.name.contains("Bunny")) {
             return Ok(Some(MetadataResult {
                 overview: Some("A big rabbit deals with three tiny bullies. (Metadata \
                                 contributed by the Hello Ferrofin WASM plugin.)"
@@ -234,15 +443,44 @@ impl Guest for HelloPlugin {
                 community_rating: Some(7.9),
                 genres: vec!["Animation".to_owned(), "Short".to_owned()],
                 provider_ids: vec![("HelloDb".to_owned(), "bbb-1".to_owned())],
-                // The 0.5.0 additions — demo a tagline and a studio; the
-                // rest stay empty. The scan folds this answer at HelloDb's
-                // rank in the library's fetcher order: ranked first it wins
-                // these fields, ranked after TheMovieDb it fills its gaps.
-                tagline: Some("A big bunny, three bullies.".to_owned()),
+                // The scan folds this answer at HelloDb's rank in the
+                // library's fetcher order: ranked first it wins these fields,
+                // ranked after TheMovieDb it fills its gaps. Text is best
+                // given in the library's language.
+                tagline: Some(match request.language.as_str() {
+                    "de" => "Ein großer Hase, drei Rüpel.".to_owned(),
+                    _ => "A big bunny, three bullies.".to_owned(),
+                }),
                 studios: vec!["Blender Foundation".to_owned()],
                 tags: vec![],
                 official_rating: None,
                 end_date: None,
+                name: Some("Big Buck Bunny".to_owned()),
+                original_title: Some("Project Peach".to_owned()),
+                sort_name: None,
+                premiere_date: Some("2008-04-10".to_owned()),
+                critic_rating: None,
+                people: vec![
+                    CreditedPerson {
+                        name: "Sacha Goedegebure".to_owned(),
+                        role: None,
+                        kind: "Director".to_owned(),
+                        provider_ids: vec![("HelloDb".to_owned(), "sacha".to_owned())],
+                        image_url: None,
+                    },
+                    CreditedPerson {
+                        name: "The Bunny".to_owned(),
+                        role: Some("Big Buck Bunny".to_owned()),
+                        kind: "Actor".to_owned(),
+                        provider_ids: vec![],
+                        // The server downloads this itself, and only from a host
+                        // `declared-egress` names.
+                        image_url: Some(
+                            "https://peach.blender.org/wp-content/uploads/bbb-splash.png"
+                                .to_owned(),
+                        ),
+                    },
+                ],
             }));
         }
         Ok(None)
@@ -266,23 +504,16 @@ fn run_greet() -> Result<(), String> {
 /// The E2 capability demo: read the library (query-items), persist a result
 /// (write-media-segments), and report out (http-fetch).
 fn run_analyze() -> Result<(), String> {
-    use ferrofin::plugin::types::{HttpRequest, ItemQuery, MediaSegment};
+    use ferrofin::plugin::types::{HttpRequest, MediaSegment};
 
     let movies = host::query_items(&ItemQuery {
         kinds: vec!["Movie".to_owned()],
-        parent_id: None,
-        search_term: None,
         limit: Some(10),
-        // 0.3.0: user scoping + per-user filters/sorting — unused here.
-        user_id: None,
-        is_played: None,
-        is_favorite: None,
-        is_resumable: None,
-        genres: vec![],
         sort_by: Some("DateCreated".to_owned()),
         sort_descending: true,
-        ids: vec![],
-    })?;
+        ..everything()
+    })?
+    .items;
     host::log(LogLevel::Info, &format!("found {} movie(s)", movies.len()));
 
     // "Analysis": write a demo intro segment (first 30 s) on the first movie.
@@ -323,6 +554,160 @@ fn json_response(status: u16, body: &str) -> PluginResponse {
         status,
         headers: vec![("content-type".to_owned(), "application/json".to_owned())],
         body: body.as_bytes().to_vec(),
+    }
+}
+
+/// A plain text `plugin-response`.
+fn text_response(text: String) -> PluginResponse {
+    PluginResponse {
+        status: 200,
+        headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+        body: text.into_bytes(),
+    }
+}
+
+/// One item's summary and details. No check of who is asking: an item the
+/// caller may not open answers as one that does not exist.
+fn describe_item(id: String) -> Result<String, String> {
+    let details = host::item_details(std::slice::from_ref(&id))?;
+    let summaries = host::query_items(&ItemQuery {
+        ids: vec![id],
+        ..everything()
+    })?
+    .items;
+    Ok(format!("{summaries:#?}\n{details:#?}"))
+}
+
+/// An item's segments and lyrics, the collections and playlists it is in with
+/// what they hold, what is similar to it, its poster's size and the libraries:
+/// all as whoever asks may see them.
+fn describe_surroundings(id: &str) -> Result<String, String> {
+    let names = |items: &[ItemSummary]| {
+        let names: Vec<_> = items.iter().map(|item| item.name.as_str()).collect();
+        names.join(", ")
+    };
+    let everyone = ItemScope::Server;
+    let mut text = String::new();
+    for segment in host::item_segments(id)? {
+        let (from, to) = (segment.start_ticks, segment.end_ticks);
+        text.push_str(&format!("{} {from}-{to}\n", segment.segment_type));
+    }
+    for line in host::item_lyrics(id)? {
+        text.push_str(&format!("{:?} {}\n", line.start_ticks, line.text));
+    }
+    let containers = host::item_containers(id, &everyone, 0, 100)?;
+    text.push_str(&format!("in {:?}\n", containers.total));
+    for container in containers.items {
+        let held = host::container_items(&container.id, &everyone, 0, 100)?;
+        let total = held.total;
+        let held = names(&held.items);
+        text.push_str(&format!("{} {total:?}: {held}\n", container.name));
+    }
+    let similar = host::similar_items(id, &everyone, 10)?;
+    text.push_str(&format!("similar: {}\n", names(&similar)));
+    for library in host::libraries(&everyone)? {
+        let kind = library.collection_type;
+        text.push_str(&format!("library {} {kind:?}\n", library.name));
+    }
+    match host::item_image(id, "Primary", 0, 300) {
+        Ok(jpeg) => text.push_str(&format!("poster {:02x?}\n", &jpeg[..3])),
+        Err(missing) => text.push_str(&format!("{missing}\n")),
+    }
+    Ok(text)
+}
+
+/// What the person asking may not open, the users, and what is playing. The
+/// host decides who is told of whom.
+fn describe_people() -> Result<String, String> {
+    let limits = host::caller_limits()?;
+    let mut text = format!(
+        "limits: libraries {}, rating {:?}, sub-rating {:?}, unrated {:?}, tags {}\n",
+        limits.libraries_limited,
+        limits.max_parental_rating,
+        limits.max_parental_sub_rating,
+        limits.blocks_unrated,
+        limits.tags_limited
+    );
+    for user in host::users()? {
+        let (admin, disabled) = (user.is_administrator, user.is_disabled);
+        text.push_str(&format!("user {} admin {admin} disabled {disabled}\n", user.name));
+    }
+    for playing in host::now_playing()? {
+        let nobody = String::new();
+        text.push_str(&format!(
+            "{} plays {} on {} at {:?} paused {} converted {}\n",
+            playing.user_name.as_ref().unwrap_or(&nobody),
+            playing.item_name.as_deref().unwrap_or("something else"),
+            playing.client,
+            playing.position_ticks,
+            playing.is_paused,
+            playing.is_transcoding
+        ));
+    }
+    Ok(text)
+}
+
+/// A series' episodes, read page by page. The host answers and counts only
+/// those the caller may open.
+fn list_episodes(series: String) -> Result<String, String> {
+    const PAGE: u32 = 100;
+    let mut query = ItemQuery {
+        kinds: vec!["Episode".to_owned()],
+        parent_id: Some(series),
+        recursive: true,
+        sort_by: Some("SortName".to_owned()),
+        limit: Some(PAGE),
+        count_total: true,
+        ..everything()
+    };
+    let mut page = host::query_items(&query)?;
+    let mut text = format!("{} episodes\n", page.total.unwrap_or(0));
+    // Counting checks every episode, so only the first page asks for it.
+    query.count_total = false;
+    while !page.items.is_empty() {
+        for episode in &page.items {
+            let season = episode.parent_index_number.unwrap_or(0);
+            let number = episode.index_number.unwrap_or(0);
+            text.push_str(&format!("S{season}E{number} {}\n", episode.name));
+        }
+        query.start_index += PAGE;
+        page = host::query_items(&query)?;
+    }
+    Ok(text)
+}
+
+/// A query for everything the call may reach: in a web request, what the user
+/// asking may open.
+fn everything() -> ItemQuery {
+    ItemQuery {
+        scope: ItemScope::Server,
+        kinds: vec![],
+        parent_id: None,
+        recursive: false,
+        search_term: None,
+        name: None,
+        provider_ids: vec![],
+        studios: vec![],
+        tags: vec![],
+        person: None,
+        limit: None,
+        start_index: 0,
+        count_total: false,
+        is_played: None,
+        is_favorite: None,
+        is_resumable: None,
+        genres: vec![],
+        sort_by: None,
+        sort_descending: false,
+        ids: vec![],
+    }
+}
+
+/// The one song this plugin knows.
+fn bunny_song() -> LyricFile {
+    LyricFile {
+        format: "lrc".to_owned(),
+        text: "[00:01.00]Hop, hop\n[00:03.00]hello from a plugin\n".to_owned(),
     }
 }
 

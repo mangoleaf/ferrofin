@@ -132,7 +132,7 @@ pub(super) fn empty_stale(
     for (relative, what) in files {
         let folder = relative
             .parent()
-            .map(|folder| Path::new(layout.program_data).join(folder));
+            .map(|folder| Path::new(&layout.program_data).join(folder));
         if *what != ContainerFile::Kept || !folder.is_some_and(|folder| stale.contains(&folder)) {
             continue;
         }
@@ -225,7 +225,7 @@ pub(super) async fn in_libraries(
     .bind(CONTAINER_TYPES[1].0)
     .fetch_all(&mut *conn)
     .await?;
-    let program_data = Path::new(layout.program_data);
+    let program_data = Path::new(&layout.program_data);
     let rows: Vec<(&'static str, PathBuf)> = rows
         .into_iter()
         .filter_map(|(kind, path)| {

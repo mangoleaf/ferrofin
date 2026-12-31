@@ -37,6 +37,6 @@ pub use live_tv::{
     LiveTvManager, SchedulesDirectImages, TAIL_SEEK_AFTER_SECONDS, TAIL_SEEK_BYTES, filter_timers,
     internal_series_timer_id, internal_timer_id, is_schedules_direct_url, new_timer_defaults,
 };
-pub use lyrics::{LyricManager, LyricProvider, LyricResponse, RemoteLyricInfo};
+pub use lyrics::{LYRIC_FORMATS, LyricManager, LyricProvider, LyricResponse, RemoteLyricInfo};
 pub use sync_play::{PlaybackRequest, SyncPlayManager, SyncPlayNowPlaying, SyncPlaySession};
 pub use virtual_folders::DisabledVirtualFolderManager;

@@ -188,11 +188,16 @@ fn refused(error: ServiceError) -> ApiError {
 /// Projects a manager [`PluginDescriptor`] into the `PluginInfo` wire DTO.
 ///
 /// `LocalPlugin.GetPluginInfo`'s status: `Restart` while `restart_required`
-/// (an enable turned the plugin on since the start), else the `enabled` flag
-/// as `Active`/`Disabled`. TODO(gl-729): report `Restart` for a plugin whose
-/// update is staged and `Malfunctioned` for a WASM plugin the loader skipped,
-/// as upstream's `PluginManager` does.
+/// (an enable turned the plugin on since the start), else [`saved_status`].
+/// TODO(gl-729): report `Restart` for a plugin whose update is staged and
+/// `Malfunctioned` for a WASM plugin the loader skipped, as upstream's
+/// `PluginManager` does.
 fn to_plugin_info(d: PluginDescriptor, restart_required: bool) -> PluginInfo {
+    let status = if restart_required {
+        PluginStatus::Restart
+    } else {
+        saved_status(&d)
+    };
     PluginInfo {
         name: d.name,
         version: d.version,
@@ -201,13 +206,19 @@ fn to_plugin_info(d: PluginDescriptor, restart_required: bool) -> PluginInfo {
         id: d.id,
         can_uninstall: d.can_uninstall,
         has_image: d.has_image,
-        status: if restart_required {
-            PluginStatus::Restart
-        } else if d.enabled {
-            PluginStatus::Active
-        } else {
-            PluginStatus::Disabled
-        },
+        status,
+    }
+}
+
+/// The status upstream keeps in the plugin's manifest (`Manifest.Status`). One
+/// value, so a disable replaces `NotSupported`.
+fn saved_status(d: &PluginDescriptor) -> PluginStatus {
+    if !d.enabled {
+        PluginStatus::Disabled
+    } else if d.not_supported {
+        PluginStatus::NotSupported
+    } else {
+        PluginStatus::Active
     }
 }
 
@@ -606,17 +617,11 @@ async fn get_plugin_manifest(
     // a plugin with no `meta.json` on disk gets a dummy record carrying only
     // id/name/version/status, which is exactly Ferrofin's situation for every
     // plugin it has.
+    // The saved status, never `Restart`: upstream returns `plugin.Manifest`,
+    // and only `LocalPlugin.GetPluginInfo` applies `RestartRequired`.
+    let status = saved_status(&d);
     Ok(Json(PluginManifest::manifestless(
-        d.id,
-        d.name,
-        d.version,
-        // The saved status, never `Restart`: upstream returns `plugin.Manifest`,
-        // and only `LocalPlugin.GetPluginInfo` applies `RestartRequired`.
-        if d.enabled {
-            PluginStatus::Active
-        } else {
-            PluginStatus::Disabled
-        },
+        d.id, d.name, d.version, status,
     )))
 }
 
@@ -889,10 +894,12 @@ const PLUGIN_REQUEST_BODY_MAX: usize = 1024 * 1024;
 ///
 /// Reachable WITHOUT authentication (plugin pages load assets via plain
 /// `<script src>` tags, exactly like upstream plugin controllers marked
-/// `[AllowAnonymous]`); the caller's resolved identity is forwarded so the
-/// GUEST gates sensitive paths. The guest runs sandboxed, deadline-bound and
-/// breaker-protected; unknown or disabled plugins 404, and a plugin with no
-/// room for another request answers 503 at once rather than queueing it.
+/// `[AllowAnonymous]`), except where the plugin keeps a page for signed-in
+/// users or administrators: the host answers 401 or 403 there by the caller's
+/// resolved identity, which is forwarded to the guest otherwise. The guest
+/// runs sandboxed, deadline-bound and breaker-protected; unknown or disabled
+/// plugins 404, and a plugin with no room for another request answers 503 at
+/// once rather than queueing it.
 async fn plugin_web_request(
     axum::extract::State(state): axum::extract::State<AppState>,
     method: axum::http::Method,

@@ -104,8 +104,8 @@ struct CancellingValidator(OnceLock<std::sync::Weak<FerrofinPluginManager>>);
 
 #[async_trait::async_trait]
 impl PluginArtifactValidator for CancellingValidator {
-    fn supported_abi(&self) -> &str {
-        TEST_ABI
+    fn supported_abis(&self) -> &[&str] {
+        &[TEST_ABI]
     }
     async fn validate(&self, _bytes: &[u8]) -> Result<ValidatedArtifact, ServiceError> {
         self.0
@@ -116,6 +116,7 @@ impl PluginArtifactValidator for CancellingValidator {
         Ok(ValidatedArtifact {
             id: PKG_ID,
             declared_egress: Vec::new(),
+            access: Vec::new(),
         })
     }
 }

@@ -2886,6 +2886,12 @@ mod tests {
         ) -> Result<Vec<BaseItemEntity>, ServiceError> {
             Self::one_page(self.0.get_episode_order_rows(query).await?)
         }
+        async fn provider_ids_for_items(
+            &self,
+            item_ids: &[Uuid],
+        ) -> Result<std::collections::HashMap<Uuid, Vec<(String, String)>>, ServiceError> {
+            self.0.provider_ids_for_items(item_ids).await
+        }
         async fn update_item_provider_ids(
             &self,
             item_id: Uuid,

@@ -4396,19 +4396,20 @@ impl ItemRepository for FerrofinItemRepository {
         &self,
         query: &ferrofin_traits::library::SearchProviderQuery,
         user: Option<&UserEntity>,
-    ) -> Result<Vec<ferrofin_traits::library::SearchResult>, ServiceError> {
+    ) -> Result<ferrofin_traits::library::SearchResults, ServiceError> {
+        use ferrofin_traits::library::{SearchResult, SearchResults};
         // `rawSearchTerm = SearchTerm.Trim().RemoveDiacritics()` and its
         // `GetCleanValue`: a term that is empty either way finds nothing.
         let raw = ferrofin_util::string_extensions::remove_diacritics(query.search_term.trim());
         if raw.is_empty() {
-            return Ok(Vec::new());
+            return Ok(SearchResults::default());
         }
         let clean = crate::text_util::get_clean_value(&raw);
         let limit = query
             .limit
             .unwrap_or(crate::translate_query::DEFAULT_SEARCH_LIMIT);
         if clean.is_empty() || limit <= 0 {
-            return Ok(Vec::new());
+            return Ok(SearchResults::default());
         }
         let access = match user {
             Some(user) => Some(self.search_access(query, user).await?),
@@ -4425,18 +4426,37 @@ impl ItemRepository for FerrofinItemRepository {
             .fetch_all(self.db.pool())
             .await
             .map_err(db_err)?;
+        // `TranslateQuery`'s search finds no more than this one but virtual rows,
+        // with two exceptions: a term the providers clean to one it does not hold
+        // ("¡ ¿"), and a by-name row in a library, which it lists for a restricted
+        // user without asking what they can see of its media. No by-name kind has
+        // a media type (`BaseItem.MediaType` is `Unknown`, and none overrides it).
+        let may_be_by_name = query.media_types.is_empty()
+            || query
+                .media_types
+                .contains(&ferrofin_model::data::MediaType::Unknown);
+        let none_match = rows.is_empty()
+            && crate::text_util::get_clean_value(&query.search_term).contains(&clean)
+            && !(may_be_by_name
+                && access
+                    .as_ref()
+                    .is_some_and(crate::translate_query::restricts_by_name_rows));
         if let Some(user) = user {
             rows = self.without_hidden_playlists(user, limit, rows).await?;
         }
-        Ok(rows
+        let results = rows
             .into_iter()
             .filter_map(|(id, score, _)| {
-                Some(ferrofin_traits::library::SearchResult {
+                Some(SearchResult {
                     item_id: Uuid::parse_str(&id).ok()?,
                     score: f32::from(i16::try_from(score).ok()?),
                 })
             })
-            .collect())
+            .collect();
+        Ok(SearchResults {
+            results,
+            none_match,
+        })
     }
 
     async fn retrieve_item(&self, id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError> {
@@ -6588,7 +6608,11 @@ mod tests {
         assert!(
             plan.iter().all(|d| !d.starts_with("SCAN")
                 || matches!(d.as_str(), "SCAN pl" | "SCAN listed" | "SCAN resumed")
-                || matches!(d.as_str(), "SCAN played_groups" | "SCAN progress")),
+                || matches!(d.as_str(), "SCAN played_groups" | "SCAN progress")
+                || matches!(
+                    d.as_str(),
+                    "SCAN has_folder" | "SCAN k VIRTUAL TABLE INDEX 1:"
+                )),
             "{plan:#?}"
         );
         for list in ["played_groups", "progress"] {
@@ -10522,7 +10546,8 @@ mod tests {
                 None,
             )
             .await
-            .expect("candidates");
+            .expect("candidates")
+            .results;
         let ids: Vec<Uuid> = candidates.iter().map(|c| c.item_id).collect();
         let mut names: Vec<String> = repo(db)
             .retrieve_items(&ids)
@@ -12524,7 +12549,7 @@ mod tests {
     }
 
     /// A resume query that names its media types is read from the user's
-    /// in-progress rows (`in_progress_leaves_user`) and lists the leaves the
+    /// in-progress rows (`push_resume_leaves`) and lists the leaves the
     /// same query with `Unknown` among its media types lists (which also lets
     /// a series in progress through, and which
     /// `untyped_resume_lists_what_the_row_by_row_statement_lists` compares
@@ -12596,7 +12621,7 @@ mod tests {
                 vec![MediaType::Video, MediaType::Unknown],
                 vec![twice, series, episode],
             ),
-            // No item has this media type (`has_media` is empty).
+            // No item has this media type (`has_item` is empty).
             (vec![MediaType::Book], vec![]),
         ] {
             let filter = InternalItemsQuery {
@@ -12640,9 +12665,9 @@ mod tests {
         }
     }
 
-    /// A resume query that can match a series or a season (no media type,
-    /// `Unknown` among them, kinds instead of media types) is read from the
-    /// candidates its user's history lists (`push_resume_candidates`), and
+    /// A resume query is read from the candidates its user's history lists
+    /// (`push_resume_candidates`), or from the items in progress alone when no
+    /// series and no season can match (`push_resume_leaves`), and
     /// lists the rows, in the order, and to the total, of the statement that
     /// tests every row of the library: an in-progress item once however many
     /// rows it has, the most recently played of two in-progress versions, a
@@ -12658,7 +12683,7 @@ mod tests {
     /// there only those ties may differ. PostgreSQL promises no walk's order, so
     /// there the old statement names the ties for every query.
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // one library of every resumable shape, then three queries
+    #[allow(clippy::too_many_lines)] // one library of every resumable shape, then ten queries
     async fn untyped_resume_lists_what_the_row_by_row_statement_lists() {
         use crate::test_support::{fetch_item, link_alternate_version, save_item, seed_named_user};
         use ferrofin_model::data::MediaType;
@@ -12739,6 +12764,9 @@ mod tests {
             row.date_created = created.get(item).copied();
             save_item(&db, &row).await;
         }
+        // In no library, as a by-name item is.
+        let person = id(0x47);
+        seed_item(&db, person, BaseItemKind::Person).await;
         // `0x35` is the hidden alternate of `0x34`, with no closure of its
         // own; `0x42` and `0x43` are two versions of one movie.
         link_alternate_version(&db, id(0x35), id(0x34)).await;
@@ -12774,6 +12802,7 @@ mod tests {
             (id(0x44), &other, 42, false, 6),
             (id(0x45), &user, 0, false, 6),
             (id(0x46), &user, 42, false, 6),
+            (person, &user, 42, false, 7),
         ];
         for (item, who, position, played, last_played) in user_data {
             let last_played = format!("2026-01-{last_played:02} 00:00:00.0000000");
@@ -12823,7 +12852,7 @@ mod tests {
             id(0x0D),
             id(0x0E),
         ];
-        for (why, same_walk, filter, mut expected) in [
+        for (why, same_walk, filter, mut expected) in vec![
             (
                 "no media type",
                 true,
@@ -12847,6 +12876,70 @@ mod tests {
                     ..resume.clone()
                 },
                 vec![id(0x0C), id(0x0D), id(0x0E), id(0x31)],
+            ),
+            (
+                "kinds without a folder",
+                false,
+                InternalItemsQuery {
+                    include_item_types: vec![BaseItemKind::Movie, BaseItemKind::Episode],
+                    ..resume.clone()
+                },
+                vec![id(0x31), id(0x41), id(0x43)],
+            ),
+            (
+                "every kind but the folders",
+                false,
+                InternalItemsQuery {
+                    exclude_item_types: vec![BaseItemKind::Series, BaseItemKind::Season],
+                    ..resume.clone()
+                },
+                vec![id(0x31), id(0x41), id(0x43)],
+            ),
+            (
+                "every kind but one folder",
+                false,
+                InternalItemsQuery {
+                    exclude_item_types: vec![BaseItemKind::Series],
+                    ..resume.clone()
+                },
+                vec![id(0x0C), id(0x0D), id(0x0E), id(0x31), id(0x41), id(0x43)],
+            ),
+            (
+                "a kind no item has",
+                false,
+                InternalItemsQuery {
+                    include_item_types: vec![BaseItemKind::Audio],
+                    ..resume.clone()
+                },
+                vec![],
+            ),
+            (
+                "a kind outside the libraries",
+                false,
+                InternalItemsQuery {
+                    include_item_types: vec![BaseItemKind::Person],
+                    ..resume.clone()
+                },
+                vec![person],
+            ),
+            (
+                "a library without a folder",
+                false,
+                InternalItemsQuery {
+                    top_parent_ids: vec![elsewhere],
+                    ..resume.clone()
+                },
+                vec![id(0x46)],
+            ),
+            (
+                "a folder kind its library has not",
+                false,
+                InternalItemsQuery {
+                    include_item_types: vec![BaseItemKind::Series],
+                    top_parent_ids: vec![elsewhere],
+                    ..resume.clone()
+                },
+                vec![],
             ),
         ] {
             expected.sort();
@@ -15415,13 +15508,133 @@ mod tests {
             let found = repository
                 .search_provider_candidates(&query, Some(&user))
                 .await
-                .expect("candidates");
+                .expect("candidates")
+                .results;
             let mut names = Vec::new();
             for candidate in found {
                 let row = repository.retrieve_item(candidate.item_id).await.unwrap();
                 names.push(row.and_then(|row| row.name).unwrap_or_default());
             }
             assert_eq!(names, expected);
+        }
+    }
+
+    /// Where the search providers match nothing, `TranslateQuery`'s search held
+    /// to virtual rows finds exactly what it finds unheld (gl-2240). An empty
+    /// answer of any other kind does not say so: that search still finds a
+    /// playlist's or a library artist's row the providers' rules left out, and
+    /// every name for a term the two clean differently.
+    #[rstest::rstest]
+    // A virtual match only; none at all; a match the providers return. A search
+    // of every kind covers artists: see below for the restricted user.
+    #[case::only_a_virtual_one("earth", (None, None), true, false, &["Earth Unmade"])]
+    #[case::nothing("venus", (None, None), true, false, &[])]
+    #[case::typed("earth", (Some(BaseItemKind::Movie), None), true, true, &["Earth Unmade"])]
+    #[case::videos("earth", (None, Some(ferrofin_model::data::MediaType::Video)), true, true, &["Earth Unmade"])]
+    #[case::unknown("venus", (None, Some(ferrofin_model::data::MediaType::Unknown)), true, false, &[])]
+    #[case::a_match("mars", (None, None), false, false, &["Mars"])]
+    // The library artist: found, but for a restricted user, who has no media of
+    // theirs to see, only by `TranslateQuery`'s search.
+    #[case::artist("terra", (None, None), false, false, &["Terra"])]
+    // Another user's private playlist, which only the evaluator hides.
+    #[case::hidden_playlist("luna", (None, None), false, false, &["Luna"])]
+    // Terms that ask the providers for something else, or for nothing.
+    #[case::a_space("\u{a1} \u{bf}", (None, None), false, false, &["Earth Unmade", "Luna", "Mars", "Terra"])]
+    #[case::cleaned_away("!!!", (None, None), false, false, &["Earth Unmade", "Luna", "Mars", "Terra"])]
+    #[tokio::test]
+    async fn a_search_the_providers_match_nothing_for_can_only_find_virtual_rows(
+        #[case] term: &str,
+        #[case] (kind, media_type): (
+            Option<BaseItemKind>,
+            Option<ferrofin_model::data::MediaType>,
+        ),
+        #[case] none_match: bool,
+        #[case] none_match_restricted: bool,
+        #[case] finds: &[&str],
+    ) {
+        let db = test_db().await;
+        let id = Uuid::from_u128;
+        let slot = VisibilitySlot::default();
+        let evaluated = Arc::new(repo(&db).with_visibility(Arc::clone(&slot)));
+        let visibility = Arc::new(ItemVisibility::new(
+            db.clone(),
+            evaluated.clone(),
+            Arc::new(crate::localization_manager::LocalizationManager::new("US")),
+            "/server/data".to_owned(),
+        ));
+        slot.set(Arc::downgrade(&visibility)).unwrap();
+        let library = id(0xD101);
+        seed_named_item(&db, library, BaseItemKind::CollectionFolder, "Library").await;
+        for (n, kind, name) in [
+            (0xD111, BaseItemKind::Movie, "Mars"),
+            (0xD112, BaseItemKind::Movie, "Earth Unmade"),
+            (0xD113, BaseItemKind::MusicArtist, "Terra"),
+            (0xD114, BaseItemKind::Playlist, "Luna"),
+        ] {
+            seed_top_parented_item(&db, id(n), kind, name, library).await;
+            let mut row = crate::test_support::fetch_item(&db, id(n)).await;
+            row.is_virtual_item = n == 0xD112;
+            if kind == BaseItemKind::Movie {
+                row.media_type = Some("Video".to_owned());
+            }
+            row.path = Some(format!("/server/data/playlists/{name}"));
+            row.data = Some(serde_json::json!({ "OwnerUserId": id(0xD1FF) }).to_string());
+            crate::test_support::save_item(&db, &row).await;
+        }
+        let everyone = seed_user_with_defaults(&db, id(0xD100)).await;
+        let restricted = crate::test_support::seed_named_user(&db, id(0xD102), "limited").await;
+        crate::test_support::grant_default_permissions(&db, id(0xD102)).await;
+        crate::user_entity_ext::set_preference(
+            &db,
+            &restricted.id,
+            ferrofin_db::enums::PreferenceKind::BlockedTags,
+            &["blocked".to_owned()],
+        )
+        .await
+        .unwrap();
+
+        for (user, expected) in [(everyone, none_match), (restricted, none_match_restricted)] {
+            let found = evaluated
+                .search_provider_candidates(
+                    &ferrofin_traits::library::SearchProviderQuery {
+                        search_term: term.to_owned(),
+                        include_item_types: kind.into_iter().collect(),
+                        media_types: media_type.into_iter().collect(),
+                        ..Default::default()
+                    },
+                    Some(&user),
+                )
+                .await
+                .expect("candidates");
+            assert_eq!(found.none_match, expected, "{}: {found:?}", user.username);
+            assert!(!found.none_match || found.results.is_empty());
+
+            let search = InternalItemsQuery {
+                user: Some(Arc::new(user)),
+                search_term: Some(term.to_owned()),
+                include_item_types: kind.into_iter().collect(),
+                media_types: media_type.into_iter().collect(),
+                recursive: true,
+                ..InternalItemsQuery::default()
+            };
+            // Without the evaluator, which would hide the playlist from it.
+            let names = async |search_only_virtual: bool| {
+                let query = InternalItemsQuery {
+                    search_only_virtual,
+                    ..search.clone()
+                };
+                let mut names: Vec<String> = repo(&db)
+                    .get_item_list(&query)
+                    .await
+                    .expect("search")
+                    .into_iter()
+                    .filter_map(|row| row.name)
+                    .collect();
+                names.sort_unstable();
+                names
+            };
+            assert_eq!(names(false).await, finds);
+            assert_eq!(names(found.none_match).await, finds);
         }
     }
 
@@ -15531,6 +15744,7 @@ mod tests {
                 .search_provider_candidates(&query, Some(user))
                 .await
                 .expect("candidates")
+                .results
                 .iter()
                 .map(|candidate| candidate.item_id.as_u128())
                 .collect();

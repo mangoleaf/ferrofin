@@ -416,18 +416,12 @@ pub fn build_query_on(
     // A box-set collapse returned above, so these are [`page_carries_total`]'s
     // grouped pages.
     let counted_groups = shape == QueryShape::CountedRows && groups && !page_movie_keys;
-    let leaves_user = in_progress_leaves_user(filter);
-    let candidates_user = if leaves_user.is_none() {
-        resume_user(filter)
-    } else {
-        None
-    };
+    let resume_user = resume_user(filter);
     // Not the resume shapes: their own pins drive them from the user's rows.
     let keys_page = shape == QueryShape::FullRows
         && !groups
         && filter.limit.is_some_and(|limit| limit > 0)
-        && candidates_user.is_none()
-        && leaves_user.is_none();
+        && resume_user.is_none();
     let select = match shape {
         // One row per presentation key: the representative's id and sort
         // keys. A single `MIN` makes the bare columns those of its row
@@ -461,47 +455,28 @@ pub fn build_query_on(
             qb.push(", NULL");
         }
     }
-    if let Some(uid) = leaves_user {
-        // `CROSS JOIN` and `INDEXED BY`: plan pins. The rows are the user's
-        // in-progress items ([`push_in_progress_ids`]), a handful, each read
-        // by its primary key (`sqlite_autoindex_BaseItems_1`: `Id` is the
-        // table's only unique constraint). Left to itself the planner walks
-        // every item of the media type in the libraries and tests each
-        // against that list, because the `IsResumable` predicate is an `OR`
-        // it cannot seek through (3.7 ms against 1.4 for the twelve newest of
-        // 10,531 videos, the request on the bench corpus); and with only the
-        // join order pinned, a one-library scope makes it seek that library's
-        // rows of the media type for every in-progress item. `DISTINCT`: one
-        // `UserData` row per custom data key. A resume query is never grouped
+    if let Some(uid) = &resume_user {
+        // `CROSS JOIN` and `INDEXED BY`: plan pins. The rows are the ids the
+        // user's history lists, each read by its primary key
+        // (`sqlite_autoindex_BaseItems_1`: `Id` is the table's only unique
+        // constraint), and the whole predicate still decides which of them
+        // match. Left to itself the planner walks every item of the kinds or
+        // of the media types in the libraries and tests each against the
+        // history, because the `IsResumable` predicate is an `OR` it cannot
+        // seek through (3.7 ms against 1.4 for the twelve newest of 10,531
+        // videos, the request on the bench corpus), and a counted page walks
+        // them twice; with only the join order pinned, a one-library scope
+        // makes it seek that library's rows of the media type for every id. A
+        // resume query is never grouped
         // ([`group_by_presentation_unique_key`]), so `bi` is the joined
         // `BaseItems` in every shape.
-        //
-        // `has_media`: one row, or none on a server with no item of the media
-        // types (jellyfin-web asks every home screen for books). With none the
-        // loops inside it never start, so the user's rows are not read; read
-        // regardless, they cost that request 0.65 ms against 0.22 for a
-        // 4,886-row history (no index holds the position, so the read grows
-        // with the history: 1.1 ms for audio over 12,886 rows, where testing
-        // every track took 3.1). It is a table of its own because SQLite makes
-        // the same test inside `resumed` (`AND EXISTS (…)`) a join that walks
-        // every item of the media type for every row (19 ms).
-        qb.push(r#" FROM (SELECT 1 FROM "BaseItems" m WHERE "#);
-        push_in_list(&mut qb, r#"m."MediaType""#, &media_type_names(filter));
-        qb.push(r#" LIMIT 1) AS has_media CROSS JOIN (SELECT DISTINCT "ItemId" FROM "#);
-        push_in_progress_ids(&mut qb, &uid, history);
-        qb.push(
-            r#") AS resumed
-            CROSS JOIN "BaseItems" AS bi INDEXED BY "sqlite_autoindex_BaseItems_1"
-            ON bi."Id" = resumed."ItemId" WHERE "#,
-        );
-    } else if let Some(uid) = &candidates_user {
-        // Any other resume query can match a series or a season as well, so
-        // the rows are every id [`push_resume_candidates`] lists, each read by
-        // its primary key as above, and the whole predicate still decides
-        // which of them match. Left to itself the planner walks every item of
-        // the libraries (the same `OR`), and a counted page walks them twice.
         qb.push(" FROM ");
-        push_resume_candidates(&mut qb, uid, history);
+        let folders = resumable_folder_kinds(filter);
+        if folders.is_empty() {
+            push_resume_leaves(&mut qb, uid, filter, history);
+        } else {
+            push_resume_candidates(&mut qb, uid, &folders, filter, history);
+        }
         qb.push(
             r#" AS resumed
             CROSS JOIN "BaseItems" AS bi INDEXED BY "sqlite_autoindex_BaseItems_1"
@@ -556,7 +531,9 @@ pub fn build_query_on(
         | QueryShape::IdAndCleanName
         | QueryShape::EpisodeOrder => {
             append_order_by(&mut qb, filter);
-            if by_id.is_some() {
+            if filter.ties_by_id {
+                qb.push(r#", bi."Id" ASC"#);
+            } else if by_id.is_some() {
                 if !groups {
                     // See [`lists_songs_or_albums_as_stored`].
                     qb.push(r#", bi."TopParentId", bi.rowid"#);
@@ -565,15 +542,18 @@ pub fn build_query_on(
                 // Driven by ids, rows that tie on the sort name would come by
                 // id. An album's or an artist folder's tracks came as stored.
                 qb.push(", bi.rowid");
+            } else if filter.drive_from_parent_subtree && !groups && !filter.ancestor_ids.is_empty()
+            {
+                qb.push(ANCESTOR_TIES);
             }
-            if groups {
+            if groups && !filter.ties_by_id {
                 // Rows that tie on every key come by id in every shape, so a
                 // list's page, its ids and its unpaged rows agree. SQLite
                 // reads the representatives by id anyway, but not those of
                 // the film page, which it lists by group.
                 qb.push(r#", bi."Id" ASC"#);
             }
-            if candidates_user.is_some() {
+            if resume_user.is_some() && !names_leaf_media(filter) {
                 qb.push(RESUME_CANDIDATE_TIES);
             }
             append_paging(&mut qb, filter);
@@ -611,8 +591,18 @@ pub fn build_query_on(
     qb
 }
 
-/// The last sort keys of a resume query read from
-/// [`push_resume_candidates`]. Rows that tie on every key before them (a
+/// The last sort keys of a sorted list read by id from the rows below its
+/// [`ancestor_ids`](InternalItemsQuery::ancestor_ids), which would leave rows
+/// that tie on every key before them in the order of their ids. Tested one by
+/// one, episodes sorted by their season or episode number came in the order of
+/// `IX_BaseItems_Type_SeriesPresentationUniqueKey_ParentIndexNumber_IndexNumber`,
+/// its key then the row, and these keys keep that order (gl-2242). Upstream
+/// sorts them by no further key.
+const ANCESTOR_TIES: &str =
+    r#", bi."SeriesPresentationUniqueKey", bi."ParentIndexNumber", bi."IndexNumber", bi.rowid"#;
+
+/// The last sort keys of a resume query, but for one that names its media
+/// types ([`names_leaf_media`]). Rows that tie on every key before them (a
 /// series or a season has no played date of its own, and a season 1 sorts as
 /// "0001") reach the sorter in the order the statement reads them; before the
 /// candidates drove it, a request without kinds or media types read them in
@@ -673,23 +663,46 @@ pub(crate) fn page_carries_total(filter: &InternalItemsQuery) -> bool {
     filter.collapse_box_set_items == Some(true) || group_by_presentation_unique_key(filter)
 }
 
-/// The stored id of the user whose in-progress items are all a resume query
-/// can match, or `None` when it can match others. They are all it can match
-/// with a media type filter that names no `Unknown`: the folders
-/// `IsResumable` lets through are series and seasons
-/// ([`push_folder_is_resumable`]), which have no media type of their own
+/// Whether `filter` names media types and not `Unknown`. No series and no
+/// season has one of them: neither has a media type of its own
 /// (`BaseItem.MediaType` is `Unknown`; `Series` and `Season` do not override
-/// it), so every match is a non-folder with an in-progress `UserData` row.
-/// With no user the query has no resumable predicate at all.
-fn in_progress_leaves_user(filter: &InternalItemsQuery) -> Option<String> {
-    if filter.media_types.is_empty()
-        || filter
+/// it).
+fn names_leaf_media(filter: &InternalItemsQuery) -> bool {
+    !filter.media_types.is_empty()
+        && !filter
             .media_types
             .contains(&ferrofin_model::data::MediaType::Unknown)
-    {
-        return None;
+}
+
+/// `_resumableFolderKinds` (v12 `BaseItemRepository.cs:66-72`): "the only
+/// folder kinds whose children form a single viewing sequence, so playback
+/// progress on a child rolls up to them".
+const RESUMABLE_FOLDER_KINDS: [BaseItemKind; 2] = [BaseItemKind::Series, BaseItemKind::Season];
+
+/// The stored names of the [`RESUMABLE_FOLDER_KINDS`] a resume query can
+/// match, by its media types and its kinds ([`append_type_filters`]). With
+/// none left, every match is a non-folder with an in-progress `UserData` row.
+fn resumable_folder_kinds(filter: &InternalItemsQuery) -> Vec<String> {
+    if names_leaf_media(filter) {
+        return Vec::new();
     }
-    resume_user(filter)
+    let asked_for = |kind: &BaseItemKind| {
+        if filter.include_item_types.is_empty() {
+            !filter.exclude_item_types.contains(kind)
+        } else {
+            filter.include_item_types.contains(kind)
+        }
+    };
+    stored_type_names(RESUMABLE_FOLDER_KINDS.iter().filter(|kind| asked_for(kind)))
+}
+
+/// The stored names of `kinds`, less those that have none.
+fn stored_type_names<'k>(kinds: impl IntoIterator<Item = &'k BaseItemKind>) -> Vec<String> {
+    kinds
+        .into_iter()
+        .filter_map(|kind| stored_type_name(*kind))
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 /// The stored id of the user whose resumable items `filter` asks for, or
@@ -1546,6 +1559,12 @@ fn append_predicates_with(
 
     if let Some(term) = non_blank(filter.search_term.as_ref()) {
         push_search_term(qb, term, false);
+        // Only where the matches are grouped, and the groups' rows read by id: an
+        // ungrouped search returns the rows that tie in the order it reads them,
+        // which another index would change.
+        if filter.search_only_virtual && group_by_presentation_unique_key(filter) {
+            qb.push(r#" AND bi."IsVirtualItem" = 1"#);
+        }
     }
 
     if let Some(is_folder) = filter.is_folder {
@@ -1874,8 +1893,11 @@ fn append_predicates_with(
     if !filter.media_types.is_empty() {
         qb.push(" AND ");
         // `+` as for the type: unpinned, a `MediaType`-led index reads every
-        // audio or video item on the server for one series' or album's.
-        let column = if filter.drive_from_parent_subtree {
+        // audio or video item on the server for one series' or album's, or for a
+        // handful of `Ids`. With `Ids` only for a grouped query: it changes the
+        // order an ungrouped one returns the rows that tie in.
+        let by_id = !filter.item_ids.is_empty() && group_by_presentation_unique_key(filter);
+        let column = if filter.drive_from_parent_subtree || by_id {
             r#"+bi."MediaType""#
         } else {
             r#"bi."MediaType""#
@@ -2200,23 +2222,13 @@ fn append_type_filters(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
             r#"+bi."Type""#
         };
     if filter.include_item_types.is_empty() {
-        let excludes: Vec<String> = filter
-            .exclude_item_types
-            .iter()
-            .filter_map(|k| stored_type_name(*k))
-            .map(ToOwned::to_owned)
-            .collect();
+        let excludes = stored_type_names(&filter.exclude_item_types);
         if !excludes.is_empty() {
             qb.push(" AND NOT ");
             push_in_list(qb, column, &excludes);
         }
     } else {
-        let includes: Vec<String> = filter
-            .include_item_types
-            .iter()
-            .filter_map(|k| stored_type_name(*k))
-            .map(ToOwned::to_owned)
-            .collect();
+        let includes = stored_type_names(&filter.include_item_types);
         qb.push(" AND ");
         push_in_list(qb, column, &includes);
     }
@@ -2475,12 +2487,23 @@ pub(crate) fn build_search_provider_query(
         .push_bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
         .push(r#" AS "IsPlaylist" FROM "BaseItems" bi WHERE bi."Id" <> "#)
         .push_bind(PLACEHOLDER_ID)
-        // No `+`, unlike the item query's: with a type filter (jellyfin-web always
-        // sends one) the planner seeks it in a `Type`-led index, not the slower
-        // `TopParentId`-led one (gl-976).
+        // `+` when kinds are included, as in the item query: as a seek term it picks a
+        // `Type`-led index that reads the rows in `PresentationUniqueKey` order,
+        // one table page after another at random (gl-2240). Guide programmes are
+        // all virtual, so a search that may list them skips them in the index.
         // Pinned by `a_typed_search_provider_statement_seeks_type_and_library` and
         // `an_untyped_search_provider_statement_seeks_the_libraries`.
-        .push(r#" AND bi."IsVirtualItem" = 0"#);
+        .push(
+            if query.include_item_types.is_empty()
+                || query
+                    .include_item_types
+                    .contains(&BaseItemKind::LiveTvProgram)
+            {
+                r#" AND bi."IsVirtualItem" = 0"#
+            } else {
+                r#" AND +bi."IsVirtualItem" = 0"#
+            },
+        );
     push_search_term(&mut qb, &query.search_term, true);
 
     let stored = |kinds: &[BaseItemKind]| -> Vec<String> {
@@ -3448,17 +3471,109 @@ fn push_in_progress_ids(qb: &mut QueryBuilder<'_>, uid: &str, history: History) 
 /// `INDEXED BY` on the played leaves is a plan pin: with the `CROSS JOIN` it becomes one
 /// lookup for each leaf on PostgreSQL, which otherwise reads all of `AncestorIds` for a
 /// long history. The leaves in progress are few, and it looks those up by itself.
-fn push_resume_candidates(qb: &mut QueryBuilder<'_>, uid: &str, history: History) {
+///
+/// `has_folder`: one row, or none where no folder of the kinds `folders` is in the
+/// libraries `filter` names (a library of films). With none the played leaves are not
+/// read, which is most of the work after a long history.
+fn push_resume_candidates(
+    qb: &mut QueryBuilder<'_>,
+    uid: &str,
+    folders: &[String],
+    filter: &InternalItemsQuery,
+    history: History,
+) {
     qb.push(r#"(SELECT DISTINCT "ItemId" FROM (SELECT ip."ItemId" FROM "#);
     push_in_progress_ids(qb, uid, history);
     qb.push(r#" ip UNION ALL SELECT a."ParentItemId" FROM "#);
     push_in_progress_ids(qb, uid, history);
     qb.push(r#" ip CROSS JOIN "AncestorIds" a ON a."ItemId" = ip."ItemId" UNION ALL SELECT a."ParentItemId" FROM "#);
+    push_any_item(qb, &KIND_LOOKUP, folders, filter);
+    qb.push(" AS has_folder CROSS JOIN ");
     push_played_leaf_ids(qb, uid, history);
     qb.push(
         r#" pl CROSS JOIN "AncestorIds" a INDEXED BY "sqlite_autoindex_AncestorIds_1"
         ON a."ItemId" = pl."ItemId") listed)"#,
     );
+}
+
+/// Every id a resume query can match when no folder can
+/// ([`resumable_folder_kinds`]), once each: the user's in-progress items
+/// ([`push_in_progress_ids`]), a handful. `DISTINCT`: one `UserData` row per
+/// custom data key.
+///
+/// `has_item`: one row, or none where no item of the media types (jellyfin-web
+/// asks every home screen for books) or of the kinds is in the libraries. With
+/// none the loops inside it never start, so the user's rows are not read; read
+/// regardless, they cost that request 0.65 ms against 0.22 for a 4,886-row
+/// history (no index holds the position, so the read grows with the history:
+/// 1.1 ms for audio over 12,886 rows, where testing every track took 3.1). It is
+/// a table of its own because SQLite makes the same test inside `resumed` (`AND
+/// EXISTS (…)`) a join that walks every item of the media type for every row
+/// (19 ms).
+fn push_resume_leaves(
+    qb: &mut QueryBuilder<'_>,
+    uid: &str,
+    filter: &InternalItemsQuery,
+    history: History,
+) {
+    let named = if names_leaf_media(filter) {
+        Some((&MEDIA_TYPE_LOOKUP, media_type_names(filter)))
+    } else if filter.include_item_types.is_empty() {
+        None
+    } else {
+        Some((&KIND_LOOKUP, stored_type_names(&filter.include_item_types)))
+    };
+    if let Some((lookup, values)) = named {
+        push_any_item(qb, lookup, &values, filter);
+        qb.push(" AS has_item CROSS JOIN ");
+    }
+    qb.push(r#"(SELECT DISTINCT "ItemId" FROM "#);
+    push_in_progress_ids(qb, uid, history);
+    qb.push(")");
+}
+
+/// How [`push_any_item`] looks an item up by its stored kind.
+const KIND_LOOKUP: [&str; 2] = ["Type", "IX_BaseItems_Type_TopParentId_Id"];
+
+/// How [`push_any_item`] looks an item up by its media type.
+const MEDIA_TYPE_LOOKUP: [&str; 2] = [
+    "MediaType",
+    "IX_BaseItems_MediaType_TopParentId_IsVirtualItem_PresentationUniqueKey",
+];
+
+/// `(SELECT 1 …)`: one row when an item whose `column` is one of `values` is
+/// in the libraries `filter` names; anywhere on the server, when it names none
+/// or lets by-name items through beside them ([`scoped_by_name_types`]).
+///
+/// Each value is looked up by itself, and `INDEXED BY` makes that one lookup
+/// on PostgreSQL too. For the plain `WHERE … LIMIT 1` it expects to meet such
+/// an item soon and reads the table, all of it when there is none: 26 ms for
+/// 85,142 items, on every request for books on a server without them. The
+/// `BETWEEN` says nothing the `=` has not. It makes PostgreSQL expect few such
+/// items, where for a third of them it would read all of an index that begins
+/// with another column (1 ms, before PostgreSQL 18).
+fn push_any_item(
+    qb: &mut QueryBuilder<'_>,
+    [column, index]: &[&str; 2],
+    values: &[String],
+    filter: &InternalItemsQuery,
+) {
+    qb.push("(SELECT 1 FROM json_each(")
+        .push_bind(serde_json::json!(values).to_string())
+        .push(format!(
+            r#") AS k CROSS JOIN "BaseItems" m INDEXED BY "{index}"
+            ON m."{column}" = k.value AND m."{column}"
+            BETWEEN CAST(k.value AS TEXT) AND CAST(k.value AS TEXT)"#
+        ));
+    if !filter.top_parent_ids.is_empty() && scoped_by_name_types(filter).is_empty() {
+        qb.push(" AND ");
+        push_in_list(
+            qb,
+            r#"m."TopParentId""#,
+            &to_guid_strings(&filter.top_parent_ids),
+        );
+    }
+    qb.push(" LIMIT 1)");
 }
 
 /// `DescendantQueryHelper.IsCountableLeaf` (v12 `DescendantQueryHelper.cs:21-22`):
@@ -3527,15 +3642,12 @@ fn push_folder_is_resumable(
     filter: &InternalItemsQuery,
     history: History,
 ) {
-    // `_resumableFolderKinds` (v12 `BaseItemRepository.cs:66-72`): "the only
-    // folder kinds whose children form a single viewing sequence, so playback
-    // progress on a child rolls up to them".
-    let kinds: Vec<String> = [BaseItemKind::Series, BaseItemKind::Season]
-        .into_iter()
-        .filter_map(|kind| stored_type_name(kind).map(str::to_owned))
-        .collect();
     qb.push("(");
-    push_in_list(qb, r#"bi."Type""#, &kinds);
+    push_in_list(
+        qb,
+        r#"bi."Type""#,
+        &stored_type_names(&RESUMABLE_FOLDER_KINDS),
+    );
     qb.push(" AND (");
     push_folders_with_leaf(
         qb,
@@ -4118,6 +4230,12 @@ fn scoped_by_name_types(filter: &InternalItemsQuery) -> Vec<String> {
                     .any(|kind| stored_type_name(*kind) == Some(name.as_str()))
         })
         .collect()
+}
+
+/// Whether a search in `access`' scope leaves by-name rows out for want of
+/// media the user can see ([`append_by_name_access`]).
+pub(crate) fn restricts_by_name_rows(access: &InternalItemsQuery) -> bool {
+    access.user_has_content_restrictions && !scoped_by_name_types(access).is_empty()
 }
 
 /// Appends the ancestor / top-parent predicates.
@@ -5185,6 +5303,42 @@ mod tests {
         assert!(!plan.iter().any(|d| d.starts_with("SCAN")), "{plan:#?}");
     }
 
+    /// `ties_by_id` puts the id right after the caller's keys, before any key that keeps the
+    /// ties as stored, so a listing's order does not depend on its limit.
+    #[tokio::test]
+    async fn ties_by_id_end_the_order_of_every_listing() {
+        use ferrofin_model::{dto::SortOrder, live_tv::ItemSortBy};
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x7)).await;
+        for (kind, user, by_parent) in [
+            (BaseItemKind::Season, None, false),
+            (BaseItemKind::Audio, None, true),
+            (BaseItemKind::Movie, Some(user), false),
+        ] {
+            let mut filter = InternalItemsQuery {
+                include_item_types: vec![kind],
+                order_by: vec![(ItemSortBy::DateCreated, SortOrder::Descending)],
+                drive_from_parent_subtree: by_parent,
+                limit: Some(7),
+                ties_by_id: true,
+                ..InternalItemsQuery::default()
+            };
+            if by_parent {
+                filter.recursive = true;
+                filter.parent_id = uuid::Uuid::from_u128(0x5);
+            }
+            if let Some(user) = user {
+                filter.set_user(std::sync::Arc::new(user));
+            }
+            let query = super::build_query(&filter, super::QueryShape::IdsOnly);
+            let order = query.sql().rsplit(" ORDER BY ").next().unwrap().to_owned();
+            assert_eq!(
+                order,
+                r#"bi."DateCreated" DESC, bi."SortName" ASC, bi."Id" ASC LIMIT 7"#
+            );
+        }
+    }
+
     /// A search with jellyfin-web's `isMissing=false` probes its types and libraries through
     /// `IX_BaseItems_Type_TopParentId_StartDate`, as before `IsMissing` became an
     /// `IsVirtualItem` filter: on the `TopParentId`-led `IsVirtualItem` index the benchmark's
@@ -5241,6 +5395,70 @@ mod tests {
             sql.contains(r#" AND bi."IsVirtualItem" = "#)
                 && !sql.contains(r#"+bi."IsVirtualItem""#),
             "{sql}"
+        );
+    }
+
+    /// The search `GET /Items` runs when the providers found nothing seeks the
+    /// virtual rows, the only ones it can still find, instead of reading the
+    /// libraries a second time (gl-2240). A search without grouping, as one for
+    /// songs alone, is the statement it was: the seek would reorder the rows that
+    /// tie.
+    #[rstest::rstest]
+    #[case::web_videos(
+        InternalItemsQuery {
+            media_types: vec![ferrofin_model::data::MediaType::Video],
+            exclude_item_types: vec![BaseItemKind::Movie, BaseItemKind::Episode],
+            ..InternalItemsQuery::default()
+        },
+        "(MediaType=? AND TopParentId=? AND IsVirtualItem=?)"
+    )]
+    #[case::web_items(
+        InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Movie, BaseItemKind::Series, BaseItemKind::Audio],
+            is_missing: Some(false),
+            ..InternalItemsQuery::default()
+        },
+        "(TopParentId=? AND Type=? AND IsVirtualItem=?)"
+    )]
+    #[case::songs(
+        InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Audio],
+            ..InternalItemsQuery::default()
+        },
+        "IX_BaseItems_Type_TopParentId_StartDate (Type=? AND TopParentId=?)"
+    )]
+    #[tokio::test]
+    async fn a_search_left_with_virtual_items_seeks_them(
+        #[case] filter: InternalItemsQuery,
+        #[case] seek: &str,
+    ) {
+        let id = uuid::Uuid::from_u128;
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user_with_defaults(&db, id(0x71D1)).await;
+        let filter = InternalItemsQuery {
+            user: Some(std::sync::Arc::new(user)),
+            search_term: Some("crimson".to_owned()),
+            search_only_virtual: true,
+            recursive: true,
+            top_parent_ids: vec![id(0x8691), id(0x8692)],
+            limit: Some(100),
+            ..filter
+        };
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+            .build()
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d.starts_with("SEARCH bi USING INDEX") && d.ends_with(seek)),
+            "{plan:#?}"
         );
     }
 
@@ -5321,19 +5539,30 @@ mod tests {
 
     /// The search provider's statement (`GET /Items`' candidates) for
     /// jellyfin-web's typed search in a user's libraries seeks each type and
-    /// library through a `Type`-led index, never the `TopParentId`-led
-    /// `IsVirtualItem` one the benchmark's search page measured slower (gl-976).
-    /// Its `IsVirtualItem = 0` term is left a seek term because the planner takes
-    /// it into `IX_BaseItems_Type_TopParentId_IsVirtualItem_…` here; a `+` would
-    /// only drop it to `IX_BaseItems_Type_TopParentId_StartDate`. `matched` is
-    /// built once, and the check for a version whose primary also matched looks
-    /// each primary up by id instead of rescanning `matched` (gl-2225).
+    /// library through `IX_BaseItems_Type_TopParentId_StartDate`, whose rows
+    /// (no library item has a `StartDate`) come in the order they are stored:
+    /// 9,300 page fetches for the benchmark's search page, against 62,700 through
+    /// `IX_BaseItems_Type_TopParentId_IsVirtualItem_…`, which hands them over by
+    /// presentation key (gl-2240). A search for guide programmes, which are all
+    /// virtual, keeps that index: it skips every one of them, where the other
+    /// reads the whole guide. Neither is the `TopParentId`-led `IsVirtualItem`
+    /// one, slower still (gl-976). `matched` is built once, and the check for a
+    /// version whose primary also matched looks each primary up by id instead of
+    /// rescanning `matched` (gl-2225).
     #[rstest::rstest]
-    #[case::movies(vec![BaseItemKind::Movie])]
-    #[case::shows_and_movies(vec![BaseItemKind::Movie, BaseItemKind::Series, BaseItemKind::Episode])]
+    #[case::movies(vec![BaseItemKind::Movie], "StartDate (Type=? AND TopParentId=?)")]
+    #[case::shows_and_movies(
+        vec![BaseItemKind::Movie, BaseItemKind::Series, BaseItemKind::Episode],
+        "StartDate (Type=? AND TopParentId=?)"
+    )]
+    #[case::programmes(
+        vec![BaseItemKind::LiveTvProgram],
+        "IsVirtualItem_PresentationUniqueKey_DateCreated (Type=? AND TopParentId=? AND IsVirtualItem=?)"
+    )]
     #[tokio::test]
     async fn a_typed_search_provider_statement_seeks_type_and_library(
         #[case] kinds: Vec<BaseItemKind>,
+        #[case] index: &str,
     ) {
         let access = InternalItemsQuery {
             include_item_types: kinds.clone(),
@@ -5346,12 +5575,8 @@ mod tests {
             ..Default::default()
         };
         let plan = provider_plan(&query, &access).await;
-        assert!(
-            plan.iter().any(|d| d
-                .starts_with("SEARCH bi USING INDEX IX_BaseItems_Type_TopParentId_")
-                && d.contains("(Type=? AND TopParentId=?")),
-            "{plan:#?}"
-        );
+        let read = format!("SEARCH bi USING INDEX IX_BaseItems_Type_TopParentId_{index}");
+        assert!(plan.contains(&read), "{plan:#?}");
         assert!(
             !plan
                 .iter()
@@ -5423,7 +5648,8 @@ mod tests {
         use super::*;
 
         /// PostgreSQL finds a term through its index of the names, but reads the items
-        /// for a term, or a sort name made of it, without three letters in a row.
+        /// for a term, or a sort name made of it, without three letters in a row. A search
+        /// left with virtual rows reads those alone for such a term (gl-2240).
         #[tokio::test]
         async fn a_search_reads_the_index_of_the_names() {
             let Some(server) = TestServer::from_env() else {
@@ -5435,17 +5661,16 @@ mod tests {
                     r#"INSERT INTO "BaseItems" ("Id", "Type", "Name", "CleanName", "SortName", "TopParentId",
                            "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
                        SELECT gen_random_uuid()::text, 'MediaBrowser.Controller.Entities.Movies.Movie', md5(n::text),
-                           md5(n::text), md5(n::text), 'library', false, false, false, true, false, false, false
+                           md5(n::text), md5(n::text), '00000000-0000-0000-0000-000000008691', false, false, false,
+                           true, false, false, n % 10 = 0
                        FROM generate_series(1, 5000) AS n;
                        ANALYZE "BaseItems""#,
                 )
                 .await;
-            database
-                .open()
-                .await
-                .build_search_index()
-                .await
-                .expect("the index");
+            let db = database.open().await;
+            db.build_search_index().await.expect("the index");
+            let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x71D1)).await;
+            let user = std::sync::Arc::new(user);
             for (term, by_index) in [
                 ("crimson", true),
                 ("élodie", true),
@@ -5468,6 +5693,13 @@ mod tests {
                     name_contains: Some(term.to_owned()),
                     ..InternalItemsQuery::default()
                 };
+                let left_with_virtual = InternalItemsQuery {
+                    user: Some(std::sync::Arc::clone(&user)),
+                    include_item_types: vec![BaseItemKind::Movie],
+                    top_parent_ids: vec![uuid::Uuid::from_u128(0x8691)],
+                    search_only_virtual: true,
+                    ..searched.clone()
+                };
                 for (statement, query) in [
                     (
                         "provider",
@@ -5475,6 +5707,10 @@ mod tests {
                     ),
                     ("searchTerm", build_query(&searched, QueryShape::FullRows)),
                     ("nameContains", build_query(&named, QueryShape::FullRows)),
+                    (
+                        "left with virtual rows",
+                        build_query(&left_with_virtual, QueryShape::FullRows),
+                    ),
                 ] {
                     // Only a provider's search has a sort name.
                     let by_index = by_index || (term == "the cr" && statement != "provider");
@@ -5486,19 +5722,29 @@ mod tests {
                         by_index,
                         "{statement} of {term:?}: {plan}"
                     );
+                    if statement == "left with virtual rows" && !by_index {
+                        let seek = r#"("IsVirtualItem" = true)"#;
+                        let mut seeks = plan.lines().filter(|step| step.contains("Index Cond"));
+                        assert!(seeks.any(|step| step.contains(seek)), "{term:?}: {plan}");
+                    }
                 }
             }
         }
     }
 
-    /// The candidates of a hint search are read back by id, whatever scope the
-    /// search has: its library's top parents must not drive the read, which
-    /// would walk the library for a page of rows (gl-2252).
+    /// The candidates of a search are read back by id, whatever its scope and
+    /// filters: neither its library's top parents (gl-2252) nor the media type
+    /// jellyfin-web's videos search names (gl-2240) may drive the read, which
+    /// would walk the library for a page of rows. The media type may for a query
+    /// without grouping, here one without a user: reading by id instead would
+    /// reorder the rows that tie on its sort.
     #[rstest::rstest]
     #[tokio::test]
     async fn a_searchs_candidates_are_read_back_by_id(
         #[values(1, 24, 100)] candidates: u128,
         #[values(false, true)] inside_a_library: bool,
+        #[values(&[], &[ferrofin_model::data::MediaType::Video])]
+        media_types: &[ferrofin_model::data::MediaType],
     ) {
         let id = uuid::Uuid::from_u128;
         let db = crate::test_support::test_db().await;
@@ -5507,6 +5753,7 @@ mod tests {
             user: Some(std::sync::Arc::new(user)),
             item_ids: (0..candidates).map(|n| id(0x9000 + n)).collect(),
             exclude_item_types: vec![BaseItemKind::Year, BaseItemKind::Folder],
+            media_types: media_types.to_vec(),
             include_items_by_name: Some(!inside_a_library),
             top_parent_ids: if inside_a_library {
                 vec![id(0x8691), id(0x8692)]
@@ -5534,6 +5781,16 @@ mod tests {
             reads.all(|d| d.ends_with("(Id=?)") || d.ends_with(" AND Id=?)")),
             "{plan:#?}"
         );
+
+        let ungrouped = InternalItemsQuery {
+            user: None,
+            ..filter
+        };
+        let sql = build_query(&ungrouped, QueryShape::FullRows)
+            .build()
+            .into_parts()
+            .0;
+        assert!(!sql.as_str().contains(r#"+bi."MediaType""#), "{sql:?}");
     }
 
     /// v12.4 `SqlSearchProvider` adds its `SortName` arm only when the term's sort
@@ -5944,6 +6201,8 @@ mod tests {
                 "SCAN listed",
                 "SCAN played_groups",
                 "SCAN progress",
+                "SCAN has_folder",
+                "SCAN k VIRTUAL TABLE INDEX 1:",
             ];
             assert!(
                 plan.iter()
@@ -6356,15 +6615,17 @@ mod tests {
         }
     }
 
-    /// A resume query that names its media types starts from the user's
-    /// in-progress rows and reads each item by its primary key
-    /// (`in_progress_leaves_user`), over one library as over several. With no
-    /// media type, or with `Unknown` among them, a series or a season can
-    /// match, and it starts from the wider candidate list instead
+    /// A resume query no series and no season can match, by its media types
+    /// or by its kinds, starts from the user's in-progress rows and reads each
+    /// item by its primary key (`push_resume_leaves`), over one library as
+    /// over several, and the page and its total alike. With no media type and
+    /// no kind, or with `Unknown` among the media types, a series or a season
+    /// can match, and it starts from the wider candidate list instead
     /// (`push_resume_candidates`); with no user and without `IsResumable` the
     /// statement is the one that tests every row.
     #[tokio::test]
-    async fn a_resume_query_by_media_type_starts_from_the_users_progress() {
+    #[allow(clippy::too_many_lines)] // every way to name leaves, then every way not to
+    async fn a_resume_query_for_leaves_starts_from_the_users_progress() {
         use ferrofin_model::data::MediaType;
         let db = crate::test_support::test_db().await;
         let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x8701)).await;
@@ -6380,38 +6641,83 @@ mod tests {
             limit: Some(12),
             ..InternalItemsQuery::default()
         };
+        let of_kinds = |libraries, include_item_types| InternalItemsQuery {
+            include_item_types,
+            ..filter(libraries, vec![])
+        };
         for libraries in [0, 1, 2, 6] {
-            let plan = crate::latest_tv_repository::explain(
-                &db,
-                build_query(
-                    &filter(libraries, vec![MediaType::Video]),
-                    QueryShape::FullRows,
+            for (query, gate, column) in [
+                (
+                    filter(libraries, vec![MediaType::Video]),
+                    Some("SCAN has_item"),
+                    "MediaType",
                 ),
-            )
-            .await;
-            // Whether any item has the media type, then the user's rows,
-            // then each item by its primary key and by no other index.
-            let steps: Vec<&str> = plan.split(" | ").collect();
-            let at = |start: &str| steps.iter().position(|step| step.starts_with(start));
-            let order = [
-                at("SCAN has_media"),
-                at("SCAN resumed"),
-                at("SEARCH bi USING"),
-            ];
-            assert!(
-                order.iter().all(Option::is_some) && order.is_sorted(),
-                "{libraries} libraries: {plan}"
-            );
-            assert_eq!(
-                order[2],
-                at("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
-                "{libraries} libraries: {plan}"
-            );
-            assert!(
-                plan.contains("SEARCH m USING COVERING INDEX IX_BaseItems_MediaType_"),
-                "{libraries} libraries: {plan}"
-            );
-            assert!(!plan.contains("SCAN bi"), "{libraries} libraries: {plan}");
+                (
+                    of_kinds(libraries, vec![BaseItemKind::Movie]),
+                    Some("SCAN has_item"),
+                    "Type",
+                ),
+                (
+                    of_kinds(libraries, vec![BaseItemKind::Movie, BaseItemKind::Episode]),
+                    Some("SCAN has_item"),
+                    "Type",
+                ),
+                (
+                    of_kinds(libraries, vec![BaseItemKind::Person]),
+                    Some("SCAN has_item"),
+                    "Type",
+                ),
+                (
+                    InternalItemsQuery {
+                        exclude_item_types: vec![BaseItemKind::Season, BaseItemKind::Series],
+                        ..filter(libraries, vec![])
+                    },
+                    None,
+                    "",
+                ),
+            ] {
+                for shape in [QueryShape::FullRows, QueryShape::Count] {
+                    let case = format!(
+                        "{:?} {:?}, {libraries} libraries, {shape:?}",
+                        query.media_types, query.include_item_types
+                    );
+                    let statement = build_query(&query, shape);
+                    assert!(
+                        !statement.sql().contains("listed"),
+                        "the folders around the history are listed: {case}"
+                    );
+                    let plan = crate::latest_tv_repository::explain(&db, statement).await;
+                    // Whether any such item exists, then the user's rows,
+                    // then each item by its primary key and by no other index.
+                    let steps: Vec<&str> = plan.split(" | ").collect();
+                    let at = |start: &str| steps.iter().position(|step| step.starts_with(start));
+                    let (resumed, bi) = (at("SCAN resumed"), at("SEARCH bi USING"));
+                    assert!(resumed.is_some() && resumed < bi, "{case}: {plan}");
+                    assert_eq!(
+                        bi,
+                        at("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+                        "{case}: {plan}"
+                    );
+                    if let Some(gate) = gate {
+                        assert!(at(gate).is_some() && at(gate) < resumed, "{case}: {plan}");
+                        // By-name items are in no library, so the gate names none.
+                        let by_name = query.include_item_types.contains(&BaseItemKind::Person);
+                        let scope = if libraries == 0 || by_name {
+                            ""
+                        } else {
+                            " AND TopParentId=?"
+                        };
+                        assert!(
+                            steps.iter().any(|step| {
+                                step.starts_with("SEARCH m USING COVERING INDEX ")
+                                    && step.ends_with(&format!(" ({column}=?{scope})"))
+                            }),
+                            "{case}: {plan}"
+                        );
+                    }
+                    assert!(!plan.contains("SCAN bi"), "{case}: {plan}");
+                }
+            }
         }
 
         for (why, other) in [
@@ -6423,7 +6729,7 @@ mod tests {
         ] {
             let sql = build_query(&other, QueryShape::FullRows).sql().to_owned();
             assert!(
-                sql.contains("AS resumed") && !sql.contains("has_media"),
+                sql.contains("AS resumed") && !sql.contains("has_item"),
                 "{why}: {sql}"
             );
         }
@@ -6450,10 +6756,11 @@ mod tests {
     }
 
     /// A resume query that can match a series or a season (no media type,
-    /// `Unknown` among them, kinds instead of media types) starts from the ids
-    /// its user's history lists (`push_resume_candidates`) and reads each by
-    /// its primary key, the page and its total alike: never a walk of the
-    /// libraries' items.
+    /// `Unknown` among them, one of the two among its kinds) starts from the
+    /// ids its user's history lists (`push_resume_candidates`) and reads each
+    /// by its primary key, the page and its total alike: never a walk of the
+    /// libraries' items. The leaves the user played are read only when such a
+    /// folder is in the libraries.
     #[tokio::test]
     async fn a_resume_query_without_a_media_type_starts_from_the_users_history() {
         use ferrofin_model::data::MediaType;
@@ -6512,6 +6819,24 @@ mod tests {
                         plan.contains("CO-ROUTINE resumed | CO-ROUTINE listed"),
                         "the candidates are not one `DISTINCT` list: \
                          {why}, {libraries} libraries, {shape:?}: {plan}"
+                    );
+                    let gate = at("SCAN has_folder");
+                    let played = steps.iter().position(|step| *step == "SCAN pl");
+                    assert!(
+                        gate.is_some() && gate < played,
+                        "{why}, {libraries} libraries, {shape:?}: {plan}"
+                    );
+                    let scope = if libraries == 0 {
+                        ""
+                    } else {
+                        " AND TopParentId=?"
+                    };
+                    assert!(
+                        plan.contains(&format!(
+                            "SEARCH m USING COVERING INDEX \
+                             IX_BaseItems_Type_TopParentId_Id (Type=?{scope})"
+                        )),
+                        "{why}, {libraries} libraries, {shape:?}: {plan}"
                     );
                 }
             }

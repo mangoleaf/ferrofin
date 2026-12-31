@@ -3,8 +3,8 @@
 //!
 //! The output is one directory, Jellyfin's program data, with `config`,
 //! `data`, `metadata`, `plugins` and `root` under it: the whole of Jellyfin's
-//! docker image's `/config` volume ([`DOCKER`]), or, for its Debian package
-//! ([`DEBIAN`]), `/var/lib/jellyfin` with the configuration at `config`, for
+//! docker image's `/config` volume ([`Layout::docker`]), or, for its Debian package
+//! ([`Layout::debian`]), `/var/lib/jellyfin` with the configuration at `config`, for
 //! the operator to move to `/etc/jellyfin` (gl-1900, D2). The data directory is
 //! copied to it whole, and a configuration or metadata directory the server
 //! kept elsewhere is copied to `config` or `metadata`. The paths the database
@@ -19,16 +19,43 @@ use super::failed;
 use crate::{DbError, Result};
 
 /// Where Jellyfin reads an export: the directories the stored paths name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The directories are owned, so a layout can come from the operator's options
+/// at run time; [`Layout::docker`] and [`Layout::debian`] build the two the
+/// export knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     /// Its program data directory (`JELLYFIN_DATA_DIR`), which holds `data`,
     /// `metadata`, `plugins` and `root`: the export's output.
-    pub program_data: &'static str,
+    pub program_data: String,
     /// Its configuration directory (`JELLYFIN_CONFIG_DIR`).
-    pub config: &'static str,
+    pub config: String,
 }
 
 impl Layout {
+    /// The layout of Jellyfin's docker image (`JELLYFIN_DATA_DIR=/config`,
+    /// `JELLYFIN_CONFIG_DIR=/config/config`), which an export writes by default
+    /// (D5).
+    #[must_use]
+    pub fn docker() -> Self {
+        Self {
+            program_data: "/config".to_owned(),
+            config: "/config/config".to_owned(),
+        }
+    }
+
+    /// The layout of Jellyfin's Debian package
+    /// (`JELLYFIN_DATA_DIR=/var/lib/jellyfin`, `JELLYFIN_CONFIG_DIR=/etc/jellyfin`).
+    /// Its configuration is outside program data: the export writes it to
+    /// `config` all the same (gl-1900, D2).
+    #[must_use]
+    pub fn debian() -> Self {
+        Self {
+            program_data: "/var/lib/jellyfin".to_owned(),
+            config: "/etc/jellyfin".to_owned(),
+        }
+    }
+
     /// Its metadata directory: the default, `{program data}/metadata`, as the
     /// exported `system.xml` leaves `MetadataPath` empty.
     #[must_use]
@@ -47,7 +74,7 @@ impl Layout {
     /// writes one directory).
     fn place(&self, dir: &str) -> Result<PathBuf> {
         Path::new(dir)
-            .strip_prefix(self.program_data)
+            .strip_prefix(&self.program_data)
             .map(Path::to_owned)
             .map_err(|_| DbError::ExportRefused {
                 reason: format!(
@@ -58,23 +85,6 @@ impl Layout {
             })
     }
 }
-
-/// The layout of Jellyfin's docker image (`JELLYFIN_DATA_DIR=/config`,
-/// `JELLYFIN_CONFIG_DIR=/config/config`), which an export writes by default
-/// (D5).
-pub const DOCKER: Layout = Layout {
-    program_data: "/config",
-    config: "/config/config",
-};
-
-/// The layout of Jellyfin's Debian package
-/// (`JELLYFIN_DATA_DIR=/var/lib/jellyfin`, `JELLYFIN_CONFIG_DIR=/etc/jellyfin`).
-/// Its configuration is outside program data: the export writes it to
-/// `config` all the same (gl-1900, D2).
-pub const DEBIAN: Layout = Layout {
-    program_data: "/var/lib/jellyfin",
-    config: "/etc/jellyfin",
-};
 
 /// The configuration directory's place under program data in the source's
 /// default layout, which is Jellyfin's too.
@@ -239,21 +249,21 @@ fn real(path: &Path) -> Result<PathBuf> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{DEBIAN, DOCKER, LeftOut, SourceDirs};
+    use super::{Layout, LeftOut, SourceDirs};
 
     #[test]
     fn the_docker_layout_keeps_everything_under_config() {
-        assert_eq!(DOCKER.program_data, "/config");
-        assert_eq!(DOCKER.config, "/config/config");
-        assert_eq!(DOCKER.metadata(), "/config/metadata");
+        assert_eq!(Layout::docker().program_data, "/config");
+        assert_eq!(Layout::docker().config, "/config/config");
+        assert_eq!(Layout::docker().metadata(), "/config/metadata");
     }
 
     #[test]
     fn the_debian_layout_keeps_its_configuration_in_etc() {
-        assert_eq!(DEBIAN.program_data, "/var/lib/jellyfin");
-        assert_eq!(DEBIAN.config, "/etc/jellyfin");
-        assert_eq!(DEBIAN.metadata(), "/var/lib/jellyfin/metadata");
-        assert_eq!(DEBIAN.data(), "/var/lib/jellyfin/data");
+        assert_eq!(Layout::debian().program_data, "/var/lib/jellyfin");
+        assert_eq!(Layout::debian().config, "/etc/jellyfin");
+        assert_eq!(Layout::debian().metadata(), "/var/lib/jellyfin/metadata");
+        assert_eq!(Layout::debian().data(), "/var/lib/jellyfin/data");
     }
 
     #[test]
@@ -262,7 +272,9 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
         std::fs::create_dir_all(dir.path().join("metadata")).unwrap();
 
-        let trees = SourceDirs::new(dir.path()).trees(&DOCKER).unwrap();
+        let trees = SourceDirs::new(dir.path())
+            .trees(&Layout::docker())
+            .unwrap();
 
         assert_eq!(trees.copied, [(dir.path().to_owned(), PathBuf::new())]);
         assert_eq!(trees.left_out.len(), 0);
@@ -292,7 +304,7 @@ mod tests {
             ..SourceDirs::new(&data)
         };
 
-        let trees = dirs.trees(&DOCKER).unwrap();
+        let trees = dirs.trees(&Layout::docker()).unwrap();
 
         assert_eq!(
             trees.copied,
@@ -325,13 +337,13 @@ mod tests {
             std::fs::create_dir_all(scratch.path().join(made)).unwrap();
         }
 
-        let in_place = SourceDirs::new(&data).trees(&DEBIAN).unwrap();
+        let in_place = SourceDirs::new(&data).trees(&Layout::debian()).unwrap();
         let apart = SourceDirs {
             config: etc.clone(),
             metadata: meta.clone(),
             ..SourceDirs::new(&data)
         }
-        .trees(&DEBIAN)
+        .trees(&Layout::debian())
         .unwrap();
 
         assert_eq!(in_place.copied, [(data.clone(), PathBuf::new())]);
@@ -358,10 +370,15 @@ mod tests {
     #[test]
     fn a_directory_outside_program_data_has_no_place() {
         assert_eq!(
-            DEBIAN.place(&DEBIAN.metadata()).unwrap(),
+            Layout::debian()
+                .place(&Layout::debian().metadata())
+                .unwrap(),
             PathBuf::from("metadata")
         );
-        let error = DEBIAN.place(DEBIAN.config).unwrap_err().to_string();
+        let error = Layout::debian()
+            .place(&Layout::debian().config)
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("outside its program data directory"),
             "{error}"
@@ -383,7 +400,7 @@ mod tests {
             ..SourceDirs::new(&data)
         };
 
-        let trees = dirs.trees(&DOCKER).unwrap();
+        let trees = dirs.trees(&Layout::docker()).unwrap();
 
         assert_eq!(
             trees.left_out,

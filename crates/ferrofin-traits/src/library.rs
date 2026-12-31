@@ -184,6 +184,18 @@ pub struct SearchResult {
     pub score: f32,
 }
 
+/// What the search providers found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchResults {
+    /// The candidates, best score first.
+    pub results: Vec<SearchResult>,
+    /// Whether nothing but virtual items, which the providers leave out,
+    /// matches the query. `false` whenever `results` is empty for another
+    /// reason: a provider failed, the term or the limit asks for nothing, or a
+    /// match was left out.
+    pub none_match: bool,
+}
+
 /// What the search providers are asked for.
 ///
 /// Port of `MediaBrowser.Controller.Library.SearchProviderQuery` (v12.4): the
@@ -771,6 +783,24 @@ pub trait LibraryManager: Send + Sync {
     ) -> Result<(), ServiceError> {
         let _ = (item_id, provider_ids);
         Ok(())
+    }
+
+    /// The external ids stored for each of `item_ids`, keyed by item: the
+    /// batch read behind a plugin's page of items.
+    ///
+    /// The default answers an empty map so test doubles that implement this
+    /// trait keep compiling; the real manager reads through its persistence
+    /// seam.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ServiceError`] if the rows cannot be read.
+    async fn provider_ids_for_items(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<(String, String)>>, ServiceError> {
+        let _ = item_ids;
+        Ok(std::collections::HashMap::new())
     }
 
     /// Saves only `item`'s rating: its `OfficialRating` and the parental score
@@ -3190,7 +3220,7 @@ pub trait SearchManager: Send + Sync {
     async fn get_search_results(
         &self,
         query: &SearchProviderQuery,
-    ) -> Result<Vec<SearchResult>, ServiceError>;
+    ) -> Result<SearchResults, ServiceError>;
 }
 
 fn _assert_object_safe_search_manager(_: &dyn SearchManager) {}
@@ -3702,6 +3732,12 @@ pub trait RemoteSimilarItemsProvider: Send + Sync {
 
     /// Whether this provider serves `item_kind`.
     fn supports(&self, item_kind: BaseItemKind) -> bool;
+
+    /// Whether the provider takes part at all. One a disabled plugin supplies
+    /// answers `false`: neither it nor what is cached of it is then used.
+    async fn is_enabled(&self) -> bool {
+        true
+    }
 
     /// How long the manager may reuse this provider's results from disk.
     /// `None` disables caching for it. Async because upstream's

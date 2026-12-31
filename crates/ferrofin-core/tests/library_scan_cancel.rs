@@ -37,6 +37,7 @@ use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TrickplayScan
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType, MediaStreamType, Video3DFormat};
 use ferrofin_model::entities_media::{ChapterInfo, MediaStream};
+use ferrofin_model::providers::RemoteImageInfo;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{ScanTarget, VirtualFolderManager};
 use ferrofin_traits::media_encoding::{MediaEncoder, MediaInfoRequest};
@@ -1025,17 +1026,19 @@ impl DynamicMetadataProvider for PluginArt {
     ) -> Result<Option<DynamicMetadataResult>, ServiceError> {
         Ok(None)
     }
+    fn image_types(&self, _: &str) -> &[ImageType] {
+        &[ImageType::Primary, ImageType::Backdrop]
+    }
     async fn images(
         &self,
         _item: &DynamicMetadataLookup,
-        wanted: &[ImageType],
-    ) -> Result<Vec<(ImageType, Vec<u8>)>, ServiceError> {
+    ) -> Result<Vec<RemoteImageInfo>, ServiceError> {
         let Some(first) = &self.hang else {
-            let primary = wanted.contains(&ImageType::Primary);
-            return Ok(primary
-                .then(|| (ImageType::Primary, PNG.to_vec()))
-                .into_iter()
-                .collect());
+            return Ok(vec![RemoteImageInfo {
+                type_: ImageType::Primary,
+                url: Some("plugin:poster".to_owned()),
+                ..RemoteImageInfo::default()
+            }]);
         };
         if !first.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Ok(Vec::new());
@@ -1043,6 +1046,9 @@ impl DynamicMetadataProvider for PluginArt {
         let _flag = KillFlag(Arc::clone(&self.dropped), false);
         self.entered.send_replace(true);
         std::future::pending().await
+    }
+    async fn download_image(&self, _: &str) -> Result<Option<Vec<u8>>, ServiceError> {
+        Ok(Some(PNG.to_vec()))
     }
 }
 

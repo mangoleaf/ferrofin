@@ -41,6 +41,7 @@ use ferrofin_db::sql;
 use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
+use ferrofin_model::providers::RemoteImageInfo;
 use ferrofin_providers::TmdbClient;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{ScanTarget, VirtualFolderManager};
@@ -842,11 +843,13 @@ impl DynamicMetadataProvider for CancelOnArt {
     ) -> Result<Option<DynamicMetadataResult>, ServiceError> {
         Ok(None)
     }
+    fn image_types(&self, _: &str) -> &[ImageType] {
+        &[ImageType::Backdrop]
+    }
     async fn images(
         &self,
         _item: &DynamicMetadataLookup,
-        _wanted: &[ImageType],
-    ) -> Result<Vec<(ImageType, Vec<u8>)>, ServiceError> {
+    ) -> Result<Vec<RemoteImageInfo>, ServiceError> {
         self.0.cancel();
         Ok(Vec::new())
     }

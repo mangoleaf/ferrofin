@@ -149,6 +149,7 @@ ferrofin-core people_repository::tests::appears_in_item_is_driven_by_the_items_c
 ferrofin-core people_repository::tests::favorite_filter_reads_the_favourite_set_once::*  # query plan
 ferrofin-core people_repository::tests::must_have_item_page_seeks_the_name_index  # query plan
 ferrofin-core people_repository::tests::narrowed_by_name_dedup_keeps_the_name_index_plan  # query plan
+ferrofin-core people_repository::tests::person_ids_are_read_by_key  # query plan
 ferrofin-core people_repository::tests::the_cast_reads_stay_on_their_indexes  # query plan
 ferrofin-core people_repository::tests::the_uncredited_person_delete_seeks_by_key  # query plan
 ferrofin-core people_repository::tests::unnarrowed_by_name_page_has_no_second_aggregate_pass  # query plan
@@ -158,8 +159,9 @@ ferrofin-core similar_items_manager::tests::the_score_filter_query_seeks_its_can
 ferrofin-core translate_query::tests::a_box_set_collapse_builds_every_row_shape  # query plan
 ferrofin-core translate_query::tests::a_keys_page_keeps_the_page_loop  # query plan
 ferrofin-core translate_query::tests::a_locked_filter_seeks_the_partial_index  # query plan
-ferrofin-core translate_query::tests::a_resume_query_by_media_type_starts_from_the_users_progress  # query plan
+ferrofin-core translate_query::tests::a_resume_query_for_leaves_starts_from_the_users_progress  # query plan
 ferrofin-core translate_query::tests::a_resume_query_without_a_media_type_starts_from_the_users_history  # query plan
+ferrofin-core translate_query::tests::a_search_left_with_virtual_items_seeks_them::*  # query plan
 ferrofin-core translate_query::tests::a_search_probes_type_and_library_not_the_virtual_item_index  # query plan
 ferrofin-core translate_query::tests::a_searchs_candidates_are_read_back_by_id::*  # query plan
 ferrofin-core translate_query::tests::a_short_term_is_searched_by_the_plan_of_a_long_one  # query plan
@@ -185,6 +187,7 @@ ferrofin-core::library_scan_versions an_adopted_alternate_takes_its_primarys_rat
 ferrofin-core::library_scan_versions an_adopted_group_repaired_at_boot_scans_quietly  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core::library_scan_versions every_split_version_of_a_primary_is_reunited  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core::virtual_seasons an_older_scans_season_with_no_folder_moves_to_jellyfins_id::*  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-extensions intro_skipper::tests::the_episodes_below_a_folder_are_reached_by_id  # query plan
 ferrofin-livetv manager::tests::a_restricted_guide_read_probes_the_programme_item_by_key  # query plan
 ferrofin-livetv manager::tests::a_series_fan_out_reads_its_channel_off_the_channel_index  # query plan
 ferrofin-livetv manager::tests::channel_list::a_restricted_lineup_read_probes_the_channel_item_by_key  # query plan

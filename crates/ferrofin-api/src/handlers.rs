@@ -3573,7 +3573,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    pass leaves it, TheTVDB's own Tvdb id first, else the series itself), \
                    remote_sources and provider_order \
                    (GetMetadataProvidersInternal: MetadataFetcherOrder, then IHasOrder, then \
-                   registration, the plugins' sources among them; the chosen result's provider \
+                   registration, the plugins' sources among them, asked by DynamicMetadataLookup: \
+                   ItemLookupInfo's name, year, ids, numbers, language and country, and \
+                   SeriesProviderIds; the chosen result's provider \
                    first, a stable OrderBy) and the artwork chain by FetcherPolicy::image_order \
                    (GetImageProvidersInternal's ImageFetcherOrder, GetNonLocalImageProviders' \
                    chosen provider first, every provider on an image FullRefresh or a first \
@@ -3639,7 +3641,12 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    supports_people in scan_item and library_manager.rs update_people, \
                    ferrofin-providers metadata_merge.rs supports_people in provider_manager.rs \
                    refresh_item, so an artist.nfo's or a playlist.xml's credits are read and \
-                   dropped (credits an earlier build stored for such a kind stay: gl-1955); \
+                   dropped (credits an earlier build stored for such a kind stay: gl-1955), and \
+                   people_repository.rs person_ids_to_store and store_person_ids set the \
+                   external ids the credits name on each person's own item \
+                   (SavePeopleMetadataAsync: an id that differs ignoring case, by \
+                   TrySetProviderId's rules, every credit in order, DateLastSaved with it), \
+                   whether or not the credits changed; \
                    and the NFO and XML savers write the credits LibraryManager.GetPeople(item) \
                    reads, none for such a kind (metadata_merge.rs stored_people from nfo_save.rs \
                    and container_xml.rs). A file item's own refresh (ScanTarget::Items; \
@@ -4579,7 +4586,8 @@ const PLUGINS_HEAD: &str = "HEAD is answered as GET is, where the [HttpGet]-only
 /// The plugins a `PluginsController` row cannot address that upstream lists.
 const PLUGINS_UNLISTED_ENTRIES: &str = "A plugin installed or updated since the boot, or one \
      that failed to load, is a 404, where upstream addresses its own Restart, Malfunctioned or \
-     NotSupported entry. Fix path: gl-729.";
+     NotSupported entry (a WASM file built for a plugin contract version this build does not \
+     speak is addressed, as NotSupported). Fix path: gl-729.";
 
 /// What the two configuration rows answer for a plugin disabled before the boot.
 const PLUGINS_CONFIGURATION_DISABLED_AT_BOOT: &str = "A plugin disabled before the boot \
@@ -4834,7 +4842,8 @@ macro_rules! similar_items_path {
          are set, Random order, ExcludeArtistIds for the music kinds, and for a movie-like \
          programme EnableGroupByMetadataKey, so item_repository.rs grouped_by_metadata_key \
          reads 4 more); remote_results (the \
-         reference cache at {cache}/{provider}-similar-{type}/{id:N}.json, batches of 20, the \
+         reference cache at {cache}/{provider}-similar-{type}/{id:N}.json, a character of a \
+         plugin's provider name that no folder can have a space; batches of 20, the \
          500-reference cap, the cache write) and resolve_remote_references (the best \
          reference per provider id, one user-scoped query of the seed's kind, the highest \
          score per presentation key); the stable score sort, then Take; no \
@@ -4915,7 +4924,38 @@ const SIMILAR_ITEMS_DIVERGENCES: &[&str] = &[
      provider answers nothing; the oversample saturates here. Jellyfin bug not ported.",
     "A malformed id in excludeArtistIds is a 400; upstream's \
      CommaDelimitedCollectionModelBinder drops it. Fix path: gl-884.",
+    "A WASM plugin's titles are waited for 2 seconds, and not at all while the plugin works on \
+     another item's: a later answer shows at the next view, where upstream waits for every \
+     provider. Its first 100 are taken, where upstream takes 500, without one whose provider or \
+     id is empty or over 512 bytes. An answer that names nothing is held for a day and a \
+     failed lookup for 10 minutes, where upstream asks again at every view. Kept: a plugin may \
+     take 30 seconds for an answer. A disabled plugin's are \
+     dropped at once, cached ones too, upstream's at the restart (fix path: gl-729).",
 ];
+
+/// Where a WASM plugin that finds subtitles differs from an `ISubtitleProvider`.
+const WASM_SUBTITLES: &str = "A WASM plugin's results are the first 50, without one whose id is \
+     empty or over 512 bytes or whose format is none of NamingOptions.SubtitleFileExtensions; a \
+     download in another format, or over FERROFIN_WASM_WRITE_CONTENT_MB, fails. Upstream lists \
+     and serves all that an ISubtitleProvider gives, and refuses the format when the subtitle \
+     is saved. Kept: jellyfin-web writes the format into its page unescaped, and GET \
+     /Providers/Subtitles/Subtitles/{subtitleId} serves the file as its type.";
+
+/// Where the LRC parser of every route that reads lyrics differs from upstream's.
+const LRC_TEXT_LIMIT: &str = "LRC lyrics whose lines, each counted once per start time, hold more \
+     than 30 MB of text are read as plain text, and a search leaves out what one source finds past \
+     that; upstream repeats a line for every start time it \
+     has, so 2 MB of lyrics can become a 100 GB response. Kept: a crafted file would take all \
+     the server's memory.";
+
+/// Where a WASM plugin that finds lyrics differs from an `ILyricProvider`.
+const WASM_LYRICS: &str = "A WASM plugin's results are the first 50, sent with no more text \
+     between them than one lyrics file may (FERROFIN_WASM_WRITE_CONTENT_MB), without one whose \
+     id is empty or over 512 bytes or whose format is not lrc, elrc or txt; a download over \
+     that size or in another format fails. Upstream lists and saves all that its parsers read, \
+     and they go by what follows the format's last dot. Kept: the format is part of the \
+     path the lyrics are saved to. A disabled plugin's lyrics are dropped at once, upstream's at \
+     the restart. Fix path: gl-729.";
 
 /// How a movie or trailer seed's score pass differs from upstream's, for the
 /// similar-items rows and the recommendations row (whose baselines all take it).
@@ -4978,9 +5018,6 @@ macro_rules! remote_image_provider_divergences {
              listed and asked TheMovieDb first when no image order is saved; Jellyfin registers \
              plugin assemblies first, so with the Fanart plugin it lists Fanart first (seen on \
              12.4 with Fanart 15). Fix path: gl-2001.",
-            "A WASM plugin's remote-images candidates are neither listed nor asked (they serve \
-             the refresh's automatic pick only), where upstream lists and asks every installed \
-             plugin's IRemoteImageProvider. Fix path: gl-1992.",
             "A nil itemId is a 404; upstream's GetItemById(Guid.Empty) throws, a 400. Fix path: \
              gl-1695.",
             $($own),*
@@ -4994,6 +5031,10 @@ const REMOTE_IMAGE_PROVIDERS_DIVERGENCES: &[&str] = remote_image_provider_diverg
 /// What `GET /Items/{itemId}/RemoteImages` does unlike upstream: which
 /// providers are offered, then the providers' candidates.
 const REMOTE_IMAGES_DIVERGENCES: &[&str] = remote_image_provider_divergences!(
+    "A WASM plugin is asked for its images only when an administrator lists them: it answers \
+     for no user, so what it says is not held to what the caller may see. Everyone sees its \
+     name among the providers. Upstream asks every installed plugin for any signed-in user. A \
+     plugin with no answer within its call limit lists nothing that time; upstream waits.",
     "TheMovieDb's image providers read a Tmdb id with a sign or surrounding whitespace, one of \
      0 or less and one past the 32-bit range as an id; v12.4's TryParseTmdbId takes digits \
      only, within an int and above 0. Anything else is no id there, so a movie goes on to its \
@@ -5377,7 +5418,7 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
         ferrofin: similar_items_path!(),
-        date: "2026-11-26",
+        date: "2026-12-31",
         divergences: SIMILAR_ITEMS_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -5387,7 +5428,7 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
         ferrofin: similar_items_path!(),
-        date: "2026-11-26",
+        date: "2026-12-31",
         divergences: SIMILAR_ITEMS_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -5397,7 +5438,7 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
         ferrofin: similar_items_path!(),
-        date: "2026-11-26",
+        date: "2026-12-31",
         divergences: SIMILAR_ITEMS_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -5407,7 +5448,7 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
         ferrofin: similar_items_path!(),
-        date: "2026-11-26",
+        date: "2026-12-31",
         divergences: SIMILAR_ITEMS_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -5425,7 +5466,9 @@ pub const VERIFIED: &[Verified] = &[
                    items_query_options, search_provider_candidates and ProviderSearch \
                    (the search providers' candidates, the rows the user may not see left out \
                    by filter_visible_items_standalone, ranked by score then SortName and \
-                   paged in memory; with none, TranslateQuery's own searchTerm predicate; \
+                   paged in memory; with none, TranslateQuery's own searchTerm predicate, \
+                   held by search_only_virtual to the virtual rows, all it can still find, \
+                   when the providers matched no other; \
                    ferrofin-core search_manager.rs get_search_results → \
                    item_repository.rs search_provider_candidates, translate_query.rs \
                    build_search_provider_query: SqlSearchProvider.SearchAsync), \
@@ -5496,7 +5539,7 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
         ferrofin: similar_items_path!(),
-        date: "2026-11-26",
+        date: "2026-12-31",
         divergences: SIMILAR_ITEMS_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -5542,7 +5585,7 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
         ferrofin: similar_items_path!(),
-        date: "2026-11-26",
+        date: "2026-12-31",
         divergences: SIMILAR_ITEMS_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -5696,11 +5739,11 @@ pub const VERIFIED: &[Verified] = &[
                ferrofin-core session_manager.rs get_session_summaries) → ferrofin-core \
                item_repository.rs get_items → translate_query.rs (push_resumable_predicate, \
                push_order_expression DatePlayed); the rows read from the user's in-progress \
-               items (in_progress_leaves_user) or, when a series or a season can match, from \
-               push_resume_candidates (rows tied on DatePlayed and SortName then ordered by \
-               RESUME_CANDIDATE_TIES, where ApplyOrder adds no further key), the predicate \
-               still applied to each row",
-        date: "2026-12-17",
+               items (push_resume_leaves) or, when a series or a season can match, from \
+               push_resume_candidates, the predicate still applied to each row; rows tied on DatePlayed \
+               and SortName, where ApplyOrder adds no further key, then ordered by \
+               RESUME_CANDIDATE_TIES, unless the request names media types and not Unknown",
+        date: "2026-12-27",
         divergences: RESUME_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -6382,6 +6425,7 @@ pub const VERIFIED: &[Verified] = &[
                LrcLyricParser then TxtLyricParser)",
         date: "2026-11-11",
         divergences: &[
+            LRC_TEXT_LIMIT,
             "A Lyric stream whose file cannot be read (removed outside the server before the next \
          refresh, or unreadable) is skipped and the next stream read; upstream's \
          File.ReadAllTextAsync throws on the first such stream, a plain-text 404 when the \
@@ -6405,6 +6449,7 @@ pub const VERIFIED: &[Verified] = &[
                with save_extension, try_save_to_files)",
         date: "2026-11-11",
         divergences: &[
+            LRC_TEXT_LIMIT,
             "An upload with no Content-Length (a chunked body) is read and saved; upstream \
          tests Request.ContentLength and answers every chunked upload 400 \"No lyrics \
          uploaded\". Jellyfin bug not ported.",
@@ -6437,9 +6482,13 @@ pub const VERIFIED: &[Verified] = &[
         upstream_method: "SearchRemoteLyrics",
         ferrofin: "handlers/lyrics.rs search_remote_lyrics (require_item: GetItemById's 400 \
                for a nil id) → ferrofin-core lyric_manager.rs search_lyrics \
-               (search_request_for, search_request, search_provider)",
-        date: "2026-11-11",
-        divergences: &[],
+               (search_request_for; request_for adds the item's ProviderIds, which upstream \
+               leaves empty and LrcLib does not read; search_request, search_provider, \
+               enabled_providers) → \
+               ferrofin-providers lrclib.rs and ferrofin-wasm media_sources.rs search (a WASM \
+               plugin's ILyricProvider, behind LrcLib)",
+        date: "2026-12-31",
+        divergences: &[WASM_LYRICS, LRC_TEXT_LIMIT],
         refs: &[],
     },
     Verified {
@@ -6452,10 +6501,11 @@ pub const VERIFIED: &[Verified] = &[
                a nil id; the download and queue_high_priority_refresh on handlers.rs \
                run_detached's task, so they finish for a client that hangs up, as \
                DownloadLyricsAsync gets CancellationToken.None) → ferrofin-core \
-               lyric_manager.rs download_lyrics (fetch_remote, save_targets, \
-               try_save_to_files)",
-        date: "2026-11-11",
-        divergences: &[],
+               lyric_manager.rs download_lyrics (fetch_remote, GetProvider and \
+               Split('_', 2), from LrcLib or a WASM plugin's ILyricProvider, ferrofin-wasm \
+               media_sources.rs get_lyrics; save_targets, try_save_to_files)",
+        date: "2026-12-31",
+        divergences: &[WASM_LYRICS, LRC_TEXT_LIMIT],
         refs: &[],
     },
     Verified {
@@ -6465,9 +6515,11 @@ pub const VERIFIED: &[Verified] = &[
         upstream_method: "GetRemoteLyrics",
         ferrofin: "handlers/lyrics.rs get_remote_lyrics (RequiredRouteString lyricId: \
                ConvertEmptyStringToNull, then [Required]) → ferrofin-core lyric_manager.rs \
-               get_remote_lyrics (fetch_remote, parse_by_format)",
-        date: "2026-10-30",
-        divergences: &[],
+               get_remote_lyrics (fetch_remote, GetProvider and Split('_', 2), from LrcLib or \
+               a WASM plugin's ILyricProvider, ferrofin-wasm media_sources.rs get_lyrics; \
+               parse_by_format)",
+        date: "2026-12-31",
+        divergences: &[WASM_LYRICS, LRC_TEXT_LIMIT],
         refs: &[],
     },
     Verified {
@@ -9419,6 +9471,8 @@ pub const VERIFIED: &[Verified] = &[
                contributing none; Normalize's MD5 provider-name prefix on each id; \
                isPerfectMatch's hash-match filter applied to every provider's results, \
                where upstream leaves it to the provider, as the plugin's MatchFilter does) → \
+               ferrofin-wasm media_sources.rs search (a WASM plugin's ISubtitleProvider, \
+               behind OpenSubtitles) and \
                ferrofin-providers opensubtitles.rs search (the OpenSubtitles plugin's Search, \
                jellyfin-plugin-opensubtitles master @ 3e1ea64: [] at \
                once after OpenSubtitles answered 426 (_backoff.UpgradeRequired); \
@@ -9453,7 +9507,7 @@ pub const VERIFIED: &[Verified] = &[
                ratelimit-reset, else 1, 2, 4 … s by the 429s in a row, at most 15 minutes; at \
                most 3 tries on a 429 or a 502, POSTs included, a 502's after 500 ms × the try; \
                a 426 latched until restart and logged once at error)",
-        date: "2026-12-17",
+        date: "2026-12-31",
         divergences: &[
             "With an OpenSubtitles API key and no account, a manual search still searches; \
          the plugin's Login throws without an account, so it finds nothing. Fix path: gl-808 \
@@ -9461,6 +9515,7 @@ pub const VERIFIED: &[Verified] = &[
             LEGACY_LANGUAGE_CODES_DIVERGENCE,
             OPENSUBTITLES_MARKED_ACCOUNT,
             OPENSUBTITLES_CHECK_CLEARS_MARK,
+            WASM_SUBTITLES,
         ],
         refs: &["access-filtering"],
     },
@@ -9497,6 +9552,8 @@ pub const VERIFIED: &[Verified] = &[
                item id, the error message as ShortOverview) → handlers.rs \
                queue_high_priority_refresh (QueueRefresh at RefreshPriority.High, whose \
                probe records the new file as a stream) → \
+               ferrofin-wasm media_sources.rs get_subtitles (a WASM plugin's \
+               ISubtitleProvider) or \
                ferrofin-providers opensubtitles.rs get_subtitles and download_link (the \
                OpenSubtitles plugin's GetSubtitles and GetSubtitlesInternal, \
                jellyfin-plugin-opensubtitles master @ 3e1ea64: a blank id's ArgumentException, \
@@ -9536,7 +9593,7 @@ pub const VERIFIED: &[Verified] = &[
                ratelimit-reset, else 1, 2, 4 … s by the 429s in a row, at most 15 minutes; at \
                most 3 tries on a 429 or a 502, POSTs included, a 502's after 500 ms × the try; \
                a 426 latched until restart and logged once at error)",
-        date: "2026-12-18",
+        date: "2026-12-31",
         divergences: &[
             MALFORMED_ACTIVITY_TEMPLATE,
             "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
@@ -9570,6 +9627,7 @@ pub const VERIFIED: &[Verified] = &[
             "A whitespace-only subtitleId is taken (a logged failed download and a 204, or a \
          404 for a missing or hidden item); upstream's model validation answers 400 before \
          the action runs. Fix path: gl-1061.",
+            WASM_SUBTITLES,
         ],
         refs: &["access-filtering"],
     },
@@ -9586,7 +9644,8 @@ pub const VERIFIED: &[Verified] = &[
                restart; SubtitleManager.\
                GetRemoteSubtitles and GetProvider: Split('_', 2), the first provider whose MD5 \
                name id equals the prefix, ordinally, handed the rest of the id, or the whole id \
-               when it holds no _) → ferrofin-providers opensubtitles.rs get_subtitles and \
+               when it holds no _) → ferrofin-wasm media_sources.rs get_subtitles (a WASM \
+               plugin's ISubtitleProvider) or ferrofin-providers opensubtitles.rs get_subtitles and \
                download_link (the \
                OpenSubtitles plugin's GetSubtitles and GetSubtitlesInternal, \
                jellyfin-plugin-opensubtitles master @ 3e1ea64: a blank id's ArgumentException, \
@@ -9629,7 +9688,7 @@ pub const VERIFIED: &[Verified] = &[
                MimeTypes.GetMimeType(\"file.\" + result.Format)): ferrofin-model \
                mime_types::get_mime_type, application/octet-stream for a format the table \
                does not name; the body whole, no Range, no Content-Disposition)",
-        date: "2026-12-18",
+        date: "2026-12-31",
         divergences: &[
             "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
          reply, so its 406 branch never runs: a spent quota fails as a generic Invalid \
@@ -9658,6 +9717,7 @@ pub const VERIFIED: &[Verified] = &[
             OPENSUBTITLES_UPDATE_FERROFIN,
             "An id naming no provider is a 400; upstream's GetProvider (First) throws \
          InvalidOperationException, a 500. Jellyfin bug not ported.",
+            WASM_SUBTITLES,
         ],
         refs: &[],
     },
@@ -10307,12 +10367,14 @@ pub const VERIFIED: &[Verified] = &[
                fetchers and the readers in GetMetadataProvidersInternal's and \
                GetImageProvidersInternal's order over new LibraryOptions(): the server-wide \
                MetadataOptions order, IHasOrder, registration; fetched_image_types in the image \
-               fetchers' order, the extractors last; the similarity providers \
-               remote first, only the local ones ticked) → ferrofin-model configuration.rs \
+               fetchers' order, a plugin's declared types at its place, the extractors last; the \
+               similarity providers \
+               remote first, only the local ones ticked; a WASM plugin that finds subtitles, \
+               lyrics or similar titles behind the built-in source of them) → ferrofin-model configuration.rs \
                default_image_options (TypeOptions.DefaultImageOptions). The image fetchers \
                and image types of a movie, a box set, a music video, an artist and an album \
                compared live on 12.4 with Fanart 15.0.0.0 installed",
-        date: "2026-12-24",
+        date: "2026-12-31",
         divergences: &[
             "TheTVDB (series, seasons and episodes), fanart.tv (movies, box sets, music videos, \
              series, seasons, artists and albums), Open Subtitles, LrcLib Lyrics and Intro \
@@ -10328,10 +10390,11 @@ pub const VERIFIED: &[Verified] = &[
              listed TheMovieDb first, and the season's SupportedImageTypes in that order; \
              Jellyfin registers plugin assemblies first, so with the Fanart plugin it lists \
              Fanart first (seen on 12.4 with Fanart 15). Fix path: gl-2001.",
-            "A WASM plugin's metadata source is listed as an image fetcher of its types too, \
-             and adds nothing to SupportedImageTypes: its interface names no image types. Fix \
-             path: gl-1992.",
-            "A disabled plugin's subtitle, media segment and metadata providers are dropped at \
+            "A WASM plugin built for plugin interface 0.5.0 cannot name the image types it \
+             supplies, so it is listed as an image fetcher of posters and backdrops even when \
+             it supplies none. One built for 0.6.0 names them and is listed as upstream lists \
+             a plugin.",
+            "A disabled plugin's subtitle, lyrics, similarity, media segment and metadata providers are dropped at \
              once, upstream's at the restart. Fix path: gl-729.",
             "HEAD is answered as GET is, where the [HttpGet]-only action answers 405. Fix \
              path: gl-1840.",
@@ -10374,8 +10437,9 @@ pub const VERIFIED: &[Verified] = &[
                default order; the server's language and country for blank ones; each \
                provider's results stamped with its name and merged by a shared provider id, \
                ImageUrl filled; a failing provider logged and skipped. The providers run \
-               together and merge in provider order, which gives the C# loop's list) → \
-               MusicBrainzAlbumSearchProvider \
+               together and merge in provider order, which gives the C# loop's list. A WASM \
+               plugin's Identify search is one of them, as an IRemoteSearchProvider plugin \
+               is in Jellyfin) → MusicBrainzAlbumSearchProvider \
                (MusicBrainzAlbumProvider.GetSearchResults: album_id_or_song_id and \
                album_artist_mbid are AlbumInfoExtensions' GetReleaseId, GetReleaseGroupId and \
                GetMusicBrainzArtistId, each id through IsValidProviderId; or_failed fails the \
@@ -10389,6 +10453,9 @@ pub const VERIFIED: &[Verified] = &[
                AudioDbSearchProvider (AudioDbAlbumProvider: no results)",
         date: "2026-11-14",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "The search by album and artist name drops the stray `c` the C# appends after the \
          artist phrase (`artist:\"…\"c`), a typo that adds a bare term to the lucene query.",
             "A body with no SearchInfo is searched as an empty lookup (200); upstream \
@@ -10427,6 +10494,9 @@ pub const VERIFIED: &[Verified] = &[
                NumberStyles.Integer)",
         date: "2026-11-26",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "TheAudioDB's answer to a MusicBrainz id is kept only when it is a success that \
          parses as an artist answer and the id is only ASCII letters, digits and hyphens, \
          and a kept file that does not parse is asked for again; upstream keeps any success, \
@@ -10463,6 +10533,9 @@ pub const VERIFIED: &[Verified] = &[
                N/A, and the lookup's IndexNumber and ParentIndexNumber)",
         date: "2026-11-15",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "A TMDb id with surrounding whitespace or a leading sign (` 603 `, `+603`) pins \
          the title, where v12.4's TryParseTmdbId (NumberStyles.None) reads it as no id and \
          goes on to the IMDb and TVDB ids and the name search; and a padded IMDb or TVDB id \
@@ -10489,11 +10562,14 @@ pub const VERIFIED: &[Verified] = &[
                [Authorize]; JsonBody for the [Required] body, TrailerInfo adding nothing to \
                ItemLookupInfo; to_request) → ferrofin-providers provider_manager.rs \
                remote_search (as for MusicAlbum: ProviderManager.GetRemoteSearchResults) → \
-               OmdbSearchProvider::for_trailers, the one trailer provider (OmdbItemProvider's \
+               OmdbSearchProvider::for_trailers, the one built-in trailer provider (OmdbItemProvider's \
                IRemoteMetadataProvider<Trailer, TrailerInfo>, Order 2: GetSearchResultsInternal's \
                `_ => \"movie\"` arm, so type=movie, the search otherwise as Movie's OMDb one)",
         date: "2026-11-14",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "A padded IMDb id is trimmed before OMDb's i=; v12.4 sends it as typed. Fix \
          path: gl-1774.",
             "A body with no SearchInfo is searched as an empty lookup (200); upstream \
@@ -10510,10 +10586,13 @@ pub const VERIFIED: &[Verified] = &[
                controller's [Authorize]; JsonBody for the [Required] body; to_request carries \
                MusicVideoInfo's Artists) → ferrofin-providers provider_manager.rs \
                remote_search (as for MusicAlbum: ProviderManager.GetRemoteSearchResults), where \
-               no registered provider supports MusicVideo, so the answer is []: v12.4 has no \
-               IRemoteSearchProvider<MusicVideoInfo>",
+               no built-in provider supports MusicVideo, so without a plugin the answer is []: \
+               v12.4 has no IRemoteSearchProvider<MusicVideoInfo>",
         date: "2026-11-14",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "A body with no SearchInfo is searched as an empty lookup (200); upstream \
          dereferences the null SearchInfo and answers 500.",
         ],
@@ -10544,6 +10623,9 @@ pub const VERIFIED: &[Verified] = &[
                results ranked as FindSeriesInternal ranks them and kept within a year of Year)",
         date: "2026-11-15",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "TheTVDB's results are listed too (SearchProviderName TheTVDB, ProviderIds.Tvdb): \
          Ferrofin compiles its remote providers in (CLAUDE.md, Current scope), where stock \
          v12.4 lists TheTVDB only with jellyfin-plugin-tvdb installed.",
@@ -10589,7 +10671,8 @@ pub const VERIFIED: &[Verified] = &[
                ordered_image_sources, GetRemoteImageProviders through \
                GetImageProvidersInternal: image_sources_for's Supports per kind in \
                registration order (a season's fanart.tv and TheMovieDb tie excepted, see the \
-               divergences), then the library's TypeOptions ImageFetcherOrder, else the \
+               divergences), an enabled WASM plugin that supplies images of the kind among \
+               them, Order 50, then the library's TypeOptions ImageFetcherOrder, else the \
                server's, matched exactly, \
                then library_options.rs default_image_order's IHasOrder, a stable sort; \
                providerName matched OrdinalIgnoreCase; type matched against \
@@ -10600,7 +10683,9 @@ pub const VERIFIED: &[Verified] = &[
                its language filter unless includeAllLanguages (no language, the preferred \
                one, or en, when the preferred language is not blank) and ferrofin-model \
                extensions.rs order_by_language_descending, OrderByLanguageDescending) → \
-               images_from, each provider's GetImages: tmdb_images through tmdb.rs \
+               listed_images, each provider's GetImages, a failed plugin logged and listing \
+               nothing, as upstream's GetImages does: a WASM plugin's remote-images, else \
+               images_from: tmdb_images through tmdb.rs \
                all_images, season_images, episode_images, collection_images and \
                person_images (TmdbMovieImageProvider, Order 0, a Tmdb id else an Imdb id \
                through /find; TmdbSeriesImageProvider, 2, a Tmdb id alone; \
@@ -10642,7 +10727,7 @@ pub const VERIFIED: &[Verified] = &[
                StudiosImageProvider through studios.rs, GetComparableName against the \
                repository's thumbs.txt, kept a day). Compared at the pinned v12.4 tag, and \
                live on 12.4 with Fanart 15.0.0.0 installed",
-        date: "2026-12-24",
+        date: "2026-12-31",
         divergences: REMOTE_IMAGES_DIVERGENCES,
         refs: &[],
     },
@@ -10657,9 +10742,9 @@ pub const VERIFIED: &[Verified] = &[
                (ProviderManager.GetRemoteImageProviderInfo: GetRemoteImageProviders(item, \
                true) in ordered_image_sources' order, each provider's Name and \
                GetSupportedImages, RemoteImageSource::supported_images, each list verbatim \
-               from the C# provider). Compared at the pinned v12.4 tag, and live on 12.4 \
+               from the C# provider, and a WASM plugin's declared types). Compared at the pinned v12.4 tag, and live on 12.4 \
                with Fanart 15.0.0.0 installed",
-        date: "2026-12-24",
+        date: "2026-12-31",
         divergences: REMOTE_IMAGE_PROVIDERS_DIVERGENCES,
         refs: &[],
     },
@@ -10680,6 +10765,9 @@ pub const VERIFIED: &[Verified] = &[
                each row's Name, poster and Tmdb id, with no Overview)",
         date: "2026-11-14",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "A TMDb id with surrounding whitespace or a leading `+` (` 119 `, `+119`) pins \
          the collection, and one past the 32-bit range answers nothing; v12.4's \
          TryParseTmdbId (NumberStyles.None into an int) reads both as no id and searches by \
@@ -10726,12 +10814,15 @@ pub const VERIFIED: &[Verified] = &[
         ferrofin: "handlers/item_lookup.rs book_remote_search (RequireAuth, the controller's \
                [Authorize]; JsonBody for the [Required] body; to_request carries BookInfo's \
                SeriesName) → ferrofin-providers provider_manager.rs remote_search (as for \
-               MusicAlbum: ProviderManager.GetRemoteSearchResults), where no registered \
-               provider supports Book, so the answer is []: v12.4's book providers \
+               MusicAlbum: ProviderManager.GetRemoteSearchResults), where no built-in \
+               provider supports Book, so without a plugin the answer is []: v12.4's book providers \
                (MediaBrowser.Providers/Books) are local readers, with no \
                IRemoteSearchProvider<BookInfo>",
         date: "2026-11-14",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "A body with no SearchInfo is searched as an empty lookup (200); upstream \
          dereferences the null SearchInfo and answers 500.",
         ],
@@ -10970,19 +11061,25 @@ pub const VERIFIED: &[Verified] = &[
              rest as for a plugin outside the server's directory, ConfigurationFileName, \
              BasePlugin<T>'s and the in-tree providers' overrides such as \
              Jellyfin.Plugin.Tmdb.xml, HasImage, a WASM plugin's stored repository image, and \
-             Status: Restart while restart_required, RestartRequired, else Active or Disabled)"
+             Status: Restart while restart_required, RestartRequired, else saved_status, \
+             Manifest.Status: Disabled, NotSupported for a WASM file built for a plugin contract \
+             version this build does not speak, or Active)"
         ),
-        date: "2026-12-12",
+        date: "2026-12-30",
         divergences: &[
-            "Status is Active, Disabled, or Restart after an enable that turned the plugin on \
-             since the boot, and only the plugins loaded at the boot are listed. Upstream also \
+            "Status is Active, Disabled, NotSupported for a WASM file built for another plugin \
+             contract version, or Restart after an enable that turned the plugin on since the \
+             boot, and only the plugins found at the boot are listed. Upstream also \
              lists a plugin installed or updated since the boot as an entry of its own reported \
-             Restart (RestartRequired), a plugin that failed to load as Malfunctioned or \
-             NotSupported and a replaced version as Superseded, and reports Restart after every \
-             toggle (ProcessAlternative), a disable included. It also persists \
+             Restart (RestartRequired), a plugin that failed to load for any other reason as \
+             Malfunctioned or NotSupported and a replaced version as Superseded, and reports \
+             Restart after every toggle (ProcessAlternative), a disable included. It also persists \
              Malfunctioned and NotSupported, so a plugin that failed once stays unloaded until \
              it is enabled again, where Ferrofin tries the file at every boot and lists it \
              Active once it loads. Fix path: gl-729.",
+            "A NotSupported WASM file is listed under its file name and as version 0.0.0.0, with \
+             the reason as its description, where upstream reads the plugin's meta.json: a \
+             component's name and version are inside code that is never started.",
             "The in-tree providers report HasImage false, where the ImageResourceName of their \
              IHasEmbeddedImage makes it true upstream. Fix path: gl-487.",
             "The compiled-in plugins that are repository plugins on Jellyfin (Intro Skipper, \
@@ -11016,7 +11113,8 @@ pub const VERIFIED: &[Verified] = &[
             "; pluginId through DotnetGuid, Guid.Parse's spellings) → ferrofin-core \
              plugin_manager.rs get_plugin_configuration (GetPlugin(pluginId) and its \
              IHasPluginConfiguration test: the registered plugin, a 404 when there is none or \
-             it was uninstalled since the boot; the stored {config}/plugins/{id}/config.json \
+             it was uninstalled since the boot, or when it has no Instance, a NotSupported WASM \
+             file (find_instance); the stored {config}/plugins/{id}/config.json \
              overlaid on the plugin's default document by merge_config at every depth outside \
              a list, a nested default of {} taken as stored, as LoadConfiguration's typed read \
              keeps a member the file lacks at its default, else the default document; for a \
@@ -11024,7 +11122,7 @@ pub const VERIFIED: &[Verified] = &[
              round_stored_fractions) → without_nulls (JsonDefaults' WhenWritingNull leaves out \
              a null property at every depth and keeps array elements) as application/json"
         ),
-        date: "2026-12-18",
+        date: "2026-12-30",
         divergences: &[
             "A fraction stored in a compiled-in plugin's int setting (an integer default), \
              which v1.6.0 and v1.6.1 saved (Intro Skipper's page steps its offsets by 0.5) and a \
@@ -11053,7 +11151,8 @@ pub const VERIFIED: &[Verified] = &[
              whatever its Content-Type, as Request.Body, up to Kestrel's default \
              MaxRequestBodySize of 30,000,000 bytes (upload_body_limit; past it a 413), which \
              upstream never lowers here) \
-             → ferrofin-core plugin_manager.rs set_plugin_configuration (the same 404; a JSON \
+             → ferrofin-core plugin_manager.rs set_plugin_configuration (the same 404, and one for \
+             a plugin with no Instance, a NotSupported WASM file; a JSON \
              null is the action's null-configuration no-op, still a 204; an object goes to \
              project_config, which binds it onto the plugin's default document as \
              JsonSerializer.DeserializeAsync(Request.Body, ConfigurationType, \
@@ -11074,7 +11173,7 @@ pub const VERIFIED: &[Verified] = &[
              config.json written whole (UpdateConfiguration's SaveConfiguration) → \
              PLUGIN_CONFIGURATION_CHANGED announced (ConfigurationChanged) → 204"
         ),
-        date: "2026-12-17",
+        date: "2026-12-30",
         divergences: &[
             "A body that does not bind (not JSON, empty, an array or a scalar, a member of \
              the wrong kind, or a fraction for an int) is a 400. Upstream's JsonException \
@@ -11129,10 +11228,13 @@ pub const VERIFIED: &[Verified] = &[
              save; restart_required set when it turned the plugin on, ProcessAlternative's \
              memory-only RestartRequired; a 404 for a plugin uninstalled since the boot) → 204"
         ),
-        date: "2026-12-12",
+        date: "2026-12-30",
         divergences: &[
             PLUGINS_TOGGLE_AT_ONCE,
             PLUGINS_TOGGLE_IN_TREE,
+            "A NotSupported plugin that is enabled already stays NotSupported. Upstream writes \
+             Active to its manifest and reports Restart, until the next boot finds it \
+             NotSupported again: a restart that changes nothing.",
             PLUGINS_UNLISTED_ENTRIES,
         ],
         refs: &[],
@@ -11152,7 +11254,7 @@ pub const VERIFIED: &[Verified] = &[
              save; restart_required cleared; a 404 for a plugin uninstalled since the boot) → \
              204"
         ),
-        date: "2026-12-12",
+        date: "2026-12-30",
         divergences: &[
             PLUGINS_TOGGLE_AT_ONCE,
             PLUGINS_TOGGLE_IN_TREE,
@@ -11185,12 +11287,13 @@ pub const VERIFIED: &[Verified] = &[
              provider, is logged at warn and answered 204, the \"Attempt to delete non \
              removable plugin\" return; no plugin is a 404)"
         ),
-        date: "2026-12-24",
+        date: "2026-12-30",
         divergences: &[
             PLUGINS_UNINSTALL_COMPILED_IN,
             "With an update staged since the boot, the running version and the staged one are \
              removed together; upstream removes the entry with no Instance, the staged one, \
-             first and keeps the running version. A plugin whose file failed to load is removed \
+             first and keeps the running version. A plugin whose file failed to load, other than one \
+             listed as NotSupported, is removed \
              when that file is the {id}.wasm an install staged and is a 404 under any other \
              name, where upstream removes its Malfunctioned or NotSupported entry. Fix path: \
              gl-729.",
@@ -11218,15 +11321,16 @@ pub const VERIFIED: &[Verified] = &[
              → remove_plugin, as on DELETE /Plugins/{pluginId} \
              (InstallationManager.UninstallPlugin)"
         ),
-        date: "2026-12-24",
+        date: "2026-12-30",
         divergences: &[
             PLUGINS_UNINSTALL_COMPILED_IN,
             "A WASM plugin installed since the boot is removed whatever version is sent, one \
              that is no Version included, where upstream matches its staged entry's own \
              version. With an update staged since the boot, the running version's number \
              removes the staged one too, where upstream removes only the running entry, and the \
-             staged update's own number is a 404, where upstream removes that entry. A plugin \
-             whose file failed to load is removed by any version when that file is the \
+             staged update's own number is a 404, where upstream removes that entry. A \
+             NotSupported WASM file is removed as version 0.0.0.0, the one it is listed with. \
+             Another plugin whose file failed to load is removed by any version when that file is the \
              {id}.wasm an install staged and is a 404 under any other name, where upstream \
              removes its Malfunctioned or NotSupported entry. Fix path: gl-729.",
             PLUGINS_UNINSTALL_CONFIGURATION,
@@ -11285,11 +11389,11 @@ pub const VERIFIED: &[Verified] = &[
              the registered plugin, a 404 when there is none or it was uninstalled since the \
              boot) → ferrofin-model plugins.rs PluginManifest::manifestless, the camelCase \
              PluginManifest (guid for Id) of the record CreatePluginInstance makes for an \
-             in-tree provider: guid, name, version and status (Manifest.Status, Active or \
-             Disabled, never Restart), the strings empty, timestamp DateTime.MinValue, \
-             autoUpdate true, no imagePath and an empty assemblies list"
+             in-tree provider: guid, name, version and status (saved_status, Manifest.Status: \
+             Active, Disabled or NotSupported, never Restart), the strings empty, timestamp \
+             DateTime.MinValue, autoUpdate true, no imagePath and an empty assemblies list"
         ),
-        date: "2026-11-27",
+        date: "2026-12-30",
         divergences: &[
             "A WASM plugin and a compiled-in extension answer that record too. Upstream answers \
              a repository plugin's meta.json as PopulateManifest writes it, the package's \
@@ -11298,8 +11402,9 @@ pub const VERIFIED: &[Verified] = &[
              LoadManifest makes (autoUpdate false, targetAbi the server's version) with the \
              instance's description. Fix path: gl-2023.",
             "A plugin installed since the boot, or one that failed to load, is a 404, where \
-             upstream answers the manifest of its staged, Malfunctioned or NotSupported entry \
-             (a plugin with an update staged answers the running version's here, as upstream \
+             upstream answers the manifest of its staged, Malfunctioned or NotSupported entry; a \
+             WASM file built for another plugin contract version answers, as NotSupported (a \
+             plugin with an update staged answers the running version's here, as upstream \
              prefers the entry with an Instance). Fix path: gl-729.",
         ],
         refs: &[],

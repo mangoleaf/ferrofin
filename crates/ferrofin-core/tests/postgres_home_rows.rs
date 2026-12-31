@@ -555,7 +555,11 @@ async fn searches(db: &Database) -> Vec<(&'static str, Vec<Uuid>, Vec<Uuid>)> {
             .expect("items");
         found.push((
             term,
-            candidates.iter().map(|found| found.item_id).collect(),
+            candidates
+                .results
+                .iter()
+                .map(|found| found.item_id)
+                .collect(),
             browsed
                 .iter()
                 .map(|item| Uuid::parse_str(&item.id).expect("an id"))

@@ -6,7 +6,7 @@ use rstest::rstest;
 
 use super::*;
 use crate::export::{
-    DOCKER, EXPORTED_DATABASE, ExportSummary, SourceDirs, export_data_dir,
+    EXPORTED_DATABASE, ExportSummary, Layout, SourceDirs, export_data_dir,
     export_postgres_data_dir, refuse_unsafe, refuse_unsafe_postgres,
 };
 
@@ -94,12 +94,13 @@ async fn it_is_the_export_of_the_same_rows_in_a_file(#[case] generation: Option<
     let database = dirs.program_data.join("ferrofin.db");
     std::fs::copy(&source, &database).expect("copy");
     let (from_file, from_postgres) = (dir.path().join("file"), dir.path().join("postgres"));
-    refuse_unsafe(&dirs, &DOCKER, &database, &from_file)
+    refuse_unsafe(&dirs, &Layout::docker(), &database, &from_file)
         .await
         .expect("nothing against it");
-    let file: ExportSummary = export_data_dir(&dirs, &DOCKER, &database, &from_file, BUILD)
-        .await
-        .expect("export the file");
+    let file: ExportSummary =
+        export_data_dir(&dirs, &Layout::docker(), &database, &from_file, BUILD)
+            .await
+            .expect("export the file");
 
     // The file is still there, and another database's by now.
     alter(
@@ -111,9 +112,15 @@ async fn it_is_the_export_of_the_same_rows_in_a_file(#[case] generation: Option<
         not_needed_files: vec![database],
         ..dirs
     };
-    let preflight = refuse_unsafe_postgres(&dirs, &DOCKER, &target.settings, &from_postgres, BUILD)
-        .await
-        .expect("nothing against it");
+    let preflight = refuse_unsafe_postgres(
+        &dirs,
+        &Layout::docker(),
+        &target.settings,
+        &from_postgres,
+        BUILD,
+    )
+    .await
+    .expect("nothing against it");
     let size = number(
         &target.settings,
         "SELECT pg_database_size(current_database())",
@@ -131,10 +138,15 @@ async fn it_is_the_export_of_the_same_rows_in_a_file(#[case] generation: Option<
         preflight.classes.contains(&("everything else", 0)),
         "the unused file is not copied: {preflight:?}"
     );
-    let postgres =
-        export_postgres_data_dir(&dirs, &DOCKER, &target.settings, &from_postgres, BUILD)
-            .await
-            .expect("export PostgreSQL");
+    let postgres = export_postgres_data_dir(
+        &dirs,
+        &Layout::docker(),
+        &target.settings,
+        &from_postgres,
+        BUILD,
+    )
+    .await
+    .expect("export PostgreSQL");
 
     let exported = from_postgres.join(EXPORTED_DATABASE);
     assert_same(&from_file.join(EXPORTED_DATABASE), &exported, &tables).await;
@@ -181,8 +193,9 @@ async fn a_database_this_build_did_not_start_on_is_refused(
         .expect("to PostgreSQL");
     alter_postgres(&target.settings, damage).await;
     let (dirs, out) = (data_dir(dir.path()), dir.path().join("out"));
-    let error =
-        message(refuse_unsafe_postgres(&dirs, &DOCKER, &target.settings, &out, BUILD).await);
+    let error = message(
+        refuse_unsafe_postgres(&dirs, &Layout::docker(), &target.settings, &out, BUILD).await,
+    );
     assert!(
         error.starts_with("the export is refused: ") && error.contains(reason),
         "{error}"
@@ -205,18 +218,20 @@ async fn a_server_on_the_database_stops_it() {
     let (dirs, out) = (data_dir(dir.path()), dir.path().join("out"));
     let running = target.connect().await;
     let refused = "the export is refused: a Ferrofin server is running on the PostgreSQL database";
-    let error =
-        message(refuse_unsafe_postgres(&dirs, &DOCKER, &target.settings, &out, BUILD).await);
+    let error = message(
+        refuse_unsafe_postgres(&dirs, &Layout::docker(), &target.settings, &out, BUILD).await,
+    );
     assert!(error.starts_with(refused), "{error}");
     assert!(!out.exists());
     stop(running, &target.settings).await;
 
-    refuse_unsafe_postgres(&dirs, &DOCKER, &target.settings, &out, BUILD)
+    refuse_unsafe_postgres(&dirs, &Layout::docker(), &target.settings, &out, BUILD)
         .await
         .expect("nothing against it");
     let running = target.connect().await;
-    let error =
-        message(export_postgres_data_dir(&dirs, &DOCKER, &target.settings, &out, BUILD).await);
+    let error = message(
+        export_postgres_data_dir(&dirs, &Layout::docker(), &target.settings, &out, BUILD).await,
+    );
     assert!(error.starts_with(refused), "{error}");
     assert_eq!(
         std::fs::read_dir(out.join("data")).expect("list").count(),

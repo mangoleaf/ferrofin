@@ -241,6 +241,17 @@ impl GuardedHttp {
         .await
     }
 
+    /// [`send`](Self::send) for an address a plugin named: a redirect is not
+    /// followed, since it may lead to a host the plugin may not contact.
+    pub(crate) async fn send_unredirected(&self, url: &str) -> Result<Fetched, SendError> {
+        let label = self.kind.label;
+        self.send_hops(url, false, |request| {
+            let limiter = limiter_for(url, label);
+            async move { request.send_limited(&limiter).await }
+        })
+        .await
+    }
+
     /// [`send`](Self::send) through [`RateLimiter::send_once`]: no request is
     /// retried.
     pub(crate) async fn send_once(&self, url: &str) -> Result<Fetched, SendError> {
@@ -259,6 +270,20 @@ impl GuardedHttp {
     pub(crate) async fn send_with<Fut>(
         &self,
         url: &str,
+        send: impl Fn(reqwest::RequestBuilder) -> Fut,
+    ) -> Result<Fetched, SendError>
+    where
+        Fut: Future<Output = Result<reqwest::Response, RequestError>>,
+    {
+        self.send_hops(url, true, send).await
+    }
+
+    /// [`send_with`](Self::send_with), a redirect being a failure unless
+    /// `follow_redirects`.
+    async fn send_hops<Fut>(
+        &self,
+        url: &str,
+        follow_redirects: bool,
         send: impl Fn(reqwest::RequestBuilder) -> Fut,
     ) -> Result<Fetched, SendError>
     where
@@ -291,6 +316,11 @@ impl GuardedHttp {
                     redirected: previous.len() > 1,
                 });
             };
+            if !follow_redirects {
+                return Err(self
+                    .kind
+                    .unsent("a redirect from an address a plugin named"));
+            }
             // The provider client's rule: past MAX_REDIRECTS, or https to http.
             if let Some(reason) = ferrofin_util::http_client::redirect_refusal(&previous, &next) {
                 return Err(self.kind.unsent(reason));

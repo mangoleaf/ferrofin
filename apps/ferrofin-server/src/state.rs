@@ -998,7 +998,7 @@ pub async fn build_app_state(
     );
     let localization: Arc<dyn ferrofin_traits::localization::LocalizationManager> =
         localization_impl.clone();
-    let search_providers: Vec<Arc<dyn ferrofin_providers::RemoteSearchProvider>> = vec![
+    let built_in_search: Vec<Arc<dyn ferrofin_providers::RemoteSearchProvider>> = vec![
         Arc::new(ferrofin_providers::TmdbSearchProvider::new(
             Arc::clone(&tmdb_client),
             ferrofin_providers::TmdbKind::Movie,
@@ -1048,6 +1048,12 @@ pub async fn build_app_state(
             Arc::clone(&audiodb_client),
         )),
     ];
+    // Plugins first, which decides a full tie, as for a refresh's providers.
+    let search_providers = wasm_host
+        .remote_search_providers()
+        .into_iter()
+        .chain(built_in_search)
+        .collect();
     let item_visibility = Arc::new(
         ferrofin_core::item_visibility::ItemVisibility::new(
             db.clone(),
@@ -1564,12 +1570,14 @@ pub async fn build_app_state(
     if let Some(endpoint) = &config.provider_endpoints.lrclib {
         lrclib = lrclib.with_base_url(endpoint);
     }
-    let lyric_providers: Vec<Arc<dyn ferrofin_traits::stubs::LyricProvider>> =
+    let mut lyric_providers: Vec<Arc<dyn ferrofin_traits::stubs::LyricProvider>> =
         vec![Arc::new(lrclib)];
+    lyric_providers.extend(wasm_host.lyric_providers());
     let lyrics: Arc<dyn ferrofin_traits::stubs::LyricManager> = Arc::new(
         FerrofinLyricManager::new()
             .with_self_writes(Arc::clone(&self_writes_guard))
             .with_items(Arc::clone(&item_repository))
+            .with_provider_ids(Arc::clone(&item_persistence_service))
             .with_providers(lyric_providers)
             .with_metadata_path(metadata_root.clone())
             .with_virtual_folders(Arc::clone(&virtual_folders))
@@ -1782,7 +1790,7 @@ pub async fn build_app_state(
     // providers below run only for a library that ticked them in its
     // "Similarity providers" list, in the admin's configured order.
     let listenbrainz_client = Arc::new(ferrofin_providers::ListenBrainzClient::new());
-    let similar_providers: Vec<Arc<dyn ferrofin_traits::library::RemoteSimilarItemsProvider>> = vec![
+    let mut similar_providers: Vec<Arc<dyn ferrofin_traits::library::RemoteSimilarItemsProvider>> = vec![
         Arc::new(ferrofin_providers::TmdbSimilarProvider::new(
             Arc::clone(&tmdb_client),
             ferrofin_providers::TmdbKind::Movie,
@@ -1795,6 +1803,7 @@ pub async fn build_app_state(
             Arc::clone(&listenbrainz_client),
         )),
     ];
+    similar_providers.extend(wasm_host.similar_providers());
     let similar_items: Arc<dyn ferrofin_traits::library::SimilarItemsManager> = Arc::new(
         FerrofinSimilarItemsManager::new(db.clone(), Arc::clone(&item_repository))
             .with_remote_providers(similar_providers, Arc::clone(&virtual_folders))
@@ -2307,6 +2316,7 @@ pub async fn build_app_state(
                 configuration_file_name: Some(
                     ferrofin_providers::opensubtitles::CONFIGURATION_FILE_NAME.to_owned(),
                 ),
+                not_supported: false,
             },
             None,
         )
@@ -2340,6 +2350,7 @@ pub async fn build_app_state(
                 has_image: false,
                 can_uninstall: false,
                 configuration_file_name: Some(p.configuration_file_name.to_owned()),
+                not_supported: false,
             },
             None,
         )
@@ -2491,8 +2502,9 @@ pub async fn build_app_state(
     }
     let opensubtitles = Arc::new(opensubtitles);
     subscribe_opensubtitles(&event_bus, &opensubtitles);
-    let subtitle_providers: Vec<Arc<dyn ferrofin_traits::subtitles::SubtitleProvider>> =
+    let mut subtitle_providers: Vec<Arc<dyn ferrofin_traits::subtitles::SubtitleProvider>> =
         vec![opensubtitles];
+    subtitle_providers.extend(wasm_host.subtitle_providers());
     let subtitles: Arc<dyn ferrofin_traits::subtitles::SubtitleManager> = Arc::new(
         FerrofinSubtitleManager::new(
             db.clone(),
@@ -3292,11 +3304,16 @@ pub async fn build_app_state(
         plugins: Arc::clone(&plugins),
         users: Arc::clone(&users),
         user_data: Arc::clone(&user_data),
+        dto: Arc::clone(&dto),
         tv: Arc::clone(&tv_series),
         media_streams: Arc::clone(&media_stream_repository),
         lyrics: Arc::clone(&lyrics),
         subtitles: Arc::clone(&subtitles),
         collections: Arc::clone(&collections),
+        linked_children: Arc::clone(&linked_children_service),
+        similar_items: Arc::clone(&similar_items),
+        sessions: Arc::clone(&sessions),
+        images: Arc::clone(&image_processor),
         extractor: Arc::new(ferrofin_mediaencoding::FfmpegMediaExtractor::new(
             ffmpeg.ffmpeg.to_string_lossy().into_owned(),
         )),

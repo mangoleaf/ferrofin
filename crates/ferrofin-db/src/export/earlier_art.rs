@@ -131,11 +131,11 @@ pub(super) async fn relocate(
     if rows.is_empty() {
         return Ok(ArtRelocation::default());
     }
-    let (out, program_data) = (out.to_owned(), layout.program_data);
+    let (out, program_data) = (out.to_owned(), layout.program_data.clone());
     let (moves, mut relocation) = blocking(move || {
         let in_output = |path: &str| {
             Path::new(path)
-                .strip_prefix(program_data)
+                .strip_prefix(&program_data)
                 .ok()
                 .map(|inside| out.join(inside))
         };

@@ -15,7 +15,9 @@
 //!   [`web_request_slots`] of the queue (half), queued or running. Beyond
 //!   that, or when the queue is full, a request is turned away at once with
 //!   [`RequestError::Busy`], so a flood of them cannot fill the queue that
-//!   scans, tasks and events share.
+//!   scans, tasks and events share. Requests without a sign-in may hold at
+//!   most [`anonymous_request_slots`] of those, so some always stay free for
+//!   signed-in ones.
 //!
 //! The async `send().await` suspends (rather than parking a tokio worker)
 //! when the queue is full, which is the right trade — but it is an
@@ -52,10 +54,11 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use tracing::{debug, warn};
-use wasmtime::component::{Component, Linker};
 use wasmtime::{Engine, Store, StoreLimitsBuilder};
 
-use crate::bindings::{HostState, Plugin};
+use crate::access::Caller;
+use crate::bindings::HostState;
+use crate::contract::{Guest, GuestPre};
 
 /// Consecutive guest-call failures after which a plugin is declared dead
 /// until restart. Mirrors the HLS transcode breaker's `RESTART_FAILURE_LIMIT`
@@ -94,6 +97,23 @@ pub const EPOCH_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 #[must_use]
 pub fn web_request_slots(queue_capacity: usize) -> usize {
     (queue_capacity / 2).max(1)
+}
+
+/// How many of the [`web_request_slots`] requests without a sign-in may hold
+/// at once: half, and at least one (owner decision 2026-12-30). The rest stay
+/// free for signed-in users. A queue with room for one web request has none
+/// to keep free.
+#[must_use]
+pub fn anonymous_request_slots(queue_capacity: usize) -> usize {
+    (web_request_slots(queue_capacity) / 2).max(1)
+}
+
+/// What a queued or running web request holds: one of the plugin's
+/// [`web_request_slots`] and, without a sign-in, one of its
+/// [`anonymous_request_slots`]. Dropping it frees both.
+pub struct WebSlot {
+    _web: tokio::sync::OwnedSemaphorePermit,
+    _anonymous: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// The deadline of the guest call a plugin's thread is running, shared with
@@ -212,7 +232,8 @@ pub(crate) fn run_watched<T: Send + 'static>(
 #[derive(Debug)]
 pub enum RequestError {
     /// The plugin cannot take another web request now: web requests already
-    /// hold their [`web_request_slots`], or the queue is full. Not a plugin
+    /// hold their [`web_request_slots`], those without a sign-in (for one of
+    /// them) their [`anonymous_request_slots`], or the queue is full. Not a plugin
     /// failure; the caller may retry later.
     Busy(String),
     /// The guest or host failed the call, the breaker is open, or the
@@ -235,6 +256,45 @@ pub struct ScanMediaOutcome {
     pub result: Result<(), String>,
     /// A live library/plugin gate suppressed at least one output write during the call.
     pub policy_skipped: bool,
+}
+
+/// How the runtime calls one of a plugin's optional exports: with a question,
+/// for the guest's answer or its error text. A trap is the outer error.
+type Export<Q, A> = fn(&Guest, &mut Store<HostState>, Q) -> wasmtime::Result<Result<A, String>>;
+
+/// A question for one of a plugin's optional exports, and who awaits the answer.
+struct Question<Q, A> {
+    asked: Q,
+    export: Export<Q, A>,
+    reply: tokio::sync::oneshot::Sender<Result<A, String>>,
+}
+
+/// A [`Question`] of any type, as the queue holds it.
+pub trait Ask: Send {
+    /// Calls the guest and answers. Returns whether the call trapped.
+    fn run(self: Box<Self>, guest: &Guest, store: &mut Store<HostState>) -> bool;
+    /// Answers without calling the guest.
+    fn refuse(self: Box<Self>, why: String);
+    /// Whether nobody awaits the answer any more.
+    fn is_abandoned(&self) -> bool;
+}
+
+impl<Q: Send, A: Send> Ask for Question<Q, A> {
+    fn run(self: Box<Self>, guest: &Guest, store: &mut Store<HostState>) -> bool {
+        let called = (self.export)(guest, store, self.asked);
+        let trapped = called.is_err();
+        let answer = called.unwrap_or_else(|trap| Err(format!("plugin call failed: {trap:#}")));
+        let _ = self.reply.send(answer);
+        trapped
+    }
+
+    fn refuse(self: Box<Self>, why: String) {
+        let _ = self.reply.send(Err(why));
+    }
+
+    fn is_abandoned(&self) -> bool {
+        self.reply.is_closed()
+    }
 }
 
 /// A command sent to a plugin's runtime thread.
@@ -266,9 +326,9 @@ pub enum Command {
         config: String,
         /// Receives the guest's response (or the host/trap error text).
         reply: tokio::sync::oneshot::Sender<Result<crate::bindings::types::PluginResponse, String>>,
-        /// One of the plugin's [`web_request_slots`], freed once the guest is
-        /// done with this request.
-        slot: tokio::sync::OwnedSemaphorePermit,
+        /// Its share of the plugin's queue, freed once the guest is done with
+        /// this request.
+        slot: WebSlot,
     },
     /// Offer the guest one library item for media analysis.
     ScanMedia {
@@ -281,8 +341,8 @@ pub enum Command {
     },
     /// Ask the guest for remote-artwork candidates for one item.
     RemoteImages {
-        /// The item, as the shared summary projection.
-        item: crate::bindings::types::ItemSummary,
+        /// The item, and what helps find its artwork.
+        request: crate::bindings::types::MetadataRequest,
         /// Fresh configuration JSON to snapshot before the call.
         config: String,
         /// Receives the guest's candidates (or the host/trap error text).
@@ -292,10 +352,8 @@ pub enum Command {
     },
     /// Ask the guest for metadata on one item (the scan's dynamic pass).
     MetadataLookup {
-        /// The item as scanned so far.
-        item: crate::bindings::types::ItemSummary,
-        /// The item's known external ids.
-        provider_ids: Vec<(String, String)>,
+        /// The item as scanned so far, and what helps find it.
+        request: crate::bindings::types::MetadataRequest,
         /// Fresh configuration JSON to snapshot before the call.
         config: String,
         /// Receives the guest's offer (or its error text).
@@ -303,15 +361,52 @@ pub enum Command {
             Result<Option<crate::bindings::types::MetadataResult>, String>,
         >,
     },
+    /// Ask the guest what it finds for an administrator's Identify search.
+    RemoteSearch {
+        /// What is searched for.
+        request: crate::bindings::types::SearchRequest,
+        /// Fresh configuration JSON to snapshot before the call.
+        config: String,
+        /// Receives the guest's results (or its error text).
+        reply:
+            tokio::sync::oneshot::Sender<Result<Vec<crate::bindings::types::SearchResult>, String>>,
+    },
+    /// Ask the guest as a source of subtitles, lyrics or similar titles.
+    Ask {
+        /// The question, with where its answer goes.
+        question: Box<dyn Ask>,
+        /// Fresh configuration JSON to snapshot before the call.
+        config: String,
+    },
 }
 
 impl Command {
-    /// Whether this is a scheduled task's call whose run was stopped while it
-    /// was queued: nobody awaits the answer, so the guest is not called.
+    /// Who this command's guest call acts for.
+    fn caller(&self) -> Caller {
+        match self {
+            Self::HandleRequest { request, .. } => Caller::of(request),
+            // Any user may be the one searching, so what the guest answers must
+            // not come from what only some of them may see.
+            Self::Ask { .. } => Caller::Nobody,
+            Self::RunTask { .. }
+            | Self::RemoteImages { .. }
+            | Self::ScanMedia { .. }
+            | Self::MetadataLookup { .. }
+            | Self::RemoteSearch { .. }
+            | Self::OnEvent { .. } => Caller::Background,
+        }
+    }
+
+    /// Whether this is a scheduled task's call whose run was stopped, or a
+    /// search or an image listing given up on, while it was queued: nobody
+    /// awaits the answer, so the guest is not called.
     fn is_abandoned(&self) -> bool {
         match self {
             Self::RunTask { reply, .. } => reply.is_closed(),
             Self::ScanMedia { reply, .. } => reply.is_closed(),
+            Self::RemoteSearch { reply, .. } => reply.is_closed(),
+            Self::RemoteImages { reply, .. } => reply.is_closed(),
+            Self::Ask { question, .. } => question.is_abandoned(),
             _ => false,
         }
     }
@@ -321,10 +416,8 @@ impl Command {
 pub struct InstanceSpec {
     /// The shared engine (cheap to clone; one per host).
     pub engine: Engine,
-    /// The plugin's compiled component.
-    pub component: Component,
-    /// The linker with the host interface registered.
-    pub linker: Arc<Linker<HostState>>,
+    /// The plugin's compiled component, checked against its contract.
+    pub guest: GuestPre,
     /// Display name for log tagging.
     pub plugin_name: String,
     /// Stable id (canonical UUID string) for log tagging.
@@ -335,9 +428,10 @@ pub struct InstanceSpec {
     pub timeout_ticks: u64,
     /// Where each guest call's deadline is published for the watchdog.
     pub watch: Arc<CallWatch>,
-    /// The shared blocking HTTP client behind `http-fetch`.
+    /// The blocking HTTP clients behind `http-fetch`, which hold the private
+    /// destinations listed for this plugin.
     pub http: Arc<crate::capabilities::GuestHttp>,
-    /// Whether this plugin may reach private/loopback HTTP destinations.
+    /// Whether this plugin may reach every private/loopback HTTP destination.
     pub private_http_allowed: bool,
     /// The manager handles behind the E2 capabilities (installed post-load).
     pub collaborators: Arc<std::sync::OnceLock<crate::capabilities::Collaborators>>,
@@ -346,6 +440,8 @@ pub struct InstanceSpec {
     pub state_path: Option<std::path::PathBuf>,
     /// The plugin's declared public-egress allowlist.
     pub egress: Arc<crate::capabilities::EgressPolicy>,
+    /// The plugin's access groups (empty until they are read).
+    pub groups: crate::access::Groups,
     /// The operator-configured total state cap, in bytes.
     pub state_total_cap: usize,
     /// The operator-configured lyric/subtitle write cap, in bytes.
@@ -359,10 +455,8 @@ impl InstanceSpec {
     /// an initial config snapshot installed.
     ///
     /// # Errors
-    /// Any instantiation failure — including a component built against a
-    /// different `ferrofin:plugin` world version, which surfaces here as a
-    /// missing/mismatched import or export.
-    pub fn instantiate(&self, config_json: String) -> wasmtime::Result<(Store<HostState>, Plugin)> {
+    /// Any instantiation failure: a trap, or a limit hit.
+    pub fn instantiate(&self, config_json: String) -> wasmtime::Result<(Store<HostState>, Guest)> {
         let state = HostState {
             plugin_name: self.plugin_name.clone(),
             plugin_id: self.plugin_id.clone(),
@@ -387,6 +481,8 @@ impl InstanceSpec {
             private_http_allowed: self.private_http_allowed,
             collaborators: Arc::clone(&self.collaborators),
             call_deadline: std::time::Instant::now(), // placeholder; armed below
+            caller: Caller::Nobody,
+            groups: self.groups.clone(),
             wasi: HostState::empty_wasi(),
             table: wasmtime::component::ResourceTable::new(),
         };
@@ -395,8 +491,8 @@ impl InstanceSpec {
         // Instantiation itself runs guest code (start sections, allocators),
         // so it gets a deadline too. Loading's identity calls share it.
         self.arm_deadline(&mut store);
-        let plugin = Plugin::instantiate(&mut store, &self.component, &self.linker)?;
-        Ok((store, plugin))
+        let guest = self.guest.instantiate(&mut store)?;
+        Ok((store, guest))
     }
 
     /// Starts a guest call's time budget of [`timeout_ticks`](Self::timeout_ticks)
@@ -426,11 +522,23 @@ pub struct RuntimeHandle {
     watch: Arc<CallWatch>,
     /// The [`web_request_slots`] that web requests take before queueing.
     web_slots: Arc<tokio::sync::Semaphore>,
+    /// The [`anonymous_request_slots`] that requests without a sign-in take
+    /// as well.
+    anonymous_slots: Arc<tokio::sync::Semaphore>,
     plugin_name: String,
     plugin_id: String,
+    /// The plugin's thread.
+    thread: std::thread::ThreadId,
 }
 
 impl RuntimeHandle {
+    /// Whether the caller runs on the plugin's own thread, inside a function the
+    /// guest called: a question asked there waits for itself.
+    #[must_use]
+    pub fn is_this_thread(&self) -> bool {
+        std::thread::current().id() == self.thread
+    }
+
     /// Whether the plugin is disabled until restart: the breaker tripped, or
     /// a call was lost. Asking is enough to find a lost call, so no reader
     /// (event delivery, the analysis pass) takes a stuck plugin for alive
@@ -536,7 +644,8 @@ impl RuntimeHandle {
     /// Routes one HTTP request to the guest and awaits its response.
     ///
     /// The request never waits for queue room: when web requests already
-    /// hold all their [`web_request_slots`], or the queue is full, it is
+    /// hold all their [`web_request_slots`] (or, for a request without a
+    /// sign-in, its [`anonymous_request_slots`]), or the queue is full, it is
     /// turned away at once. Its slot travels with the command and frees when
     /// the guest is done, so a caller that hangs up keeps holding it until
     /// then.
@@ -559,8 +668,14 @@ impl RuntimeHandle {
                 self.plugin_name
             ))
         };
-        let Ok(slot) = Arc::clone(&self.web_slots).try_acquire_owned() else {
-            return Err(busy());
+        let take = |slots: &Arc<tokio::sync::Semaphore>| {
+            Arc::clone(slots).try_acquire_owned().map_err(|_| busy())
+        };
+        let slot = WebSlot {
+            _anonymous: (!request.is_authenticated)
+                .then(|| take(&self.anonymous_slots))
+                .transpose()?,
+            _web: take(&self.web_slots)?,
         };
         let (reply, rx) = tokio::sync::oneshot::channel();
         match self.sender.try_send(Command::HandleRequest {
@@ -612,12 +727,12 @@ impl RuntimeHandle {
     /// runtime thread being gone.
     pub async fn remote_images(
         &self,
-        item: crate::bindings::types::ItemSummary,
+        request: crate::bindings::types::MetadataRequest,
         config: String,
     ) -> Result<Vec<crate::bindings::types::ImageCandidate>, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let command = Command::RemoteImages {
-            item,
+            request,
             config,
             reply,
         };
@@ -631,18 +746,79 @@ impl RuntimeHandle {
     /// runtime thread being gone.
     pub async fn metadata_lookup(
         &self,
-        item: crate::bindings::types::ItemSummary,
-        provider_ids: Vec<(String, String)>,
+        request: crate::bindings::types::MetadataRequest,
         config: String,
     ) -> Result<Option<crate::bindings::types::MetadataResult>, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let command = Command::MetadataLookup {
-            item,
-            provider_ids,
+            request,
             config,
             reply,
         };
         self.call(command, rx, "lookup").await
+    }
+
+    /// The time limit of one guest call.
+    #[must_use]
+    pub fn call_limit(&self) -> Duration {
+        self.watch.budget
+    }
+
+    /// Asks the guest what it finds for an Identify search. A guest without
+    /// the export finds nothing.
+    ///
+    /// The other providers' results wait for this one, so the time limit of a
+    /// call covers the wait for the plugin's earlier calls too.
+    ///
+    /// # Errors
+    /// The guest's error text, no answer in time, the plugin being disabled, a
+    /// lost call, or the runtime thread being gone.
+    pub async fn remote_search(
+        &self,
+        request: crate::bindings::types::SearchRequest,
+        config: String,
+    ) -> Result<Vec<crate::bindings::types::SearchResult>, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let command = Command::RemoteSearch {
+            request,
+            config,
+            reply,
+        };
+        let budget = self.call_limit();
+        tokio::time::timeout(budget, self.call(command, rx, "search"))
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "no answer to a search within {} s",
+                    budget.as_secs()
+                ))
+            })
+    }
+
+    /// Asks one of the guest's optional `export`s, for nobody. As with
+    /// [`remote_search`](Self::remote_search), the time limit of a call covers
+    /// the wait for the plugin's earlier calls.
+    ///
+    /// # Errors
+    /// The guest's error text, no answer in time, the plugin being disabled, a
+    /// lost call, or the runtime thread being gone.
+    pub async fn ask<Q: Send + 'static, A: Send + 'static>(
+        &self,
+        asked: Q,
+        config: String,
+        export: Export<Q, A>,
+    ) -> Result<A, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let question = Box::new(Question {
+            asked,
+            export,
+            reply,
+        });
+        let budget = self.call_limit();
+        let call = self.call(Command::Ask { question, config }, rx, "source");
+        tokio::time::timeout(budget, call)
+            .await
+            .unwrap_or_else(|_| Err(format!("no answer within {} s", budget.as_secs())))
     }
 
     /// Delivers an event without waiting. A full queue or dead plugin drops
@@ -672,7 +848,7 @@ impl RuntimeHandle {
 
 /// Spawns the runtime thread for one plugin and returns its handle.
 ///
-/// `store` and `plugin` are the already-instantiated pair from loading (the
+/// `store` and `guest` are the already-instantiated pair from loading (the
 /// loader has just called `descriptor`/`default-config`/`tasks` on them), so
 /// the first command reuses the warm instance instead of paying a rebuild.
 ///
@@ -683,31 +859,39 @@ impl RuntimeHandle {
 pub fn spawn(
     spec: InstanceSpec,
     store: Store<HostState>,
-    plugin: Plugin,
+    guest: Guest,
     queue_capacity: usize,
 ) -> RuntimeHandle {
     let (sender, receiver) = tokio::sync::mpsc::channel(queue_capacity);
     let dead = Arc::new(AtomicBool::new(false));
-    let handle = RuntimeHandle {
+    let watch = Arc::clone(&spec.watch);
+    let (plugin_name, plugin_id) = (spec.plugin_name.clone(), spec.plugin_id.clone());
+    // Named from the validated id: the descriptor name is guest-controlled,
+    // and an interior NUL in a thread name panics `spawn`.
+    let thread = std::thread::Builder::new()
+        .name(format!("wasm-plugin-{}", spec.plugin_id))
+        .spawn({
+            let dead = Arc::clone(&dead);
+            move || {
+                let mut receiver = receiver;
+                run_loop(&spec, store, guest, &mut receiver, &dead);
+            }
+        })
+        .expect("spawning a wasm plugin runtime thread cannot fail");
+    RuntimeHandle {
         sender,
-        dead: Arc::clone(&dead),
-        watch: Arc::clone(&spec.watch),
+        dead,
+        watch,
         web_slots: Arc::new(tokio::sync::Semaphore::new(web_request_slots(
             queue_capacity,
         ))),
-        plugin_name: spec.plugin_name.clone(),
-        plugin_id: spec.plugin_id.clone(),
-    };
-    // Named from the validated id: the descriptor name is guest-controlled,
-    // and an interior NUL in a thread name panics `spawn`.
-    std::thread::Builder::new()
-        .name(format!("wasm-plugin-{}", spec.plugin_id))
-        .spawn(move || {
-            let mut receiver = receiver;
-            run_loop(&spec, store, plugin, &mut receiver, &dead);
-        })
-        .expect("spawning a wasm plugin runtime thread cannot fail");
-    handle
+        anonymous_slots: Arc::new(tokio::sync::Semaphore::new(anonymous_request_slots(
+            queue_capacity,
+        ))),
+        plugin_name,
+        plugin_id,
+        thread: thread.thread().id(),
+    }
 }
 
 /// The actor loop: execute commands against the live instance, rebuilding it
@@ -717,11 +901,11 @@ pub fn spawn(
 fn run_loop(
     spec: &InstanceSpec,
     store: Store<HostState>,
-    plugin: Plugin,
+    guest: Guest,
     receiver: &mut Receiver<Command>,
     dead: &AtomicBool,
 ) {
-    let mut live = Some((store, plugin));
+    let mut live = Some((store, guest));
     let mut consecutive_failures: u32 = 0;
 
     loop {
@@ -756,6 +940,7 @@ fn run_loop(
             }
         }
         let (store, instance) = live.as_mut().expect("instance was just ensured");
+        store.data_mut().caller = command.caller();
 
         let failed = match command {
             Command::RunTask {
@@ -765,7 +950,7 @@ fn run_loop(
             } => {
                 store.data_mut().config_json = config;
                 spec.arm_deadline(store);
-                match instance.call_run_task(&mut *store, &task_id) {
+                match instance.call_run_task(store, &task_id) {
                     // Guest-reported failure: an orderly `err(string)`, not a
                     // trap — the instance is still healthy.
                     Ok(Err(guest_err)) => {
@@ -787,15 +972,15 @@ fn run_loop(
                 config,
                 reply,
                 slot,
-            } => dispatch_request(spec, store, instance, &request, config, reply, slot),
+            } => dispatch_request(spec, store, instance, request, config, reply, slot),
             Command::RemoteImages {
-                item,
+                request,
                 config,
                 reply,
             } => {
                 store.data_mut().config_json = config;
                 spec.arm_deadline(store);
-                match instance.call_remote_images(&mut *store, &item) {
+                match instance.call_remote_images(store, request) {
                     Ok(outcome) => {
                         let _ = reply.send(outcome);
                         false
@@ -810,16 +995,15 @@ fn run_loop(
                 item,
                 config,
                 reply,
-            } => dispatch_scan(spec, store, instance, &item, config, reply),
+            } => dispatch_scan(spec, store, instance, item, config, reply),
             Command::MetadataLookup {
-                item,
-                provider_ids,
+                request,
                 config,
                 reply,
             } => {
                 store.data_mut().config_json = config;
                 spec.arm_deadline(store);
-                match instance.call_metadata_lookup(&mut *store, &item, &provider_ids) {
+                match instance.call_metadata_lookup(store, request) {
                     // An orderly guest err(string) leaves the instance healthy.
                     Ok(outcome) => {
                         let _ = reply.send(outcome);
@@ -831,10 +1015,33 @@ fn run_loop(
                     }
                 }
             }
+            Command::RemoteSearch {
+                request,
+                config,
+                reply,
+            } => {
+                store.data_mut().config_json = config;
+                spec.arm_deadline(store);
+                match instance.call_remote_search(store, request) {
+                    Ok(outcome) => {
+                        let _ = reply.send(outcome);
+                        false
+                    }
+                    Err(trap) => {
+                        let _ = reply.send(Err(format!("plugin call failed: {trap:#}")));
+                        true
+                    }
+                }
+            }
+            Command::Ask { question, config } => {
+                store.data_mut().config_json = config;
+                spec.arm_deadline(store);
+                question.run(instance, store)
+            }
             Command::OnEvent { name, json, config } => {
                 store.data_mut().config_json = String::from(&*config);
                 spec.arm_deadline(store);
-                match instance.call_on_event(&mut *store, &name, &json) {
+                match instance.call_on_event(store, &name, &json) {
                     Ok(()) => false,
                     Err(trap) => {
                         warn!(
@@ -850,6 +1057,7 @@ fn run_loop(
         };
         // Before a trap's instance goes: its writes happened.
         store.data_mut().log_user_data_writes();
+        store.data_mut().caller = Caller::Nobody;
 
         if failed {
             // A trap (including epoch timeout and memory-cap hits) leaves the
@@ -897,6 +1105,10 @@ fn refuse(command: Command, plugin_name: &str) {
         Command::MetadataLookup { reply, .. } => {
             let _ = reply.send(Err(message));
         }
+        Command::RemoteSearch { reply, .. } => {
+            let _ = reply.send(Err(message));
+        }
+        Command::Ask { question, .. } => question.refuse(message),
         Command::OnEvent { .. } => {}
     }
 }
@@ -906,15 +1118,15 @@ fn refuse(command: Command, plugin_name: &str) {
 fn dispatch_request(
     spec: &InstanceSpec,
     store: &mut Store<HostState>,
-    instance: &Plugin,
-    request: &crate::bindings::types::PluginRequest,
+    instance: &Guest,
+    request: crate::bindings::types::PluginRequest,
     config: String,
     reply: tokio::sync::oneshot::Sender<Result<crate::bindings::types::PluginResponse, String>>,
-    slot: tokio::sync::OwnedSemaphorePermit,
+    slot: WebSlot,
 ) -> bool {
     store.data_mut().config_json = config;
     spec.arm_deadline(store);
-    let outcome = instance.call_handle_request(&mut *store, request);
+    let outcome = instance.call_handle_request(store, request);
     // Free the web slot before answering, so the caller's next request never
     // finds it still taken.
     drop(slot);
@@ -936,15 +1148,15 @@ fn dispatch_request(
 fn dispatch_scan(
     spec: &InstanceSpec,
     store: &mut Store<HostState>,
-    instance: &Plugin,
-    item: &crate::bindings::types::ItemSummary,
+    instance: &Guest,
+    item: crate::bindings::types::ItemSummary,
     config: String,
     reply: tokio::sync::oneshot::Sender<Result<ScanMediaOutcome, String>>,
 ) -> bool {
     store.data_mut().config_json = config;
     store.data_mut().segment_policy_skipped = false;
     spec.arm_deadline(store);
-    match instance.call_scan_media(&mut *store, item) {
+    match instance.call_scan_media(store, item) {
         Ok(outcome) => {
             let _ = reply.send(Ok(ScanMediaOutcome {
                 result: outcome,
@@ -969,7 +1181,11 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{CallWatch, Unwatched, run_watched, web_request_slots};
+    use ferrofin_traits::providers::DynamicMetadataLookup;
+
+    use super::{
+        CallWatch, Command, Unwatched, anonymous_request_slots, run_watched, web_request_slots,
+    };
 
     const BUDGET: Duration = Duration::from_millis(200);
     const GRACE: Duration = Duration::from_millis(800);
@@ -986,6 +1202,45 @@ mod tests {
             std::thread::sleep(blocked);
             "done"
         }
+    }
+
+    /// An image dialog closed, or out of time, leaves no call behind for a busy
+    /// plugin.
+    #[test]
+    fn an_image_listing_given_up_on_is_not_run() {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let command = Command::RemoteImages {
+            request: crate::metadata_request(&DynamicMetadataLookup::default()),
+            config: String::new(),
+            reply,
+        };
+        assert!(!command.is_abandoned());
+        drop(answer);
+        assert!(command.is_abandoned());
+    }
+
+    /// A search acts for nobody, and one given up on leaves no call behind.
+    #[tokio::test]
+    async fn a_question_acts_for_nobody_and_is_dropped_with_its_asker() {
+        let ask = || {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let question = Box::new(super::Question {
+                asked: "1".to_owned(),
+                export: super::Guest::call_subtitle_download,
+                reply,
+            });
+            let config = String::new();
+            (Command::Ask { question, config }, answer)
+        };
+        let (command, answer) = ask();
+        assert!(matches!(command.caller(), super::Caller::Nobody));
+        assert!(!command.is_abandoned());
+        drop(answer);
+        assert!(command.is_abandoned());
+
+        let (command, answer) = ask();
+        super::refuse(command, "Test plugin");
+        assert!(answer.await.expect("answered").is_err());
     }
 
     #[test]
@@ -1030,14 +1285,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::default_queue(256, 128)]
-    #[case::even(4, 2)]
-    #[case::odd_rounds_down(3, 1)]
-    #[case::one_slot_queue_still_serves_the_web(1, 1)]
+    #[case::default_queue(256, 128, 64)]
+    #[case::even(4, 2, 1)]
+    #[case::odd_rounds_down(7, 3, 1)]
+    #[case::one_slot_queue_still_serves_the_web(1, 1, 1)]
     fn web_requests_get_half_the_queue_and_at_least_one_slot(
         #[case] queue_capacity: usize,
         #[case] slots: usize,
+        #[case] anonymous: usize,
     ) {
         assert_eq!(web_request_slots(queue_capacity), slots);
+        assert_eq!(anonymous_request_slots(queue_capacity), anonymous);
     }
 }

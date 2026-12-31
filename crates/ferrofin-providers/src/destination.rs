@@ -325,8 +325,9 @@ pub fn url_host(url: &str) -> Option<String> {
         .map(normalized_host)
 }
 
-/// The private hosts and networks an admin lets a kind of download reach
-/// (`image_private_http_allow`, `subtitle_private_http_allow`): host names,
+/// The private hosts and networks an admin lets a kind of download, or a WASM
+/// plugin, reach (`image_private_http_allow`, `subtitle_private_http_allow`,
+/// a plugin's entries in `wasm_private_http_allow`): host names,
 /// matched exactly in any case, and addresses or networks in CIDR form
 /// (`192.168.1.20`, `10.0.0.0/8`, `fd00::/8`). An address listed this way
 /// is allowed whatever name led to it; a host name, at whatever address it
@@ -372,6 +373,9 @@ impl PrivateAllowList {
             return Err("is a wildcard; write 0.0.0.0/0, ::/0 to allow every address");
         }
         if let Ok(address) = entry.trim_matches(['[', ']']).parse::<IpAddr>() {
+            // As the addresses it is compared with: an IPv4 one spelled as
+            // IPv6 (`::ffff:10.0.0.5`) is that IPv4 one.
+            let address = address.to_canonical();
             if address.is_unspecified() {
                 return Err("names no host; write 0.0.0.0/0 or ::/0 to allow every address");
             }
@@ -400,6 +404,18 @@ impl PrivateAllowList {
         self.networks.iter().any(|network| {
             ferrofin_networking::net_utils::subnet_contains_address(*network, address)
         }) || (!self.hosts.is_empty() && self.hosts.contains(&normalized_host(host)))
+    }
+
+    /// Whether the list names `host` (a URL's host) itself, for a check that
+    /// must not resolve it: a listed name, or a private address literal it
+    /// lists. A public one is not the list's to open, however wide a network
+    /// it holds.
+    #[must_use]
+    pub fn names(&self, host: &str) -> bool {
+        match host.trim_matches(['[', ']']).parse() {
+            Ok(address) => is_private_address(address) && self.allows(host, address),
+            Err(_) => self.hosts.contains(&normalized_host(host)),
+        }
     }
 
     /// Whether the list allows nothing.
@@ -634,6 +650,7 @@ mod tests {
     #[case::address("192.168.1.20", "nas.lan", "192.168.1.20", true)]
     #[case::other_address("192.168.1.20", "nas.lan", "192.168.1.21", false)]
     #[case::bracketed_v6("[fd00::5]", "x", "fd00::5", true)]
+    #[case::v4_spelled_as_v6("::ffff:192.168.1.20", "x", "192.168.1.20", true)]
     #[case::bracketed_v6_network("[fd00::]/8", "x", "fd12::1", true)]
     #[case::host_name_any_address("NAS.lan", "nas.LAN", "10.9.9.9", true)]
     #[case::host_name_trailing_dot("nas.lan", "nas.lan.", "10.9.9.9", true)]
@@ -652,6 +669,23 @@ mod tests {
             list.allows(host, address.parse().expect("address")),
             allowed
         );
+    }
+
+    #[rstest]
+    #[case::listed_name("nas.lan", "NAS.lan", true)]
+    #[case::other_name("nas.lan", "router.lan", false)]
+    #[case::listed_literal("192.168.1.20", "192.168.1.20", true)]
+    #[case::literal_in_a_network("fd00::/8", "[fd00::5]", true)]
+    #[case::other_literal("192.168.1.20", "192.168.1.21", false)]
+    #[case::a_name_never_matches_a_network("0.0.0.0/0", "nas.lan", false)]
+    #[case::a_public_literal_in_a_network("0.0.0.0/0", "93.184.216.34", false)]
+    #[case::nothing_listed("", "nas.lan", false)]
+    fn the_allow_list_names_a_host_without_resolving_it(
+        #[case] raw: &str,
+        #[case] host: &str,
+        #[case] named: bool,
+    ) {
+        assert_eq!(PrivateAllowList::parse(raw).0.names(host), named);
     }
 
     #[rstest]

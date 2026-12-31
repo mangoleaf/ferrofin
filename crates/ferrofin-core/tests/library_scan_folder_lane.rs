@@ -497,6 +497,12 @@ enum Serving {
     FullRefresh,
     /// The refresh of the folder the identified one is in.
     ParentFolder,
+    /// "Replace all metadata" with "Replace existing images" on every
+    /// library. It replaces images, which an Identify served inside it keeps,
+    /// so the scan does more than the Identify and cannot leave the folder to
+    /// it: the scan must still finish the folder without re-storing the files
+    /// the Identify found gone (gl-2294).
+    ReplaceImages,
 }
 
 /// Wherever in a scan a folder's Identify is served, while the scan lists the
@@ -513,7 +519,13 @@ enum Serving {
 async fn a_folder_identified_anywhere_in_a_scan_ends_as_the_scan_alone_leaves_it(
     #[case] folder: &str,
     #[case] change: Change,
-    #[values(Serving::Validation, Serving::FullRefresh, Serving::ParentFolder)] serving: Serving,
+    #[values(
+        Serving::Validation,
+        Serving::FullRefresh,
+        Serving::ParentFolder,
+        Serving::ReplaceImages
+    )]
+    serving: Serving,
     #[values(false, true)] scanned_before: bool,
 ) {
     let tmp = tempfile::tempdir().expect("tmp");
@@ -532,6 +544,13 @@ async fn a_folder_identified_anywhere_in_a_scan_ends_as_the_scan_alone_leaves_it
         image_refresh_mode: MetadataRefreshMode::FullRefresh,
         ..MetadataRefreshOptions::default()
     };
+    let replace_images = MetadataRefreshOptions {
+        metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+        image_refresh_mode: MetadataRefreshMode::FullRefresh,
+        replace_all_metadata: true,
+        replace_all_images: true,
+        ..MetadataRefreshOptions::default()
+    };
     let (options, scanned) = match serving {
         Serving::Validation => (&plain, ScanTarget::All),
         Serving::FullRefresh => (&full, ScanTarget::All),
@@ -540,6 +559,7 @@ async fn a_folder_identified_anywhere_in_a_scan_ends_as_the_scan_alone_leaves_it
             let parent = parent.to_string_lossy().into_owned();
             (&plain, ScanTarget::Paths(vec![parent]))
         }
+        Serving::ReplaceImages => (&replace_images, ScanTarget::All),
     };
 
     let (db, scanner) = start().await;

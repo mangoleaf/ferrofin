@@ -233,8 +233,9 @@ ferrofin:
     # FERROFIN_DB_STATEMENT_CACHE: "150"
     # On SQLite only: the MiB the database's write-ahead log is cut back to once a
     # burst of writes that made it larger is over (16-1024, default 128, as in
-    # Jellyfin). It can grow past this while the writes go on, so leave room for that
-    # on the database volume.
+    # Jellyfin). The log is also held roughly to this size during the burst, though
+    # a long-lived reader or one large transaction can still carry it past, so leave
+    # some room on the database volume.
     # FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB: "128"
     # On SQLite only: seconds a statement waits for a lock that another program, or
     # the other pod of a rolling update, holds before its request fails (5-120,
@@ -323,9 +324,10 @@ ferrofin:
     # FERROFIN_WASM_IMAGE_TIMEOUT_SECS: "30"    # bound on one plugin-artwork GET
     # FERROFIN_WASM_WRITE_CONTENT_MB: "2"       # cap on one lyric/subtitle write
     # FERROFIN_WASM_SUBTITLE_EXTRACT_MB: "10"   # cap on one extracted subtitle track
-    # Let SPECIFIC trusted plugins http-fetch private/LAN destinations
-    # (default: denied for all; public internet is always allowed):
-    # FERROFIN_WASM_PRIVATE_HTTP_ALLOW: "<plugin-uuid>,<plugin-uuid>"
+    # Let a plugin http-fetch a private/LAN destination (default: denied for
+    # all, so a plugin reaches only the public hosts it declares). An id alone
+    # allows it every private and public destination:
+    # FERROFIN_WASM_PRIVATE_HTTP_ALLOW: "<plugin-uuid>=192.168.1.20,<plugin-uuid>=nas.lan"
 
 # -----------------------------------------------------------------------------
 # Metrics — Ferrofin exposes a Prometheus /metrics endpoint (enable it above via

@@ -361,7 +361,9 @@ share one check of what a component says about itself (its id, name, default con
 and provider name), so an artifact is never installed only to be skipped at boot for one of
 those.
 The repository install pipeline is deliberately strict, in order: the manifest's
-`targetAbi` must equal this server's plugin ABI; the download must be **HTTPS**
+`targetAbi` must be a plugin ABI this server supports
+([Contract versions](#contract-versions); the catalog leaves out builds for any other); the
+download must be **HTTPS**
 (cleartext-to-loopback allowed only when the *configured repository* is itself loopback —
 a remote manifest can't point the server at localhost), redirects re-checked per hop; the
 size is capped while streaming (`FERROFIN_MAX_PLUGIN_DOWNLOAD_MB`, default 128 MiB); the
@@ -385,8 +387,8 @@ registered through the same plugin manager as compiled-in extensions — same da
 entry, same enable/disable toggle, same `/Plugins/{id}/Configuration` storage.
 The boot also removes the segment output (`{data_dir}/plugins/{id}.segments/`) of every
 plugin id no `*.wasm` file in that directory carries, so a plugin installed again starts
-without it. It removes none while a `*.wasm` file fails to load or the directory cannot be
-listed. A plugin taken out by moving its file away or renaming it to something other than
+without it. It removes none while a `*.wasm` file fails to load or is built for an
+unsupported contract version, or while the directory cannot be listed. A plugin taken out by moving its file away or renaming it to something other than
 `*.wasm` loses its segment output the same way and has to analyse the library again.
 
 An uninstall that cannot delete the plugin's file (a read-only `{data_dir}/plugins/`, say)
@@ -449,23 +451,144 @@ explicitly exports, so that one file is the entire reviewable attack surface. To
 surface is: `log`, `get-config` (its own config only), `http-fetch` (host-executed HTTP with
 the destination logged, the response capped at the plugin's memory limit, and —
 crucially — **gated by the plugin's own declared egress allowlist**, below), `query-items`
-(a read-only item projection — filterable by kind/genre/user state, sortable, user-scopable
-so the user's library access and parental limits apply and per-user played/favorite/resume
-fields populate; max 1000 rows per call), `next-up` (the user's next-episodes queue),
+(a read-only item projection — filterable by kind, parent, title, external id, studio, tag,
+person, genre and user state, sortable, in pages of at most 1000 items; it has an item's
+original and sort titles, media type, overview, tagline, ratings, studios, tags, series, season
+and Live TV episode titles, episode and track numbers, artists, album and external provider
+ids, and whether it is listed without a file; for a user, their library access and parental
+limits apply, and their played, favorite and resume state, play count, last played date and
+likes are filled in as the web client shows them),
+`item-details`
+(for at most 100 items by id: cast and crew, image tags, chapters, and each file version's
+container, size, bitrate and streams with their codecs, resolution, dynamic range and audio
+format; no file path), the reads of [what surrounds an item](#around-an-item), `next-up` (the
+user's next-episodes queue),
 `get-state`/`set-state` (a small per-plugin key/value store — 256 B keys, 1 MiB values,
 8 MiB total by default (`FERROFIN_WASM_STATE_LIMIT_MB`) — for per-user settings and
 cursors; the admin never sees it), and `write-media-segments` (scoped to the plugin's
 own provider id — it can never touch another provider's or a user's segments).
 
-**Querying for a user (`query-items`)** — with a `user-id` the answer holds only items
-that user may open, by library access and parental limits, whichever other filter asks
-for them: an id or a parent in a library they cannot open answers nothing, and a
-collection answers only the members they can open. An empty or malformed `user-id` is an
-error. Without one (`none`) the query is the server's own view of every library, which is
-for the plugin's own work. A `plugin-request`'s `user-id` is `none` for an anonymous
-caller, so a page that forwards it as it is answers that caller with the whole catalog:
-refuse them first (`is-authenticated`). It is `none` for an API key as well, which acts as
-an administrator.
+**Querying for a user (`query-items`)** — every query names its `scope`. With `user` and an id
+the answer holds only items that user may open, by library access and parental limits, whichever
+other filter asks for them: an id or a parent in a library they cannot open answers nothing, and
+a collection answers only the members they can open. The total counts those items and no others,
+so it does not tell how many are hidden. An empty or malformed user id is an error. With `server`
+the query is the server's own view of every library, which is for the plugin's own work; while
+the plugin answers a user's web request, it is that user's.
+
+`start-index` and `limit` page through the answer. `count-total` adds how many items there are in
+all; ask for it on the first page only, because for a user every match is checked against what
+they may open. `parent-id` lists what is directly in an item; with `recursive`, everything below
+it, such as every episode of a series.
+
+So a plugin that orders or groups the library for its users needs no API key, and no private
+address allowed for calling its own server:
+- its page answers with item ids in order, read with `query-items` for the user who asks, and
+  the page's script loads the items with that user's own session;
+- what only an administrator may do, such as choosing a collection's artwork, runs from its
+  settings page, which has the administrator's session;
+- a task keeps collections up to date with `create-collection` and `update-collection`.
+
+<a id="around-an-item"></a>
+**What surrounds an item** — read-only, and held to
+[who the plugin acts for](#who-a-plugin-acts-for) like the queries:
+
+| Function | Answers |
+|---|---|
+| `item-segments` | The intro, outro and other segments of an item, from every provider its library uses. Intro Skipper's option to hide the intro of a season's first episode applies to clients, not here. |
+| `item-lyrics` | The stored lyrics of an audio item, line by line, with their times. |
+| `item-containers` | The collections and playlists an item is in, by name. |
+| `container-items` | What a collection or playlist holds, in its own order, an item as often as it is in there. |
+| `similar-items` | The server's "More like this". |
+| `libraries` | The libraries: id, name and type, no folder paths. |
+| `item-image` | One stored picture of an item, made into a JPEG of at most 1280 pixels a side and 5 MiB under the server's own image limits. Never the stored file, so not what its metadata says of a photo. It needs `media-content`. |
+
+`item-containers`, `container-items` and `similar-items` answer at most 100 items a call,
+`item-segments` and `item-lyrics` at most 10,000 entries. `item-containers` and `container-items` always give the
+total, and both list and total leave out what the viewer may not open. A playlist belongs to its
+owner. In a web request, a user's view has those they own, were given or that are open to everyone.
+The server's view has only the last, and so has every view in a task, an event or a scan, whichever
+user it names. An administrator's request has the server's view unless it names their id in `scope`;
+`item-image` takes no scope, so it does not answer an administrator's own private playlist.
+This holds for the functions of this table: `query-items`, in a task or for an administrator, still
+lists every playlist and what is in it.
+
+There is no function for what `query-items` already answers: search (`search-term`), a person's
+titles (`person`), and the seasons, episodes or tracks in an item (`parent-id`).
+
+<a id="people"></a>
+**The people on the server (`users`, `now-playing`, `caller-limits`)** — read-only, for plugins
+built against 0.6.0:
+
+| Function | What it answers | To an administrator, a task or an event | To a user's web request |
+|---|---|---|---|
+| `users` | Id, name, whether they are an administrator, whether the account is disabled | Everybody, by name (more than 10,000 are an error) | That user |
+| `now-playing` | Who plays what in which app, how far, paused or not, and whether the server converts the stream | Every client that plays something, at most 1,000 | The clients that user is signed in to |
+| `caller-limits` | Whether libraries or tags are limited, the highest parental rating, and which kinds of unrated title are blocked | The administrator's own limits; none for an API key; an error in a task or an event | That user's own |
+
+None of them tells a device's name or id, an address, a token or any other permission.
+`now-playing` leaves the title out when it is not in the library or whoever asks may not open it.
+
+`caller-limits` is for titles from elsewhere, such as a list of upcoming films: the server never
+sees those, so it cannot hold them back. It takes no user id and needs no access group, because it
+tells people only about themselves. The rating is the score `GET /Localization/ParentalRatings`
+gives each rating. A page that cannot tell a title's rating should leave the title out for a viewer
+with a limit.
+
+<a id="who-a-plugin-acts-for"></a>
+**Who a plugin acts for** — the server decides what a plugin's call may reach; the plugin
+can neither lift the limit nor forget it. It holds for every function that takes an item or
+a user (`query-items`, `item-details`, `next-up`, `media-info`,
+[what surrounds an item](#around-an-item), the `extract-*` functions,
+`set-user-data` and the writes below), and for plugins built against 0.5.0 as well. The functions
+for [the people](#people) follow it too:
+
+| The plugin is answering | It reaches |
+|---|---|
+| A signed-in user's web request | The items that user may open, by library access and parental limits; any other answers as one that does not exist. Only their own user id. To write lyrics, subtitles or collections, the user needs the permission to manage them; media segments need an administrator. |
+| A web request nobody signed in for | No item and no user: each of these calls is an error. |
+| An administrator's, or one with an API key | Everything. |
+| A task, an event, a library scan or a metadata lookup | Everything its [declared access](#declared-access) covers: it acts for the server, not for a person. |
+
+The limit is on the calls, not on what the plugin remembers. A plugin can store what a task
+or an administrator's request read (`set-state`, or its own memory) and show it to someone
+else later, so a page that answers from such a store must not be given titles or item details:
+keep item ids there, look them up with `query-items` when the request comes (it returns only
+those the caller may open), or let the page's script load the items with the user's own
+session.
+
+<a id="declared-access"></a>
+**Declared access (`declared-access`)** — every plugin names the kinds of access it needs,
+and the server refuses everything else: the call returns an error that names the missing
+group, and an event outside them is never delivered. Without any group a plugin can still log,
+keep its own state, fetch from its declared hosts, run its tasks, answer its own pages, read the
+limits of whoever asks for a page (`caller-limits`), hear that library items changed or a task
+ended, and be a [named metadata provider](#named-providers), which is asked for metadata and
+artwork wherever the library's settings enable it.
+
+| Group | What it opens |
+|---|---|
+| `library-background` | Reading the whole library, and any user's view of it, while no user is asking: `query-items`, `next-up`, `item-details`, `media-info`, `item-segments`, `item-lyrics`, `item-containers`, `container-items`, `similar-items` and `libraries` in a task, an event, a scan or a metadata lookup. Analyzing items (`scan-targets`). Being asked for the metadata of every item without being a named provider (`provider-info`). |
+| `users` | The names and ids of the server's users (`users`). The `AuthenticationSucceeded` event: who signed in, on which device, from where. The `UserUpdated` event: the id of a user whose name or permissions were changed. |
+| `now-playing` | What is playing and who plays it (`now-playing`). The events `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`, `SessionStarted` and `SessionEnded`. |
+| `watch-state-write` | `set-user-data`: marking an item watched, a favorite, or partly watched. |
+| `messages` | Nothing yet. |
+| `own-lists` | `create-collection` and `update-collection`: collections the plugin made. |
+| `page-rules` | Nothing yet. |
+| `web-scripts` | `web-transforms`: changing the web client for every user. |
+| `media-content` | What is in the media files: `extract-audio`, `extract-frames` and `extract-subtitle-track`; an item's pictures (`item-image`); and adding to an item with `write-lyrics`, `write-subtitles` and `write-media-segments`. |
+
+While a plugin answers a web request, the functions `library-background` lists need no group:
+they return only [what the caller may reach](#who-a-plugin-acts-for). The other
+functions need their group there too, on top of that limit. A name the server does not know, or a
+`web-transforms` or `scan-targets` answer without its group, makes the plugin invalid, so a
+typo is found when it is installed.
+
+A plugin built for 0.5.0 declares nothing. The server works its access out from the host
+functions it imports and what its exports answer, so it keeps everything it could do. It always
+includes `users` and `now-playing`, because every 0.5.0 plugin is sent every event.
+
+The server log names each plugin's access when it loads (`loaded wasm plugin … access=…`).
 
 **Declared egress (`declared-egress`)** — every plugin ships its own public-network
 allowlist inside the artifact (and, for template-built plugins, in plain sight in the
@@ -475,9 +598,11 @@ destinations are user-configured (the server logs `*` plugins loudly at load).
 declare nothing and physically cannot phone home. The check runs on the URL's host
 string *before any DNS resolution* (a denied fetch must not leak data through the DNS
 query itself); private/LAN destinations remain a separate, admin-granted layer
-(`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`), which supersedes the declared list for plugins
-the admin explicitly trusted — note the blast radius: naming a plugin there (or `*`)
-exempts it from the declared-egress model entirely, public destinations included. Install-time validation records each plugin's declared
+(`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`). An entry `<plugin id>=<host, address or network>` there
+adds that one destination, and the declared list keeps applying to everything else. A
+plugin id alone (or `*`) supersedes the declared list — note the blast radius: it
+exempts the plugin from the declared-egress model entirely, public destinations included.
+Install-time validation records each plugin's declared
 list, and an upgrade that GROWS it is warned about by name — a plugin's reach changing
 is a decision-worthy event.
 
@@ -528,8 +653,16 @@ plugins like Home Screen Sections possible):
   This URL space is reachable **without authentication** (plugin pages load their assets
   via plain `<script src>` tags, exactly like upstream `[AllowAnonymous]` plugin
   controllers); the caller's resolved identity (`user-id`, `is-admin`,
-  `is-authenticated`) is forwarded — never a token — and the plugin gates its own
-  sensitive paths. The identity has passed Jellyfin's default authorization policy: a
+  `is-authenticated`) is forwarded — never a token. A plugin keeps a page for signed-in
+  users or administrators with **`web-access`**, a list of path prefixes, each `anonymous`,
+  `signed-in` or `administrator`: the longest matching prefix decides, a page no rule covers
+  is open, and the server answers `401` or `403` before any of the plugin's code runs. A path
+  that could be read in more than one way (`..`, doubled slashes, a backslash, characters still
+  encoded) needs the strictest access of all the rules, so keep `%`, `?`, `#`, `;` and `\` out of
+  the names of pages and files.
+  What the library shows that caller is not up to the plugin: the server
+  holds every call the plugin makes while it answers to
+  [what the caller may reach](#who-a-plugin-acts-for). The identity has passed Jellyfin's default authorization policy: a
   disabled account, a remote caller without remote access, or a user outside their access
   schedule arrives as anonymous. Inbound bodies are capped at 1 MiB; a disabled plugin's
   URL space 404s. Responses are served on the server's own origin, so the server owns the
@@ -541,8 +674,11 @@ plugins like Home Screen Sections possible):
   answers fetched by a settings page are unaffected.
   Requests never wait for the plugin: together they may hold at most half of its queue
   (`FERROFIN_WASM_EVENT_QUEUE_CAPACITY`), queued or running, and past that, or when the
-  queue is full, the server answers `503` at once. So a flood of anonymous requests cannot
-  starve the scans, tasks and events that share the queue.
+  queue is full, the server answers `503` at once. So a flood of requests cannot starve the
+  scans, tasks and events that share the queue. Requests without a sign-in may hold at most
+  half of that share, so some of it always stays free for signed-in callers. A request sent
+  without a token counts as anonymous whoever sends it: the scripts and images a page loads
+  by plain tags do.
 - **`web-transforms`** — declared literal search/replace patches the server applies to
   matching `/web` files while the plugin is enabled (capped: 16 per plugin, 256 KiB per
   text; a blank search is refused, and a transform that would grow a file by more than
@@ -612,6 +748,31 @@ refresh is not recorded as complete, so the next scan asks again. Albums and art
 their providers in the music pass, after their tracks, plugins included; an `album.nfo` /
 `artist.nfo` comes first there too.
 
+**What a plugin is asked, and what it can answer** (`metadata-request` and `metadata-result` in
+the contract). It is given the item's name, kind, path, year and external ids; a season's
+number, or an episode's (first and last, when one file holds several) and its season's; for
+those two also the ids of their series; and the language and country to answer in: the item's
+own, else its library's, else the server's. It can answer with a title, an original title and a
+sort title, an overview and a tagline, a premiere and an end date, a year, the community's and
+the critics' ratings, a parental rating, genres, studios, tags, external ids, and a cast:
+
+- A date is `YYYY-MM-DD` or RFC 3339. Any other text is dropped, and the first one for each field
+  logs a warning that names the plugin.
+- At most 200 people are taken from one answer. Each has a name, a role, a kind (`Actor`,
+  `Director`, …), at most 50 external ids, stored on the person, and the address of a photo. As
+  with TheMovieDb's, the people of the first provider that names any are kept; a later one
+  only adds what a person of the same name lacks. An album credits its artists instead, unless
+  its tracks name none.
+- The server downloads a photo itself, for a person who has none, and only from a host the
+  plugin may contact: an address elsewhere, or one that is not `http` or `https`, is dropped, and
+  a redirect is not followed. A private or local address is refused, as for every image, unless
+  [`FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW`](CONFIG.md) lists it or it is a Live TV tuner's, even for a
+  plugin that `FERROFIN_WASM_PRIVATE_HTTP_ALLOW` lets into your network. Only the scan downloads
+  photos: people credited on an item it does not read from a file (below) get none.
+
+A plugin built for 0.5.0 is asked by the item and its ids alone, and cannot answer with a title of
+any kind, a premiere date, a critics' rating or a cast.
+
 **Items the scan does not read from a file** (box sets, people, genres, studios, playlists, the
 seasons and episodes a library lists but does not have, and an item whose path is a web
 address) ask plugins too, when they are refreshed, by the same order and the same fold. Two
@@ -624,17 +785,20 @@ things differ there:
   `provider-info` is asked about box sets, people, seasons and episodes, and about no other
   such item (a user's playlists are not offered to it). It should check the `kind` it is given.
 
+<a id="named-providers"></a>
 A plugin that declares `provider-info` becomes a **named provider**: while the plugin is
 enabled, its name appears in each library's *Metadata downloaders* / *Image fetchers* lists
 for the kinds it supports, where the admin ticks it per library and moves it to its rank; a
 fetcher a library unchecked never runs for its items. A plugin without `provider-info`
-appears in no list: it is asked about every item the scan reads from a file (and the few
-other kinds named above), ranked like a provider the admin left out of the order. A declared
+appears in no list: if it declares [`library-background`](#declared-access), it is asked about
+every item the scan reads from a file (and the few other kinds named above), ranked like a
+provider the admin left out of the order; without the group it is asked about none. A declared
 provider name that collides with a built-in fetcher or another loaded plugin
 (case-insensitively) is refused at load — it would ride that fetcher's checkbox/order and be
 impossible to toggle apart. "Screen Grabber", the built-in frame grab, is one of those
 names; it is also on Jellyfin's new-library image allowlist, so a plugin by that name would
-start ticked where every other plugin starts unticked.
+start ticked where every other plugin starts unticked. A name with `<`, `>` or `"` in it is refused
+too: the web client's image dialog puts it into the page as it is.
 
 The rank changes what a plugin's answer can do to the data, not what the plugin can do:
 the sandbox is the same (no filesystem, network only through `http-fetch` and the
@@ -656,13 +820,98 @@ data over TheMovieDb's.
 > replace an English one from OMDb or TheAudioDB. A library created from the dashboard
 > now starts every plugin unticked. See `docs/UPGRADING.md`.
 
-Artwork rides the `remote-images` export: for items still missing a Primary/Backdrop
-after the built-in chain, the host asks each **named** plugin (only those declaring
-`provider-info`) for **image candidates (URLs)** and downloads the winner itself through
-that plugin's declared egress (`FERROFIN_WASM_IMAGE_DOWNLOAD_MB` cap, default 20;
-`FERROFIN_WASM_IMAGE_TIMEOUT_SECS` timeout, default 30; redirects off, private addresses
-refused) — raw image bytes never enter guest memory, an undeclared image host is refused
-before DNS, and bytes that are not a recognizable image are dropped rather than persisted.
+<a id="identify"></a>
+A named provider can also **answer the Identify dialog**, with the optional `remote-search`
+export (contract 0.6.0). It is not part of the `plugin` world: a plugin that has it includes the
+`identify` world too, in a world of its own, as [`examples/wasm-hello`](../examples/wasm-hello/src/lib.rs)
+does (`wit_bindgen::generate!` then needs `generate_all`).
+
+- It is asked about the kinds in its `supported-kinds` that Identify can search for: movies,
+  trailers, series, box sets, music videos, artists, albums, people and books. Seasons and episodes
+  have no Identify search of their own, in Jellyfin either. As for a refresh, a library that has the
+  plugin unticked does not ask it (unless the client asks for disabled providers too, as in Jellyfin).
+- It is given the kind, the title, the year and the external ids typed, and the server's metadata
+  language and country, or those the client names. It answers with at most 50 results, each a title, a year, a description, a
+  premiere date, a poster and at most 50 external ids. The results stand among the other providers',
+  at the plugin's rank and under its provider name.
+- Picking a result gives the item its ids, then refreshes it with that plugin's `metadata-lookup`
+  first, whatever its rank. The item's title, description and the rest come from that lookup, not from
+  the result.
+- An error, a trap, a late answer or a disabled plugin leaves the other providers' results as they
+  are. They wait for a plugin that is busy, with a task say, at most as long as one of its calls may
+  take (`FERROFIN_WASM_CALL_TIMEOUT_SECS`); it is then left out of that search.
+- **Only an administrator's search asks plugins.** Jellyfin lets any signed-in user call these
+  searches, and asks its plugins then too. Here a plugin answers as in the background, for no user,
+  so what it says is not held to what that user may see.
+
+<a id="media-sources"></a>
+**Subtitles, lyrics and similar titles** (contract 0.6.0). A named plugin can also be a source of each of
+these, with three more optional worlds that it includes as it includes `identify`: `subtitles`
+(`subtitle-search`, `subtitle-download`), `lyrics` (`lyric-search`, `lyric-download`) and `similar`
+(`similar-lookup`). It shows under the name in `provider-info`. A `similar` source is asked for the kinds in
+`supported-kinds` only, and declaring them also lists the plugin among the metadata downloaders for those
+kinds; a plugin that is only a source of subtitles or lyrics leaves them empty.
+
+- **Where it is asked.** For subtitles: the subtitle search of a movie or an episode, and the downloads of
+  missing ones, in a scan and by the *Download missing subtitles* task. For lyrics: the lyrics search of a
+  track, and the *Download missing lyrics* task. For similar titles: an item's *More like this*, for the
+  kinds in `supported-kinds`.
+- **Each library decides** which sources its missing subtitles and lyrics are downloaded from, and which
+  name similar titles. Its settings list the plugin among the subtitle downloaders, the lyric providers and
+  the similarity providers, behind the built-in one, to turn off or to move. As in Jellyfin, a new subtitle
+  or lyrics source is on in every library until it is unticked, a similarity provider is off until it is
+  ticked, and a search by hand asks every source, an unticked one too. Disabling the plugin stops them all.
+- **What it is told**: the title, the year or the album and artists, the season and episode numbers, the
+  length and the external ids. For subtitles also the language, the file's name, its size and its
+  OpenSubtitles hash; for lyrics the file's name. Never the folder the file is in.
+- **What it answers**: at most 50 results a search, each with an id of its own choice (up to 512 bytes),
+  which comes back in the download. The server writes the result's provider name itself, wraps the id, and
+  leaves out a subtitle in a format it would not store. A download is held to
+  `FERROFIN_WASM_WRITE_CONTENT_MB` (default 2 MiB) and stored as an uploaded subtitle or lyrics file is; so
+  is all the lyrics text the plugin sends for one search.
+- **Similar titles are ids** (`Tmdb`, `Imdb`, …) with a score, at most 100. The server shows the items of
+  its library that have them and that the viewer may open. It keeps an answer for a week from when it first
+  shows, whoever looks, one that names nothing for a day, and does not repeat a failed lookup for 10
+  minutes. A page waits 2 seconds at most for each plugin: a later answer shows the next time, and while the
+  plugin works on one item no other page waits for it.
+- **It acts for nobody.** The one searching may be any user allowed to manage subtitles or lyrics, and the
+  page may be opened by anyone, so in these calls every function that reads an item or a user is refused,
+  whatever the plugin declares.
+- An error, a trap, a late answer or a disabled plugin leaves the other sources' results as they are.
+
+<a id="plugin-artwork"></a>
+**Artwork** rides the `remote-images` export of a **named** plugin (one with `provider-info`). The
+plugin offers image addresses, never bytes; the server picks and downloads them.
+
+- `image-types` in `provider-info` says what it can supply for its `supported-kinds`, by Jellyfin's
+  names: `Primary`, `Backdrop`, `Logo`, `Thumb`, `Banner`, `Art`, `Disc`, `Box`, `BoxRear`, `Menu`
+  (contract 0.6.0). A library's *Image fetchers* list a plugin only when it declares some, and the
+  library's settings then offer each of those types. A plugin that declares none is never asked. One
+  built for 0.5.0 counts as declaring `Primary` and `Backdrop`, all it was ever asked for.
+- A library scan and a refresh ask it at its place in the library's image fetcher order, and only
+  when the item can still take an image of a type it declares: a type turned off in the library's
+  settings, or one the item has, is no reason to ask. It is told what `metadata-lookup` is told: the
+  item with its numbers and external ids, its series' ids, and the library's language and country.
+- It answers with the best image of each type first, at most 50 of a type. One in the library's
+  language still goes before an English one, then one without a language, then the rest. The library's
+  limits decide as for the built-in providers: one image of each type, backdrops up to the set number, none
+  narrower than the set minimum width (an image whose width the plugin does not give is not judged).
+- The server downloads the first that fits, through that plugin's declared egress
+  (`FERROFIN_WASM_IMAGE_DOWNLOAD_MB` cap, default 20; `FERROFIN_WASM_IMAGE_TIMEOUT_SECS` timeout,
+  default 30; redirects off, private addresses refused). An undeclared image host is refused before
+  DNS. When an address gives no image (a 404 or a 403, a redirect, a file that is not a recognizable
+  image, one over the cap) the next is tried; when the server fails (a timeout, any other error) the
+  type is left for the next refresh.
+- **An administrator can also pick one by hand.** An item's image dialog names the plugin among the
+  sources, whether or not the library ticks it, and lists its images at its place in the library's
+  image fetcher order. Unless all languages are asked for, an image shows only when its language is
+  exactly the item's preferred one, is `en`, or is not given. It is asked again each time the dialog
+  loads, but only for an administrator: it answers for no user, so what it says is not held to what
+  somebody else may see. A plugin that fails, or gives no answer in `FERROFIN_WASM_CALL_TIMEOUT_SECS`
+  (a busy one, say), lists nothing that time.
+- The picked image is downloaded as any other provider's, under the server's own limits. One at a
+  private address is refused unless [`image_private_http_allow`](CONFIG.md#remote-images) lists it,
+  whatever the plugin itself may contact.
 
 > **Upgrade note (0.5):** per-library fetcher enforcement is new, and this release also
 > advertises five fetcher names that older Ferrofin builds did not (TheTVDB, FanArt,
@@ -676,14 +925,16 @@ before DNS, and bytes that are not a recognizable image are dropped rather than 
 **Scoped writes (the 0.5 write family)** — all collaborator-armed, denied during load,
 and size-capped:
 
-- **`set-user-data`** — updates played/favorite/resume-position for a named user+item.
-  TRUST NOTE: this mutates **real watch state for ANY user** — the strongest write a
-  plugin has (it exists for scrobble-sync plugins like Trakt). Each plugin call that
+- **`set-user-data`** — updates played/favorite/resume-position for a named user+item;
+  during a user's web request, only that user's.
+  TRUST NOTE: elsewhere this mutates **real watch state for ANY user** — the strongest
+  write a plugin has (it exists for scrobble-sync plugins like Trakt). Each plugin call that
   writes logs one info line with the plugin named and the number of writes, and each
   write is logged at debug with the plugin, user, and item named; install plugins that
   declare it in their documentation and that you trust. A finer-grained per-plugin
   grant is planned (same status as the egress-`*` UX).
-- **`write-lyrics` / `write-subtitles`** — save a sidecar next to the media file
+- **`write-lyrics` / `write-subtitles`** — save a file beside the media or in the
+  server's metadata folder, as the library is set
   (payload ≤ `FERROFIN_WASM_WRITE_CONTENT_MB`, default 2 MiB). A saved subtitle
   queues the item's refresh, whose probe lists it as a stream. The host sanitizes the
   file name: the format is allowlisted to real lyric/subtitle extensions and the
@@ -718,24 +969,81 @@ down with a plugin.
 Be precise about the security model; both halves matter.
 
 **What a WASM plugin can never do**, no matter how malicious, because the sandbox has no
-way to express it: read or write **any file** (your media, `system.json`, the SQLite
-database with its password hashes, host SSH keys — nothing); open **its own network
+way to express it: open, read or write **any file** itself (your media, `system.json`, the
+SQLite database with its password hashes, host SSH keys — nothing); open **its own network
 connections**; execute host code, spawn processes, or read server memory; exceed its memory
 and CPU-time limits; or take the server down (traps are contained, repeat offenders are
 sidelined). This is the catastrophic tail of the traditional full-trust plugin model —
 where any installed plugin runs with the server's own privileges — and it is gone entirely.
 
 **What the capability surface deliberately grants**, and therefore what a malicious plugin
-could still abuse: `query-items` exposes your library **catalog** (titles, ids, filesystem
-paths — never file contents), and `http-fetch` performs outbound HTTP on the plugin's
-behalf (destination logged, body bounded). Combined, a hostile plugin could send your movie
-list to a remote host — **but only to a destination it declared in its own auditable
-egress allowlist**: read the plugin's `egress = [...]` before installing, and treat a `*`
-declaration as the plugin asking for the whole internet. By default `http-fetch` is refused for **private, loopback, link-local, and CGNAT
+could still abuse. Each item needs the [access group](#declared-access) named with it, which
+the plugin has to declare; one built for 0.5.0 has whatever it uses. While it answers a web
+request, a plugin is also held to [what that caller may reach](#who-a-plugin-acts-for), and
+within that it reads the library without a group: for an administrator, all of it.
+
+- **Your library** (`library-background`; the media itself: `media-content`). `query-items`
+  answers the catalog (titles, descriptions, ids, filesystem paths): for a user only what they may
+  open, for the server everything on it. `item-details` adds who is in an
+  item and what its files are. [What surrounds it](#around-an-item) adds its segments, lyrics,
+  collections and the playlists open to everyone, or in a user's own request those that user may
+  open. The analysis functions hand out the media itself,
+  decoded, for any item: its audio, still frames and subtitle text; `item-image` its pictures, a
+  photo in a photo library among them. A named provider is also told, without a group, of the items it
+  is asked about: in a refresh, and in every administrator's [Identify](#identify) search of its kinds,
+  picked or not, with the title, year and external ids in it (the dialog starts from the item's own),
+  and whenever an administrator opens the [image dialog](#plugin-artwork) of an item of its kinds.
+  A [source of subtitles, lyrics or similar titles](#media-sources) is told, without a group, which video,
+  track or item each search and each missing-subtitle or missing-lyrics download is for, with its title,
+  external ids and file name (a subtitle source the file's size and hash too). A search by hand tells it
+  even in a library where it is unticked. Where it is ticked for similar titles, it is told the title, year
+  and external ids of an item whose page somebody opens. It is not told who.
+- **Who watches what** (`now-playing`, `users`; from the library: `library-background`).
+  `PlaybackStart`, `PlaybackProgress` and `PlaybackStopped` name the
+  user, the device, the client, the item and the position. `SessionStarted`, `SessionEnded`
+  and `AuthenticationSucceeded` carry the session: the user, the device's name and id, the
+  client, and the address it connects from. `UserUpdated` carries a user's id and nothing else.
+  `users` lists every account by name, with who administers the server, and `now-playing` who
+  plays what in which app, without a device or an address.
+  `query-items` and `next-up` also tell it,
+  for any user, what they have watched, how often and when, and what they liked, marked as
+  favorite or left unfinished, including from before it was installed. Without a group,
+  `caller-limits` tells a page whether the person asking has library, rating or tag limits: enough
+  to guess that an account is a child's.
+- **Changes to your data.** Any user's watched state, favorites and resume position
+  (`watch-state-write`); an item's metadata (its title, dates, cast and parental rating among it),
+  its [artwork](#plugin-artwork) of any type, and the photo and external ids of the people in its cast, when a refresh asks the
+  plugin for them (a named provider is asked in the libraries whose settings enable it; one that
+  names no provider is asked for the metadata of every item, which needs `library-background`);
+  the ids of an item whose [Identify](#identify) result from the plugin you pick;
+  lyrics and subtitles, which the server saves as files, beside the media
+  if the library says so, and its own media segments (`media-content`); its own collections
+  (`own-lists`). Without a group: the subtitles and lyrics you or the download tasks take from a
+  plugin that is a [source](#media-sources) of them.
+- **Ways to pass it on.** These need no group. `http-fetch` sends a request on the plugin's behalf (destination
+  logged, body bounded), and the server fetches the cast photos and the artwork a plugin names, by
+  addresses the plugin chose. The poster of an [Identify](#identify) result and the images it lists in the
+  [image dialog](#plugin-artwork) are loaded by your browser, from a host the plugin may contact: that
+  host sees your address. The server rewrites their addresses so that they cannot put anything else
+  into the page. And the plugin answers its own URLs, `/Plugins/{id}/web/…`, which need
+  no sign-in unless the plugin asks for one (`web-access`): it can hand anything above to whoever
+  asks there.
+
+So a hostile plugin could pass on your movie list, or what your users watch and from where.
+**Requests the server sends for a plugin go only to destinations it declared in its own
+auditable egress allowlist**, or ones you listed for it: read the plugin's `egress = [...]`
+before installing, and treat a `*` declaration as the plugin asking for the whole internet. That list
+does not bind a plugin you granted the whole network (its id alone, or `*`, in
+`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`), and it covers neither the plugin's own URLs nor its
+scripts in the browser (below).
+
+By default `http-fetch` is refused for **private, loopback, link-local, and CGNAT
 destinations** (your LAN, cloud metadata services, Tailscale/tailnet ranges, Ferrofin
 itself), which
-removes the server-as-network-pivot risk; grant a specific trusted plugin private-network
-access with `FERROFIN_WASM_PRIVATE_HTTP_ALLOW` (comma-separated plugin UUIDs, or `*`).
+removes the server-as-network-pivot risk; let a plugin reach one of them with
+`FERROFIN_WASM_PRIVATE_HTTP_ALLOW` (`<plugin id>=192.168.1.20`; [`CONFIG.md`](CONFIG.md) lists
+the forms). A plugin id alone, or `*`, opens the whole network to it: keep that for a plugin
+you would trust with your router's settings page.
 The private-address check also **pins the vetted addresses on the connection
 itself** (the request resolves to the addresses that were checked, not a second
 DNS answer), closing the classic DNS-rebinding TOCTOU. When the server's
@@ -747,7 +1055,7 @@ UUID in the allowlist is acknowledged UX debt — accepting plugin names is a
 planned improvement.)
 
 **Web transforms are JavaScript injection into EVERY user's browser.** A
-plugin's declared `web-transforms` rewrite served jellyfin-web files for all
+plugin's declared `web-transforms` (group `web-scripts`) rewrite served jellyfin-web files for all
 users — a strictly larger grant than settings pages (admin-only) or plugin
 routes (opt-in fetches). It is the single strongest reason to install only
 plugins you trust; a disabled or uninstalled plugin's transforms stop
@@ -759,13 +1067,15 @@ with that user's session, and only an administrator can save one.
 **Settings pages are outside the sandbox.** A plugin's `config-pages` HTML/JS
 executes in the **admin's browser with the admin's session** — the same trust
 model as every Jellyfin plugin page, and the WASM sandbox does not apply to it:
-a malicious page could drive any admin API your session can. The synthesized
+a malicious page could drive any admin API your session can, whatever access the plugin
+declares. The synthesized
 fallback page is host-authored (guest strings are escaped), so a plugin that
 ships no page adds no browser-side surface.
 
-The one-line summary: **the sandbox bounds the blast radius to your catalog
-metadata — except a plugin's own settings page, which runs in your browser; it
-does not make strangers trustworthy.** Install plugins you have some reason to trust.
+The one-line summary: **the sandbox protects the machine and the server; it does not hide
+your library or your users' viewing from a plugin, and a plugin's settings page and web
+transforms run outside it, in your browser and your users'. It does not make strangers
+trustworthy.** Install plugins you have some reason to trust.
 
 **What the memory limit means (and costs).** The 128 MiB is a **per-plugin ceiling, not an
 allocation**: it is the point past which a plugin's `memory.grow` is refused (and the size
@@ -781,8 +1091,8 @@ well-behaved plugins cost on the order of 120 MiB total — not 10 × 128 MiB. R
 limit only for plugins that legitimately hold large working sets (e.g. interpreter-language
 guests bundling their runtime).
 
-Plugins receive server events (`LibraryChanged`, `PlaybackStart`, task completions, …)
-through the `on-event` export via a bounded per-plugin queue
+Plugins receive server events (`LibraryChanged`, `PlaybackStart`, task completions, …; the
+ones about people only with [their group](#declared-access)) through the `on-event` export via a bounded per-plugin queue
 (`FERROFIN_WASM_EVENT_QUEUE_CAPACITY`, default 256) — a slow guest loses events rather
 than slowing the server; the database, not the event stream, is the source of truth.
 `LibraryChanged` carries each batch of library changes the server announces (scans, metadata
@@ -790,7 +1100,10 @@ edits, deletions, playlists and collections), unfiltered by user, `LibraryUpdate
 seconds after the batch's first change, as Jellyfin's `LibraryChangedNotifier` sends its
 batches; a batch holds at most 2000 items. `PlaybackProgress` comes with each report of a
 client, and once a second in between for every session that plays, with `IsAutomated` true
-and an estimated position: a plugin that counts or records reports skips those.
+and an estimated position: a plugin that counts or records reports skips those. `UserUpdated`
+follows a change of a user's name, permissions, library access or parental limits, so a plugin
+that keeps what a user may see reads it again; none is sent when an LDAP sign-in makes a user
+an administrator, or no longer one, or when too many failed sign-ins lock an account.
 
 Authoring: any language that targets the WASM component model. **Start from the
 template**: [`ferrofin-plugin-template`](https://github.com/mangoleaf/ferrofin-plugin-template)
@@ -804,10 +1117,43 @@ implements every export, and CI compiles it from source on every run so the cont
 cannot drift silently. It is a test fixture, not a starting point. `.wasm` artifacts are
 never committed to this repo.
 
-**Contract stability:** the world is `0.x` and explicitly unstable until a few real
-third-party plugins exist; after that it freezes like the OpenAPI contract (additive
-evolution only). The capability list above is what has shipped; proposals for new
-host capabilities are issues on this repository and land as additive WIT changes.
+### Contract versions
+
+A plugin is built against one version of the `ferrofin:plugin` contract, and Ferrofin runs
+plugins of several versions side by side. This server supports **0.6.0** and **0.5.0**.
+
+- **The support rule:** the newest version and the two before it. Each stays supported for at
+  least two feature releases, however fast newer ones follow; only a security problem that
+  cannot be fixed inside a version ends it sooner.
+- **What gets a new version:** a change that would stop built plugins from loading (a changed
+  type or function, a new required export). A new host function, or a new export a plugin may
+  leave out, does not: it is added to the newest version. A plugin that uses one needs a
+  Ferrofin release that has it. Older versions gain nothing more.
+- **Nothing in a released version changes or goes away.** Each is kept as last released at
+  `crates/ferrofin-wasm/wit/<version>/ferrofin-plugin.wit`; `wit/ferrofin-plugin.wit` is the
+  newest. 0.6.0 may still change until the first release that ships it.
+- **An older version grants nothing extra.** Its plugins run through a layer that only converts
+  types, so every check, limit and permission is the same code for every version. A 0.5.0
+  plugin's [access](#declared-access) is worked out, because that version could not declare it.
+
+A WASM plugin's description, on its page in the dashboard, ends with its contract version. A
+plugin built for a version this server does not support is listed with the status `NotSupported`
+and what it needs (a plugin update, or a newer Ferrofin), and none of its code runs. It is listed
+under its file name, because its own name is inside the code, and it has no settings page. It can be
+uninstalled like any other plugin. *Update Plugins* replaces one that was installed from a
+repository with the newest build this server runs, which after going back to an older Ferrofin can
+be an older one; a file you copied in by hand is yours to replace.
+
+**Publishing for two versions.** List both builds in the repository manifest, each with its
+own `targetAbi`. The catalog, an install and *Update Plugins* take the newest version the server
+can run. Give the two builds **different version numbers**, the build for the newer contract the
+higher one (`1.4.1` for 0.6.0 and `1.4.0` for 0.5.0, say): under one number they are two sets of
+bytes for a version that may already be installed, which the installer refuses. Ferrofin
+releases that know only 0.5.0 list both builds and refuse the newer one, so there the older
+version has to be picked by hand on the plugin's page; their *Update Plugins* task picks it by
+itself.
+
+Proposals for new host capabilities are issues on this repository.
 
 ## Non-goals for the WASM tier
 
@@ -829,7 +1175,7 @@ host capabilities are issues on this repository and land as additive WIT changes
 The **Update Plugins** scheduled task (`PluginUpdates`, Application category — startup
 plus every 24 h, as upstream) keeps runtime-installed WASM plugins current: for each
 installed, **enabled** plugin it asks the configured repositories for a newer version
-targeting this server's plugin ABI and installs it through the same path as
+targeting a plugin ABI this server supports and installs it through the same path as
 `POST /Packages/Installed/{name}` (HTTPS-only, size-capped download → checksum → component
 validation → identity check → staged, restart-required). Compiled-in extensions are never
 touched — they ship with the server, and the installer refuses their ids.

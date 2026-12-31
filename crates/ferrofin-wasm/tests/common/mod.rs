@@ -3,6 +3,7 @@
 //! recording segment store) and a loopback one-shot HTTP server.
 #![allow(dead_code)] // each test binary uses a subset
 
+use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -10,12 +11,18 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_model::data::BaseItemKind;
+use ferrofin_model::dto::MediaSourceInfo;
+use ferrofin_model::entities::{ImageType, MediaStreamType};
+use ferrofin_model::entities_media::MediaStream;
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::media_segments::MediaSegmentManager;
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::plugins::{PluginDescriptor, PluginImage, PluginManager};
+use ferrofin_wasm::bindings::HostState;
+use ferrofin_wasm::capabilities::Collaborators;
 
 /// A one-shot loopback HTTP server: returns (url, join-handle yielding the
 /// raw request bytes). Responds with `status` and `body`.
@@ -228,6 +235,14 @@ impl LibraryManager for OneMovieLibrary {
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
         unimplemented!("stub")
     }
+    async fn provider_ids_for_items(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<(String, String)>>, ServiceError> {
+        let ids = [("Tmdb", "12345"), ("Imdb", "tt1")];
+        let ids = ids.map(|(name, id)| (name.to_owned(), id.to_owned()));
+        Ok(item_ids.iter().map(|id| (*id, ids.to_vec())).collect())
+    }
     async fn update_items(
         &self,
         _items: &[BaseItemEntity],
@@ -329,6 +344,8 @@ impl LibraryManager for OneMovieLibrary {
 /// Segment stub: records deletes and creates.
 #[derive(Default)]
 pub struct RecordingSegments {
+    /// How many more segments than one every item has.
+    pub more: Mutex<usize>,
     pub deleted: Mutex<Vec<(Uuid, String)>>,
     pub created: Mutex<Vec<(MediaSegmentDto, String)>>,
     /// A plugin uninstalled just before a producer's output is kept, which is
@@ -393,11 +410,20 @@ impl MediaSegmentManager for RecordingSegments {
     }
     async fn get_segments(
         &self,
-        _item_id: Uuid,
-        _type_filter: Option<&[MediaSegmentType]>,
-        _filter_by_provider: bool,
+        item_id: Uuid,
+        type_filter: Option<&[MediaSegmentType]>,
+        filter_by_provider: bool,
     ) -> Result<Vec<MediaSegmentDto>, ServiceError> {
-        Ok(Vec::new())
+        // Every type, of the providers the library uses.
+        assert_eq!((type_filter, filter_by_provider), (None, true));
+        let intro = MediaSegmentDto {
+            id: Uuid::nil(),
+            item_id,
+            type_: MediaSegmentType::Intro,
+            start_ticks: 50_000_000,
+            end_ticks: 900_000_000,
+        };
+        Ok(vec![intro; 1 + *self.more.lock().unwrap()])
     }
     async fn has_segments(&self, _item_id: Uuid) -> Result<bool, ServiceError> {
         Ok(false)
@@ -434,8 +460,11 @@ pub struct StubUsers;
 
 #[async_trait::async_trait]
 impl ferrofin_traits::library::UserManager for StubUsers {
+    /// One more than `users` lists.
     async fn get_users(&self) -> Result<Vec<UserEntity>, ServiceError> {
-        unimplemented!("stub")
+        Ok((0..=10_000)
+            .map(|n| test_user(Uuid::from_u128(n)))
+            .collect())
     }
     async fn initialize(&self) -> Result<(), ServiceError> {
         unimplemented!("stub")
@@ -498,12 +527,16 @@ impl ferrofin_traits::library::UserManager for StubUsers {
     async fn get_password_reset_providers(&self) -> Result<Vec<NameIdPair>, ServiceError> {
         unimplemented!("stub")
     }
+    /// Nobody in particular, without a policy.
     async fn get_user_dto(
         &self,
         _user: &UserEntity,
         _server_id: Option<String>,
     ) -> Result<UserDto, ServiceError> {
-        unimplemented!("stub")
+        Ok(UserDto {
+            policy: None,
+            ..Default::default()
+        })
     }
     async fn update_configuration(
         &self,
@@ -550,27 +583,7 @@ impl ferrofin_traits::library::UserDataManager for StubUserData {
         _item_ids: &[Uuid],
         _user_id: Uuid,
     ) -> Result<std::collections::HashMap<Uuid, UserItemDataDto>, ServiceError> {
-        Ok(_item_ids
-            .iter()
-            .map(|id| {
-                (
-                    *id,
-                    UserItemDataDto {
-                        rating: None,
-                        played_percentage: None,
-                        unplayed_item_count: None,
-                        playback_position_ticks: 1230,
-                        play_count: 2,
-                        is_favorite: true,
-                        likes: None,
-                        last_played_date: None,
-                        played: true,
-                        key: String::new(),
-                        item_id: *id,
-                    },
-                )
-            })
-            .collect())
+        unimplemented!("stub")
     }
     async fn update_play_state(
         &self,
@@ -601,6 +614,111 @@ impl ferrofin_traits::library::UserDataManager for StubUserData {
         _item_id: Uuid,
     ) -> Result<(), ServiceError> {
         unimplemented!("stub")
+    }
+}
+
+/// Projects every row as an item with one credit, a poster and two backdrops,
+/// two files and, for a user, one watch state, and keeps the user each page was
+/// projected for.
+#[derive(Default)]
+pub struct StubDto {
+    pub users: Mutex<Vec<Option<String>>>,
+}
+
+#[async_trait::async_trait]
+impl ferrofin_traits::dto::DtoService for StubDto {
+    async fn get_base_item_dto(
+        &self,
+        _item: &BaseItemEntity,
+        _options: &DtoOptions,
+        _user: Option<&UserEntity>,
+        _owner_id: Option<Uuid>,
+    ) -> Result<BaseItemDto, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn get_base_item_dtos(
+        &self,
+        items: &[BaseItemEntity],
+        options: &DtoOptions,
+        user: Option<&UserEntity>,
+        _owner_id: Option<Uuid>,
+        _skip_visibility_check: bool,
+    ) -> Result<Vec<BaseItemDto>, ServiceError> {
+        self.users.lock().unwrap().push(user.map(|u| u.id.clone()));
+        let credit = ferrofin_model::dto::BaseItemPerson {
+            name: Some("Kristen Wiig".to_owned()),
+            role: Some(String::new()),
+            id: Uuid::nil(),
+            type_: ferrofin_model::data::PersonKind::Actor,
+            primary_image_tag: None,
+            image_blur_hashes: None,
+        };
+        let stream = |stream_type, codec: &str| MediaStream {
+            stream_type,
+            codec: Some(codec.to_owned()),
+            language: Some("eng".to_owned()),
+            ..MediaStream::default()
+        };
+        let version = |name: &str, media_streams| MediaSourceInfo {
+            name: Some(name.to_owned()),
+            path: Some(format!("/media/{name}.mkv")),
+            container: Some("mkv".to_owned()),
+            size: Some(7_000_000_000),
+            bitrate: Some(9_000_000),
+            media_streams,
+            ..MediaSourceInfo::default()
+        };
+        let atmos = MediaStream {
+            channels: Some(8),
+            profile: Some("Dolby TrueHD + Dolby Atmos".to_owned()),
+            ..stream(MediaStreamType::Audio, "truehd")
+        };
+        let hdr = MediaStream {
+            width: Some(3840),
+            height: Some(2160),
+            profile: Some("Main 10".to_owned()),
+            color_transfer: Some("smpte2084".to_owned()),
+            ..stream(MediaStreamType::Video, "hevc")
+        };
+        let versions = vec![
+            version("Secret cut", vec![hdr, atmos]),
+            version("Theatrical", vec![stream(MediaStreamType::Subtitle, "srt")]),
+        ];
+        Ok(items
+            .iter()
+            .map(|item| BaseItemDto {
+                id: Uuid::parse_str(&item.id).unwrap(),
+                name: item.name.clone(),
+                people: Some(vec![credit.clone()]),
+                image_tags: Some([(ImageType::Primary, "p1".to_owned())].into()),
+                backdrop_image_tags: Some(vec!["b2".to_owned(), "b1".to_owned()]),
+                media_sources: Some(versions.clone()),
+                chapters: Some(vec![ferrofin_model::entities_media::ChapterInfo {
+                    start_position_ticks: 600_000_000,
+                    name: Some("The heist".to_owned()),
+                    image_path: Some("/cache/chapter.jpg".to_owned()),
+                    image_tag: Some("c1".to_owned()),
+                    ..Default::default()
+                }]),
+                collection_type: Some(ferrofin_model::data::CollectionType::movies),
+                user_data: user
+                    .filter(|_| options.enable_user_data)
+                    .map(|_| UserItemDataDto {
+                        rating: None,
+                        played_percentage: None,
+                        unplayed_item_count: None,
+                        playback_position_ticks: 1230,
+                        play_count: 2,
+                        is_favorite: true,
+                        likes: Some(false),
+                        last_played_date: Some("2026-12-24T20:15:00Z".parse().unwrap()),
+                        played: true,
+                        key: String::new(),
+                        item_id: Uuid::nil(),
+                    }),
+                ..BaseItemDto::default()
+            })
+            .collect())
     }
 }
 
@@ -833,6 +951,8 @@ use ferrofin_traits::subtitles::{SubtitleResponse, SubtitleSearchRequest};
 /// Recording/panic stub for the G2 write capabilities.
 #[derive(Default)]
 pub struct StubLyrics {
+    /// The lyrics every item has.
+    pub stored: Mutex<Option<LyricDto>>,
     /// The recorded write calls (method, item-id, detail).
     pub writes: Mutex<Vec<(String, String, String)>>,
 }
@@ -841,7 +961,7 @@ pub struct StubLyrics {
 #[allow(clippy::unimplemented)]
 impl ferrofin_traits::stubs::LyricManager for StubLyrics {
     async fn get_lyrics(&self, _item_id: Uuid) -> Result<Option<LyricDto>, ServiceError> {
-        unimplemented!("stub")
+        Ok(self.stored.lock().unwrap().clone())
     }
     async fn search_lyrics(&self, _item_id: Uuid) -> Result<Vec<RemoteLyricInfoDto>, ServiceError> {
         unimplemented!("stub")
@@ -1048,6 +1168,15 @@ pub enum LookupAnswer {
     /// rating [`FIXTURE_RATING`], tagline [`FIXTURE_TAGLINE`] and the
     /// provider id `WatDb` = `w1`; every other field empty.
     Metadata,
+    /// [`Metadata`](Self::Metadata)'s overview and tagline, the title
+    /// [`FIXTURE_TITLE`], the premiere date [`FIXTURE_PREMIERE`], the actor
+    /// [`FIXTURE_ACTOR`] playing [`FIXTURE_ROLE`], whose TMDB id is
+    /// [`FIXTURE_ACTOR_ID`], and what the plugin was asked, told back: the
+    /// language as the original title, the country as the sort name, the
+    /// item's number as the year, its last number as the community rating, its
+    /// parent's as the critics', and its series' ids as its own. For a plugin
+    /// built for 0.6.0.
+    Credits,
     /// `err("down")`: an orderly guest error (no trap, so the plugin's
     /// breaker never opens and every offer fails the same way).
     Down,
@@ -1059,19 +1188,82 @@ pub const FIXTURE_OVERVIEW: &str = "WatDb overview.";
 pub const FIXTURE_TAGLINE: &str = "WatDb tagline.";
 /// The community rating a [`LookupAnswer::Metadata`] fixture answers with.
 pub const FIXTURE_RATING: f64 = 6.5;
+/// The title a [`LookupAnswer::Credits`] fixture answers with.
+pub const FIXTURE_TITLE: &str = "WatDb Title";
+/// The premiere date a [`LookupAnswer::Credits`] fixture answers with.
+pub const FIXTURE_PREMIERE: &str = "2001-02-03";
+/// The person a [`LookupAnswer::Credits`] fixture credits.
+pub const FIXTURE_ACTOR: &str = "Wat Actor";
+/// The role of [`FIXTURE_ACTOR`].
+pub const FIXTURE_ROLE: &str = "Lead";
+/// The TMDB id of [`FIXTURE_ACTOR`].
+pub const FIXTURE_ACTOR_ID: &str = "77";
+
+/// A stretch of the fixture's memory, below 4096, where its bump allocator
+/// starts: an export's answer, then what it points to.
+struct AnswerMemory {
+    /// Its address.
+    base: usize,
+    bytes: Vec<u8>,
+    /// Where the next string or list goes.
+    free: usize,
+}
+
+/// Where [`metadata_provider_fixture`]'s `metadata-lookup` answers.
+const ANSWER_AT: usize = 3648;
+
+impl AnswerMemory {
+    fn put(&mut self, at: usize, bytes: &[u8]) {
+        self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn word(&mut self, at: usize, value: usize) {
+        self.put(at, &u32::try_from(value).unwrap().to_le_bytes());
+    }
+
+    /// Claims `len` bytes and writes their address, then `count`, at `at`.
+    fn list(&mut self, at: usize, len: usize, count: usize) -> usize {
+        let start = self.free;
+        self.free = (start + len).next_multiple_of(4);
+        self.word(at, self.base + start);
+        self.word(at + 4, count);
+        start
+    }
+
+    fn text(&mut self, at: usize, text: &str) {
+        let start = self.list(at, text.len(), text.len());
+        self.put(start, text.as_bytes());
+    }
+
+    fn some_text(&mut self, at: usize, text: &str) {
+        self.word(at, 1);
+        self.text(at + 4, text);
+    }
+
+    /// A list of one (provider, id) pair.
+    fn one_id(&mut self, at: usize, provider: &str, id: &str) {
+        let pair = self.list(at, 16, 1);
+        self.text(pair, provider);
+        self.text(pair + 8, id);
+    }
+
+    /// The bytes as the text of a WAT data segment.
+    fn wat(&self) -> String {
+        self.bytes.iter().fold(String::new(), |mut text, b| {
+            write!(text, "\\{b:02x}").unwrap();
+            text
+        })
+    }
+}
 
 /// A NAMED metadata provider built from the shared WAT fixture: its
 /// `provider-info` is `some({name: provider_name, supported-kinds:
 /// [kind]})` and its `metadata-lookup` answers as `answer` says.
 ///
-/// Canonical-ABI layout of the `result<option<metadata-result>, string>`
-/// ret area at 832 (8-aligned, the record carries an f64): result tag @832;
-/// `ok` → option tag @840, record @848 (overview tag/ptr/len @848/852/856,
-/// production-year tag @860, community-rating tag @872 + f64 @880, genres
-/// @888/892, provider-ids @896/900, tagline tag/ptr/len @904/908/912,
-/// studios @916/920, tags @924/928, official-rating tag @932, end-date tag
-/// @944); `err` → string ptr/len @840/844. The strings live in otherwise
-/// unused memory from 1280 (below the bump allocator's 4096).
+/// Canonical-ABI layout of the `result<option<metadata-result>, string>`,
+/// from [`ANSWER_AT`] (8-aligned, the record carries an f64): the result's
+/// tag at 0; `ok` → the option's tag at 8, the record at 16; `err` → the
+/// string at 8. The offsets of the record's fields are named below.
 pub fn metadata_provider_fixture(
     id: &str,
     provider_name: &str,
@@ -1079,15 +1271,69 @@ pub fn metadata_provider_fixture(
     answer: LookupAnswer,
 ) -> String {
     assert_eq!(id.len(), 36, "must byte-replace the 36-char fixture id");
+    let mut memory = AnswerMemory {
+        base: ANSWER_AT,
+        bytes: vec![0; 4096 - ANSWER_AT],
+        free: 200, // past the record's 184 bytes
+    };
+    if let LookupAnswer::Down = answer {
+        memory.word(0, 1);
+        memory.text(8, "down");
+    } else {
+        memory.word(8, 1);
+        memory.some_text(16, FIXTURE_OVERVIEW); // overview
+        memory.word(40, 1); // community-rating
+        memory.put(48, &FIXTURE_RATING.to_le_bytes());
+        memory.some_text(72, FIXTURE_TAGLINE); // tagline
+    }
+    // Copies what the request says into the answer.
+    let mut told_back = String::new();
+    match answer {
+        LookupAnswer::Down => {}
+        LookupAnswer::Metadata => memory.one_id(64, "WatDb", "w1"), // provider-ids
+        LookupAnswer::Credits => {
+            memory.some_text(124, FIXTURE_TITLE); // name
+            memory.word(136, 1); // original-title
+            memory.word(148, 1); // sort-name
+            memory.some_text(160, FIXTURE_PREMIERE); // premiere-date
+            let person = memory.list(192, 48, 1); // people
+            memory.text(person, FIXTURE_ACTOR);
+            memory.some_text(person + 8, FIXTURE_ROLE);
+            memory.text(person + 20, "Actor");
+            memory.one_id(person + 28, "Tmdb", FIXTURE_ACTOR_ID);
+            let mut tell = |to: usize, value: &str| {
+                let to = ANSWER_AT + to;
+                write!(told_back, "(i32.store (i32.const {to}) {value})").unwrap();
+            };
+            let asked = |at: usize| format!("(i32.load (i32.add (local.get 0) (i32.const {at})))");
+            tell(28, &asked(196)); // production-year: item.index-number, its tag
+            tell(32, &asked(200)); // and its value
+            tell(40, &asked(204)); // community-rating: item.index-number-end's tag
+            tell(64, &asked(416)); // provider-ids: series-provider-ids
+            tell(68, &asked(420));
+            tell(140, &asked(400)); // original-title: language
+            tell(144, &asked(404));
+            tell(152, &asked(408)); // sort-name: country
+            tell(156, &asked(412));
+            tell(176, &asked(212)); // critic-rating: item.parent-index-number's tag
+            // The two ratings' values: item.index-number-end and
+            // item.parent-index-number.
+            for (to, from) in [(48, 208), (184, 216)] {
+                let (to, from) = (ANSWER_AT + to, asked(from));
+                write!(
+                    told_back,
+                    "(f64.store (i32.const {to}) (f64.convert_i32_s {from}))"
+                )
+                .unwrap();
+            }
+        }
+    }
+    let answer = memory.wat();
     let data = format!(
         "(data (i32.const 488) \"Movie\")\n    \
          (data (i32.const 1280) \"{provider_name}\")\n    \
-         (data (i32.const 1344) \"{FIXTURE_OVERVIEW}\")\n    \
-         (data (i32.const 1376) \"{FIXTURE_TAGLINE}\")\n    \
-         (data (i32.const 1408) \"WatDb\")\n    \
-         (data (i32.const 1416) \"w1\")\n    \
-         (data (i32.const 1456) \"down\")\n    \
-         (data (i32.const 1472) \"{kind}\")"
+         (data (i32.const 1472) \"{kind}\")\n    \
+         (data (i32.const {ANSWER_AT}) \"{answer}\")"
     );
     let provider_info = format!(
         "    (func (export \"provider-info\") (result i32)\n      \
@@ -1102,44 +1348,9 @@ pub fn metadata_provider_fixture(
         len = provider_name.len(),
         kind_len = kind.len()
     );
-    let lookup_body = match answer {
-        LookupAnswer::Metadata => format!(
-            "(i32.store (i32.const 832) (i32.const 0))\n      \
-             (i32.store (i32.const 840) (i32.const 1))\n      \
-             (i32.store (i32.const 848) (i32.const 1))\n      \
-             (i32.store (i32.const 852) (i32.const 1344))\n      \
-             (i32.store (i32.const 856) (i32.const {overview}))\n      \
-             (i32.store (i32.const 860) (i32.const 0))\n      \
-             (i32.store (i32.const 872) (i32.const 1))\n      \
-             (f64.store (i32.const 880) (f64.const {FIXTURE_RATING}))\n      \
-             (i32.store (i32.const 888) (i32.const 0))\n      \
-             (i32.store (i32.const 892) (i32.const 0))\n      \
-             (i32.store (i32.const 1424) (i32.const 1408))\n      \
-             (i32.store (i32.const 1428) (i32.const 5))\n      \
-             (i32.store (i32.const 1432) (i32.const 1416))\n      \
-             (i32.store (i32.const 1436) (i32.const 2))\n      \
-             (i32.store (i32.const 896) (i32.const 1424))\n      \
-             (i32.store (i32.const 900) (i32.const 1))\n      \
-             (i32.store (i32.const 904) (i32.const 1))\n      \
-             (i32.store (i32.const 908) (i32.const 1376))\n      \
-             (i32.store (i32.const 912) (i32.const {tagline}))\n      \
-             (i32.store (i32.const 916) (i32.const 0))\n      \
-             (i32.store (i32.const 920) (i32.const 0))\n      \
-             (i32.store (i32.const 924) (i32.const 0))\n      \
-             (i32.store (i32.const 928) (i32.const 0))\n      \
-             (i32.store (i32.const 932) (i32.const 0))\n      \
-             (i32.store (i32.const 944) (i32.const 0))",
-            overview = FIXTURE_OVERVIEW.len(),
-            tagline = FIXTURE_TAGLINE.len(),
-        ),
-        LookupAnswer::Down => "(i32.store (i32.const 832) (i32.const 1))\n      \
-             (i32.store (i32.const 840) (i32.const 1456))\n      \
-             (i32.store (i32.const 844) (i32.const 4))"
-            .to_owned(),
-    };
     let lookup = format!(
         "    (func (export \"metadata-lookup\")\n      (param i32)\n      (result i32)\n      \
-         {lookup_body}\n      i32.const 832)"
+         {told_back}i32.const {ANSWER_AT})"
     );
     let fixture = ferrofin_wasm::TEST_FIXTURE_WAT;
     let original_lookup = "    (func (export \"metadata-lookup\")\n      (param i32)\n      \
@@ -1158,44 +1369,667 @@ pub fn metadata_provider_fixture(
         .replace(original_lookup, &lookup)
 }
 
+/// `fixture`, a [`metadata_provider_fixture`], declaring the image `types` and
+/// offering `images` (type, address, width) for every item. Its `remote-images`
+/// tells back the language it was asked in as each image's.
+pub fn offering(fixture: &str, types: &[&str], images: &[(&str, &str, Option<u32>)]) -> String {
+    /// Free in the fixture, up to `searching`'s memory.
+    const AT: usize = 1536;
+    /// The size of an `image-candidate`.
+    const IMAGE: usize = 44;
+    let mut memory = AnswerMemory {
+        base: AT,
+        bytes: vec![0; 512],
+        free: 20,
+    };
+    // The declared types' list at 0, the answer at 8: its tag, then its list.
+    let list = memory.list(0, types.len() * 8, types.len());
+    for (n, name) in types.iter().enumerate() {
+        memory.text(list + n * 8, name);
+    }
+    let list = memory.list(12, images.len() * IMAGE, images.len());
+    let mut told_back = String::new();
+    for (n, (kind, url, width)) in images.iter().enumerate() {
+        let image = list + n * IMAGE;
+        memory.text(image, kind);
+        memory.text(image + 8, url);
+        if let Some(width) = width {
+            memory.word(image + 16, 1);
+            memory.word(image + 20, usize::try_from(*width).unwrap());
+        }
+        // language: the request's, after its item.
+        memory.word(image + 32, 1);
+        for (to, from) in [(36, 400), (40, 404)] {
+            write!(
+                told_back,
+                "(i32.store (i32.const {}) (i32.load (i32.add (local.get 0) (i32.const {from}))))",
+                AT + image + to
+            )
+            .unwrap();
+        }
+    }
+    let declared: String = memory.wat().chars().take(8 * 3).collect();
+    let data = format!(
+        "(data (i32.const {AT}) \"{}\")\n    (data (i32.const 1204) \"{declared}\")\n    ",
+        memory.wat()
+    );
+    let start = fixture
+        .find("    (func (export \"remote-images\")")
+        .expect("the export");
+    let last_line = "\n      i32.const 1216)";
+    let end = start + fixture[start..].find(last_line).expect("its end") + last_line.len();
+    let mut out = fixture.to_owned();
+    out.replace_range(
+        start..end,
+        &format!(
+            "    {data}(func (export \"remote-images\") (param i32) (result i32)\n      \
+             {told_back}i32.const {})",
+            AT + 8
+        ),
+    );
+    out
+}
+
+/// `fixture` with the `identify` world: its `remote-search` tells back what it
+/// was asked in two results. The first has the title and year searched for, the
+/// language as its overview, the premiere date [`FIXTURE_PREMIERE`], a poster
+/// on a host the plugin does not declare, and the ids searched for; the second
+/// the kind, the number and the country. Asked for `down` it answers an error,
+/// for `trap` it traps, and for `spin` it never answers.
+pub fn searching(fixture: &str) -> String {
+    const RESULTS: usize = 2064;
+    let poster = "https://elsewhere.example/a.jpg";
+    let mut stores = String::new();
+    let mut store = |at: usize, value: &str| {
+        write!(stores, "(i32.store (i32.const {at}) {value})").unwrap();
+    };
+    // The request's 16 flat values, in the order of its fields.
+    let asked = |n: usize| format!("(local.get {n})");
+    let fixed = |n: usize| format!("(i32.const {n})");
+    // The first result, 60 bytes: name, production-year, overview,
+    // premiere-date, image-url, provider-ids.
+    for (at, value) in [
+        (0, asked(2)),
+        (4, asked(3)),
+        (8, asked(4)),
+        (12, asked(5)),
+        (16, fixed(1)),
+        (20, asked(6)),
+        (24, asked(7)),
+        (28, fixed(1)),
+        (32, fixed(2208)),
+        (36, fixed(FIXTURE_PREMIERE.len())),
+        (40, fixed(1)),
+        (44, fixed(2224)),
+        (48, fixed(poster.len())),
+        (52, asked(14)),
+        (56, asked(15)),
+        // The second.
+        (60, asked(0)),
+        (64, asked(1)),
+        (68, asked(10)),
+        (72, asked(11)),
+        (76, fixed(1)),
+        (80, asked(8)),
+        (84, asked(9)),
+    ] {
+        store(RESULTS + at, &value);
+    }
+    let core = format!(
+        "    (data (i32.const 2200) \"down\")
+    (data (i32.const 2208) \"{FIXTURE_PREMIERE}\")
+    (data (i32.const 2224) \"{poster}\")
+    (func (export \"remote-search\") (param {params}) (result i32)
+      (if (i32.eq (local.get 3) (i32.const 4)) (then
+        (if (i32.eq (i32.load8_u (local.get 2)) (i32.const 116)) (then unreachable)) ;; 't'rap
+        (if (i32.eq (i32.load8_u (local.get 2)) (i32.const 115)) (then (loop $l (br $l)))) ;; 's'pin
+        (if (i32.eq (i32.load8_u (local.get 2)) (i32.const 100)) (then ;; 'd'own
+          (i32.store (i32.const 2048) (i32.const 1))
+          (i32.store (i32.const 2052) (i32.const 2200))
+          (i32.store (i32.const 2056) (i32.const 4))
+          (return (i32.const 2048))))))
+      {stores}
+      (i32.store (i32.const 2048) (i32.const 0))
+      (i32.store (i32.const 2052) (i32.const {RESULTS}))
+      (i32.store (i32.const 2056) (i32.const 2))
+      i32.const 2048)
+
+",
+        params = "i32 ".repeat(16)
+    );
+    let types = "  (type $sreq0 (record
+    (field \"kind\" string) (field \"name\" string)
+    (field \"production-year\" (option s32))
+    (field \"language\" string) (field \"country\" string)
+    (field \"index-number\" (option s32)) (field \"parent-index-number\" (option s32))
+    (field \"provider-ids\" (list (tuple string string)))))
+  (export $sreq \"search-request\" (type $sreq0))
+  (type $sres0 (record
+    (field \"name\" string) (field \"production-year\" (option s32))
+    (field \"overview\" (option string)) (field \"premiere-date\" (option string))
+    (field \"image-url\" (option string))
+    (field \"provider-ids\" (list (tuple string string)))))
+  (export $sres \"search-result\" (type $sres0))
+  (func $remote-search (param \"request\" $sreq) (result (result (list $sres) (error string)))
+    (canon lift (core func $i \"remote-search\") (memory (core memory $i \"memory\"))
+      (realloc (core func $i \"realloc\")) string-encoding=utf8))
+  (export \"remote-search\" (func $remote-search))
+";
+    let mut out = fixture.to_owned();
+    for (before, addition) in [
+        ("    ;; declared-access: ()", core.as_str()),
+        ("  (export \"descriptor\" (func $descriptor))", types),
+    ] {
+        assert_eq!(out.matches(before).count(), 1, "{before}");
+        out = out.replace(before, &format!("{addition}{before}"));
+    }
+    out
+}
+
 /// Stores a real movie under an isolated library path for live policy tests.
 pub async fn persisted_movie_library(
     db: &ferrofin_db::Database,
     media: &std::path::Path,
     id: Uuid,
 ) -> Arc<dyn LibraryManager> {
-    use ferrofin_traits::persistence::ItemPersistenceService;
     std::fs::create_dir_all(media).unwrap();
     let path = media.join("fixture.mkv");
     std::fs::write(&path, b"fixture video").unwrap();
+    let movie = BaseItemEntity {
+        path: Some(path.to_string_lossy().into_owned()),
+        date_created: Some(chrono::Utc::now()),
+        run_time_ticks: Some(5_000_000_000),
+        ..item_row(id, "Policy fixture", BaseItemKind::Movie)
+    };
+    persisted_library(db, &[movie], None).await
+}
+
+/// The row of an item called `name`.
+pub fn item_row(id: Uuid, name: &str, kind: BaseItemKind) -> BaseItemEntity {
+    BaseItemEntity {
+        id: ferrofin_db::store::guid_to_db(id),
+        name: Some(name.to_owned()),
+        type_: ferrofin_core::item_type_lookup::stored_type_name(kind)
+            .unwrap()
+            .to_owned(),
+        ..Default::default()
+    }
+}
+
+/// Stores `rows` and returns the library over them. A user's libraries are
+/// found under `roots`; without them a user opens nothing.
+pub async fn persisted_library(
+    db: &ferrofin_db::Database,
+    rows: &[BaseItemEntity],
+    roots: Option<ferrofin_core::RootFolderIds>,
+) -> Arc<dyn LibraryManager> {
+    use ferrofin_traits::persistence::{ItemPersistenceService, ItemRepository};
     let persistence = Arc::new(ferrofin_core::FerrofinItemPersistenceService::new(
         db.clone(),
     ));
-    persistence
-        .save_items(&[BaseItemEntity {
-            id: ferrofin_db::store::guid_to_db(id),
-            name: Some("Policy fixture".to_owned()),
-            type_: ferrofin_core::item_type_lookup::stored_type_name(
-                ferrofin_model::data::BaseItemKind::Movie,
-            )
-            .unwrap()
-            .to_owned(),
-            path: Some(path.to_string_lossy().into_owned()),
-            date_created: Some(chrono::Utc::now()),
-            run_time_ticks: Some(5_000_000_000),
-            ..Default::default()
-        }])
-        .await
-        .unwrap();
-    let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
-        Arc::new(ferrofin_core::item_type_lookup::ItemTypeLookup::new());
-    Arc::new(ferrofin_core::FerrofinLibraryManager::new(
-        Arc::new(ferrofin_core::FerrofinItemRepository::new(
+    persistence.save_items(rows).await.unwrap();
+    let mut items = ferrofin_core::FerrofinItemRepository::new(
+        db.clone(),
+        Arc::new(ferrofin_core::ItemTypeLookup::new()),
+    );
+    if let Some(roots) = roots {
+        items = items.with_root_ids(roots);
+    }
+    let items: Arc<dyn ItemRepository> = Arc::new(items);
+    let visibility = ferrofin_core::item_visibility::ItemVisibility::new(
+        db.clone(),
+        items.clone(),
+        Arc::new(ferrofin_core::LocalizationManager::new("US")),
+        "/data".to_owned(),
+    );
+    Arc::new(
+        ferrofin_core::FerrofinLibraryManager::new(
+            items,
+            Arc::new(ferrofin_core::FerrofinItemCountService::new(db.clone())),
+            persistence,
+            Arc::new(ferrofin_core::FerrofinPeopleRepository::new(db.clone())),
+        )
+        .with_visibility(Arc::new(visibility))
+        .with_chapters(Arc::new(ferrofin_core::FerrofinChapterRepository::new(
             db.clone(),
-            lookup,
-        )),
-        Arc::new(ferrofin_core::FerrofinItemCountService::new(db.clone())),
-        persistence,
-        Arc::new(ferrofin_core::FerrofinPeopleRepository::new(db.clone())),
+        ))),
+    )
+}
+
+/// A `query-items` query for everything on the server.
+pub fn base_item_query() -> ferrofin_wasm::bindings::types::ItemQuery {
+    ferrofin_wasm::bindings::types::ItemQuery {
+        scope: ferrofin_wasm::bindings::types::ItemScope::Server,
+        kinds: Vec::new(),
+        parent_id: None,
+        recursive: false,
+        search_term: None,
+        name: None,
+        provider_ids: Vec::new(),
+        studios: Vec::new(),
+        tags: Vec::new(),
+        person: None,
+        limit: None,
+        start_index: 0,
+        count_total: false,
+        is_played: None,
+        is_favorite: None,
+        is_resumable: None,
+        genres: Vec::new(),
+        sort_by: None,
+        sort_descending: false,
+        ids: Vec::new(),
+    }
+}
+
+/// `fixture` with the types of the 0.5.0 contract: its `item-summary` ends at
+/// the watch position and its `metadata-result` at the end date, and
+/// `metadata-lookup` takes the item and its external ids; its
+/// `provider-descriptor` has no image types, and `remote-images` takes the item.
+pub fn with_0_5_types(fixture: &str) -> String {
+    let mut out = fixture.to_owned();
+    // What stands between each pair is not in 0.5.0.
+    for (after, until) in [
+        (
+            "(field \"playback-position-ticks\" (option s64))",
+            "))\n  (export $item \"item-summary\"",
+        ),
+        (
+            "(export $war \"web-access-rule\" (type $war0))",
+            "\n  (type $meta0 (record",
+        ),
+        (
+            "(field \"end-date\" (option string))",
+            "))\n  (export $meta \"metadata-result\"",
+        ),
+        (
+            "(field \"name\" string) (field \"supported-kinds\" (list string))",
+            "))\n  (export $pd \"provider-descriptor\"",
+        ),
+    ] {
+        let start = out.find(after).expect("the last field of 0.5.0") + after.len();
+        let end = out.find(until).expect("the type's end");
+        out.replace_range(start..end, "");
+    }
+    let images = "(func $remote-images (param \"request\" $mreq)";
+    assert!(out.contains(images), "the image offer's parameter");
+    let out = out.replace(images, "(func $remote-images (param \"item\" $item)");
+    let request = "(param \"request\" $mreq)";
+    assert!(out.contains(request), "the lookup's parameter");
+    out.replace(
+        request,
+        "(param \"item\" $item) (param \"provider-ids\" (list (tuple string string)))",
+    )
+}
+
+/// `fixture` as a guest toolchain ships it: importing the `host` interface of
+/// the contract `version` it was built for.
+pub fn built_for(version: &str, fixture: &str) -> Vec<u8> {
+    let fixture = match version {
+        "0.5.0" => with_0_5_types(fixture),
+        _ => fixture.to_owned(),
+    };
+    let imports = format!(
+        "(component (import \"ferrofin:plugin/host@{version}\" \
+         (instance (export \"get-config\" (func (result string)))))"
+    );
+    wat::parse_str(fixture.replacen("(component", &imports, 1)).expect("fixture WAT must compile")
+}
+
+/// `fixture`, which declares every access group, declaring `groups` instead.
+pub fn declaring(fixture: &str, groups: &[&str]) -> String {
+    let word = |n: usize| {
+        let bytes = u32::try_from(n).unwrap().to_le_bytes();
+        bytes.map(|b| format!("\\{b:02x}")).concat()
+    };
+    let mut at = 3200;
+    let mut table = String::new();
+    for group in groups {
+        table += &(word(at) + &word(group.len()));
+        at += group.len();
+    }
+    let data = [
+        (3056, word(3072) + &word(groups.len())),
+        (3072, table),
+        (3200, groups.concat()),
+    ];
+    let mut out = fixture.to_owned();
+    for (offset, content) in data {
+        let segment = format!("(data (i32.const {offset}) \"");
+        let start = out.find(&segment).expect("the fixture's segment") + segment.len();
+        let end = start + out[start..].find('"').unwrap();
+        out.replace_range(start..end, &content);
+    }
+    out
+}
+
+/// The state a plugin's store holds, with every limit wide and `collaborators`
+/// behind the capabilities.
+pub fn host_state(collaborators: Arc<std::sync::OnceLock<Collaborators>>) -> HostState {
+    HostState {
+        plugin_name: "host-impl-test".to_owned(),
+        plugin_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff99".to_owned(),
+        config_json: r#"{"k":"v"}"#.to_owned(),
+        segment_policy_skipped: false,
+        user_data_writes: 0,
+        limits: wasmtime::StoreLimitsBuilder::new().build(),
+        memory_limit_bytes: 1024 * 1024,
+        http: Arc::new(
+            ferrofin_wasm::capabilities::GuestHttp::new(
+                std::time::Duration::from_secs(5),
+                ferrofin_providers::destination::PrivateAllowList::default(),
+            )
+            .unwrap(),
+        ),
+        http_timeout: std::time::Duration::from_secs(5),
+        state_path: None,
+        state_total_cap: 8 * 1024 * 1024,
+        write_content_cap: 2 * 1024 * 1024,
+        subtitle_extract_cap: 10 * 1024 * 1024,
+        egress: std::sync::Arc::new(ferrofin_wasm::capabilities::EgressPolicy::parse(&[
+            "*".to_owned()
+        ])),
+        collaborators,
+        private_http_allowed: true, // tests hit a loopback listener
+        caller: ferrofin_wasm::access::Caller::Background,
+        groups: ferrofin_wasm::access::Group::ALL.into(),
+        // Time left for the capability calls these tests make.
+        call_deadline: std::time::Instant::now() + std::time::Duration::from_secs(600),
+        wasi: HostState::empty_wasi(),
+        table: wasmtime::component::ResourceTable::new(),
+    }
+}
+
+/// Collections and playlists that all hold `members`. The rest panics: it runs
+/// against the real managers.
+#[derive(Default)]
+pub struct StubRelations {
+    pub members: Vec<Uuid>,
+}
+
+#[async_trait::async_trait]
+#[allow(clippy::unimplemented)]
+impl ferrofin_traits::persistence::LinkedChildrenService for StubRelations {
+    async fn get_linked_children_ids(
+        &self,
+        _parent_id: Uuid,
+        _child_type: Option<i32>,
+    ) -> Result<Vec<Uuid>, ServiceError> {
+        Ok(self.members.clone())
+    }
+    async fn find_artists(
+        &self,
+        _artist_names: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<BaseItemEntity>>, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn get_manual_linked_parent_ids(
+        &self,
+        _child_id: Uuid,
+        _parent_type: Option<BaseItemKind>,
+    ) -> Result<Vec<Uuid>, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn reroute_linked_children(
+        &self,
+        _from_child_id: Uuid,
+        _to_child_id: Uuid,
+    ) -> Result<Vec<Uuid>, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn upsert_linked_child(
+        &self,
+        _parent_id: Uuid,
+        _child_id: Uuid,
+        _child_type: i32,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+}
+
+#[async_trait::async_trait]
+#[allow(clippy::unimplemented)]
+impl ferrofin_traits::library::SimilarItemsManager for StubRelations {
+    async fn get_similar_items(
+        &self,
+        _item_id: Uuid,
+        _exclude_artist_ids: &[Uuid],
+        _user_id: Option<Uuid>,
+        _dto_options: &DtoOptions,
+        _limit: Option<i32>,
+    ) -> Result<Option<Vec<BaseItemEntity>>, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn get_movie_recommendations(
+        &self,
+        _user_id: Option<Uuid>,
+        _parent_id: Uuid,
+        _category_limit: i32,
+        _item_limit: i32,
+        _dto_options: &DtoOptions,
+    ) -> Result<Vec<ferrofin_traits::library::SimilarItemsRecommendation>, ServiceError> {
+        unimplemented!("stub")
+    }
+}
+
+use ferrofin_db::entities::security::DeviceEntity;
+use ferrofin_model::dto::SessionInfoDto;
+use ferrofin_model::session::{
+    ClientCapabilities, GeneralCommand, MessageCommand, PlayRequest, PlaybackProgressInfo,
+    PlaybackStartInfo, PlaybackStopInfo, PlaystateRequest, SessionMessageType, TranscodingInfo,
+};
+use ferrofin_traits::session::{AuthenticationRequest, AuthenticationResultData};
+
+/// Answers these sessions to whoever asks: what a user may see of them is the
+/// plugin host's to decide.
+#[derive(Default)]
+pub struct StubSessions(pub Vec<SessionInfoDto>);
+
+#[async_trait::async_trait]
+impl ferrofin_traits::session::SessionManager for StubSessions {
+    async fn log_session_activity(
+        &self,
+        _app_name: &str,
+        _app_version: &str,
+        _device_id: &str,
+        _device_name: &str,
+        _remote_endpoint: &str,
+        _user: Option<&UserEntity>,
+    ) -> Result<SessionInfoDto, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn on_playback_start(&self, _info: &PlaybackStartInfo) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn on_playback_progress(
+        &self,
+        _info: &PlaybackProgressInfo,
+        _is_automated: bool,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn on_playback_stopped(&self, _info: &PlaybackStopInfo) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn report_session_ended(&self, _session_id: &str) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_general_command(
+        &self,
+        _controlling_session_id: &str,
+        _session_id: &str,
+        _command: &GeneralCommand,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_message_command(
+        &self,
+        _controlling_session_id: &str,
+        _session_id: &str,
+        _command: &MessageCommand,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_play_command(
+        &self,
+        _controlling_session_id: &str,
+        _session_id: &str,
+        _command: &PlayRequest,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_playstate_command(
+        &self,
+        _controlling_session_id: &str,
+        _session_id: &str,
+        _command: &PlaystateRequest,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_message_to_admin_sessions(
+        &self,
+        _message_type: SessionMessageType,
+        _data: &str,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_message_to_user_sessions(
+        &self,
+        _user_ids: &[Uuid],
+        _message_type: SessionMessageType,
+        _data: &str,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn send_restart_required_notification(&self) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn add_additional_user(
+        &self,
+        _session_id: &str,
+        _user_id: Uuid,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn remove_additional_user(
+        &self,
+        _session_id: &str,
+        _user_id: Uuid,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn report_now_viewing_item(
+        &self,
+        _session_id: &str,
+        _item_id: &str,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn authenticate_new_session(
+        &self,
+        _request: &AuthenticationRequest,
+    ) -> Result<AuthenticationResultData, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn authenticate_direct(
+        &self,
+        _request: &AuthenticationRequest,
+    ) -> Result<AuthenticationResultData, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn report_capabilities(
+        &self,
+        _session_id: &str,
+        _capabilities: &ClientCapabilities,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn report_transcoding_info(
+        &self,
+        _device_id: &str,
+        _info: &TranscodingInfo,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn clear_transcoding_info(&self, _device_id: &str) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn get_sessions(
+        &self,
+        user_id: Uuid,
+        _device_id: Option<&str>,
+        _active_within_seconds: Option<i32>,
+        _controllable_user_to_check: Option<Uuid>,
+        is_api_key: bool,
+    ) -> Result<Vec<SessionInfoDto>, ServiceError> {
+        // Nobody's list is the whole one only to someone who may see it.
+        assert_eq!(is_api_key, user_id.is_nil());
+        Ok(self.0.clone())
+    }
+    async fn get_session_by_authentication_token(
+        &self,
+        _token: &str,
+        _device_id: &str,
+        _remote_endpoint: &str,
+    ) -> Result<SessionInfoDto, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn logout(&self, _access_token: &str) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn logout_device(&self, _device: &DeviceEntity) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn revoke_user_tokens(
+        &self,
+        _user_id: Uuid,
+        _current_access_token: &str,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn close_live_stream_if_needed(
+        &self,
+        _live_stream_id: &str,
+        _session_or_play_session_id: &str,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+}
+
+/// The server's own image processor, keeping what it makes in `cache`.
+pub fn image_processor(
+    cache: &std::path::Path,
+) -> Arc<dyn ferrofin_traits::drawing::ImageProcessor> {
+    Arc::new(ferrofin_drawing::ImageProcessor::new(
+        Arc::new(ferrofin_drawing::ImageCrateEncoder::new()),
+        cache.to_string_lossy().into_owned(),
     ))
+}
+
+/// Collaborators of stubs, on `handle`.
+pub fn armed(handle: tokio::runtime::Handle) -> Collaborators {
+    Collaborators {
+        lyrics: std::sync::Arc::new(StubLyrics::default()),
+        subtitles: std::sync::Arc::new(StubSubtitles::default()),
+        collections: std::sync::Arc::new(StubCollections::default()),
+        linked_children: Arc::new(StubRelations::default()),
+        similar_items: Arc::new(StubRelations::default()),
+        sessions: Arc::new(StubSessions::default()),
+        images: image_processor(std::path::Path::new("/nonexistent")),
+
+        media_streams: std::sync::Arc::new(StubStreams),
+        extractor: std::sync::Arc::new(StubExtractor::default()),
+        analysis: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+
+        users: std::sync::Arc::new(StubUsers),
+        user_data: std::sync::Arc::new(StubUserData),
+        dto: std::sync::Arc::new(StubDto::default()),
+        tv: std::sync::Arc::new(StubTv),
+        handle,
+        library: Arc::new(OneMovieLibrary {
+            seen: std::sync::Mutex::new(None),
+        }),
+        media_segments: Arc::new(RecordingSegments::default()),
+        plugins: Arc::new(EnabledStub(b"{}".to_vec())),
+    }
 }

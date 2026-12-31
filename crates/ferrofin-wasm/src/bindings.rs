@@ -1,5 +1,7 @@
-//! Generated component-model bindings for the `ferrofin:plugin` world, plus
-//! the host-side state each plugin [`Store`](wasmtime::Store) carries.
+//! Generated component-model bindings for the newest `ferrofin:plugin` world,
+//! plus the host-side state each plugin [`Store`](wasmtime::Store) carries.
+//! Plugins built for an older supported version go through its adapter
+//! ([`v0_5`]).
 //!
 //! The [`bindgen!`](wasmtime::component::bindgen) macro turns
 //! `wit/ferrofin-plugin.wit` into typed Rust: the [`Plugin`] world struct
@@ -25,9 +27,11 @@ mod generated {
     });
 }
 
-pub use generated::Plugin;
+pub mod v0_5;
+
 pub use generated::ferrofin::plugin::host;
 pub use generated::ferrofin::plugin::types;
+pub use generated::{Plugin, PluginPre};
 
 /// The per-plugin data behind each `Store<HostState>`: the identity used to
 /// tag log lines, the latest configuration snapshot, the resource limits
@@ -53,8 +57,9 @@ pub struct HostState {
     /// (a body that can't fit in guest memory is refused before the host
     /// buffers it).
     pub memory_limit_bytes: usize,
-    /// The shared blocking HTTP client behind `http-fetch` (per host, with
-    /// the call timeout baked in at construction).
+    /// The blocking HTTP clients behind `http-fetch`, with the call timeout
+    /// and the private destinations listed for this plugin baked in at
+    /// construction.
     pub http: std::sync::Arc<crate::capabilities::GuestHttp>,
     /// The per-call timeout (the shared clients' is not readable). A fetch
     /// gets the smaller of it and the time left in the call
@@ -74,8 +79,9 @@ pub struct HostState {
     /// known (during the identity calls at load) and in throwaway
     /// validation stores — state ops fail cleanly there.
     pub state_path: Option<std::path::PathBuf>,
-    /// Whether THIS plugin may reach private/loopback destinations
-    /// (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW` names it or is `*`).
+    /// Whether THIS plugin may reach every private/loopback destination
+    /// (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW` holds its id alone, or `*`). The
+    /// ones listed for it are in `http`.
     pub private_http_allowed: bool,
     /// The plugin's declared public-egress allowlist (deny-by-default).
     pub egress: std::sync::Arc<crate::capabilities::EgressPolicy>,
@@ -92,6 +98,12 @@ pub struct HostState {
     /// in wasm code, so WASI clock waits ([`DeadlineClocks`]) and the bounded
     /// host waits are capped at this instead.
     pub call_deadline: std::time::Instant,
+    /// Who the current guest call acts for, which bounds what it may read and
+    /// write ([`HostState::access`]).
+    pub caller: crate::access::Caller,
+    /// The access the plugin declared, or that was worked out for one built
+    /// before plugins declared it. Empty during load.
+    pub groups: crate::access::Groups,
     /// The empty WASI context (see the struct docs).
     pub wasi: wasmtime_wasi::WasiCtx,
     /// The resource table WASI's generated bindings require.
@@ -222,7 +234,7 @@ const MAX_GUEST_LOG_MESSAGE_BYTES: usize = 8 * 1024;
 
 /// `message` as the log records it: whole when it fits in
 /// [`MAX_GUEST_LOG_MESSAGE_BYTES`], else its head and how long it was.
-fn guest_log_text(message: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn guest_log_text(message: &str) -> std::borrow::Cow<'_, str> {
     if message.len() <= MAX_GUEST_LOG_MESSAGE_BYTES {
         return std::borrow::Cow::Borrowed(message);
     }
@@ -338,11 +350,9 @@ impl host::Host for HostState {
     }
 
     fn next_up(&mut self, user_id: String, limit: u32) -> Result<Vec<types::ItemSummary>, String> {
-        let cx = self
-            .collaborators
-            .get()
-            .ok_or("next-up is not available during plugin load")?;
-        crate::capabilities::next_up(cx, self.call_deadline, &user_id, limit)
+        let access = self.access("next-up")?;
+        access.check_user(&user_id)?;
+        crate::capabilities::next_up(access.cx, self.call_deadline, &user_id, limit)
     }
 
     fn set_user_data(
@@ -351,11 +361,16 @@ impl host::Host for HostState {
         item_id: String,
         update: types::UserDataUpdate,
     ) -> Result<(), String> {
-        let cx = self
-            .collaborators
-            .get()
-            .ok_or("set-user-data is not available during plugin load")?;
-        crate::capabilities::set_user_data(cx, &self.plugin_name, &user_id, &item_id, &update)?;
+        let access = self.access("set-user-data")?;
+        access.check_user(&user_id)?;
+        access.check_items(std::slice::from_ref(&item_id))?;
+        crate::capabilities::set_user_data(
+            access.cx,
+            &self.plugin_name,
+            &user_id,
+            &item_id,
+            &update,
+        )?;
         self.user_data_writes += 1;
         Ok(())
     }
@@ -366,11 +381,16 @@ impl host::Host for HostState {
         format: String,
         content: Vec<u8>,
     ) -> Result<(), String> {
-        let cx = self
-            .collaborators
-            .get()
-            .ok_or("write-lyrics is not available during plugin load")?;
-        crate::capabilities::write_lyrics(cx, self.write_content_cap, &item_id, &format, &content)
+        let access = self.access("write-lyrics")?;
+        access.check_permission("manage lyrics", |p| p.enable_lyric_management)?;
+        access.check_items(std::slice::from_ref(&item_id))?;
+        crate::capabilities::write_lyrics(
+            access.cx,
+            self.write_content_cap,
+            &item_id,
+            &format,
+            &content,
+        )
     }
 
     fn write_subtitles(
@@ -380,12 +400,11 @@ impl host::Host for HostState {
         format: String,
         content: Vec<u8>,
     ) -> Result<(), String> {
-        let cx = self
-            .collaborators
-            .get()
-            .ok_or("write-subtitles is not available during plugin load")?;
+        let access = self.access("write-subtitles")?;
+        access.check_permission("manage subtitles", |p| p.enable_subtitle_management)?;
+        access.check_items(std::slice::from_ref(&item_id))?;
         crate::capabilities::write_subtitles(
-            cx,
+            access.cx,
             self.write_content_cap,
             &item_id,
             &language,
@@ -395,12 +414,11 @@ impl host::Host for HostState {
     }
 
     fn create_collection(&mut self, name: String, item_ids: Vec<String>) -> Result<String, String> {
-        let cx = self
-            .collaborators
-            .get()
-            .ok_or("create-collection is not available during plugin load")?;
+        let access = self.access("create-collection")?;
+        access.check_permission("manage collections", |p| p.enable_collection_management)?;
+        access.check_items(&item_ids)?;
         crate::capabilities::create_collection(
-            cx,
+            access.cx,
             &self.plugin_id,
             self.state_path.as_deref(),
             self.state_total_cap,
@@ -415,12 +433,13 @@ impl host::Host for HostState {
         add: Vec<String>,
         remove: Vec<String>,
     ) -> Result<(), String> {
-        let cx = self
-            .collaborators
-            .get()
-            .ok_or("update-collection is not available during plugin load")?;
+        let access = self.access("update-collection")?;
+        access.check_permission("manage collections", |p| p.enable_collection_management)?;
+        access.check_items(std::slice::from_ref(&collection_id))?;
+        access.check_items(&add)?;
+        access.check_items(&remove)?;
         crate::capabilities::update_collection(
-            cx,
+            access.cx,
             self.state_path.as_deref(),
             &collection_id,
             &add,
@@ -433,12 +452,10 @@ impl host::Host for HostState {
         item_id: String,
         stream_index: u32,
     ) -> Result<Vec<u8>, String> {
-        let cx = self
-            .collaborators
-            .get()
-            .ok_or("extract-subtitle-track is not available during plugin load")?;
+        let access = self.access("extract-subtitle-track")?;
+        access.check_items(std::slice::from_ref(&item_id))?;
         crate::capabilities::extract_subtitle_track(
-            cx,
+            access.cx,
             self.call_deadline,
             self.subtitle_extract_cap,
             &item_id,
@@ -446,39 +463,127 @@ impl host::Host for HostState {
         )
     }
 
+    fn item_details(&mut self, ids: Vec<String>) -> Result<Vec<types::ItemDetail>, String> {
+        let access = self.access("item-details")?;
+        if ids.len() > crate::capabilities::ITEM_DETAILS_MAX {
+            return Err(format!(
+                "at most {} items per call",
+                crate::capabilities::ITEM_DETAILS_MAX
+            ));
+        }
+        access.check_items(&ids)?;
+        crate::capabilities::item_details(
+            access.cx,
+            self.call_deadline,
+            access.own_user().as_deref(),
+            &ids,
+        )
+    }
+
+    fn item_segments(&mut self, item_id: String) -> Result<Vec<types::MediaSegment>, String> {
+        let view = self
+            .access("item-segments")?
+            .view(types::ItemScope::Server)?;
+        crate::surroundings::item_segments(&view, &item_id)
+    }
+
+    fn item_lyrics(&mut self, item_id: String) -> Result<Vec<types::LyricLine>, String> {
+        let view = self.access("item-lyrics")?.view(types::ItemScope::Server)?;
+        crate::surroundings::item_lyrics(&view, &item_id)
+    }
+
+    fn item_containers(
+        &mut self,
+        item_id: String,
+        scope: types::ItemScope,
+        start_index: u32,
+        limit: u32,
+    ) -> Result<types::ItemPage, String> {
+        let view = self.access("item-containers")?.view(scope)?;
+        crate::surroundings::item_containers(&view, &item_id, start_index, limit)
+    }
+
+    fn container_items(
+        &mut self,
+        container_id: String,
+        scope: types::ItemScope,
+        start_index: u32,
+        limit: u32,
+    ) -> Result<types::ItemPage, String> {
+        let view = self.access("container-items")?.view(scope)?;
+        crate::surroundings::container_items(&view, &container_id, start_index, limit)
+    }
+
+    fn similar_items(
+        &mut self,
+        item_id: String,
+        scope: types::ItemScope,
+        limit: u32,
+    ) -> Result<Vec<types::ItemSummary>, String> {
+        let view = self.access("similar-items")?.view(scope)?;
+        crate::surroundings::similar_items(&view, &item_id, limit)
+    }
+
+    fn libraries(&mut self, scope: types::ItemScope) -> Result<Vec<types::LibraryInfo>, String> {
+        let view = self.access("libraries")?.view(scope)?;
+        crate::surroundings::libraries(&view)
+    }
+
+    fn item_image(
+        &mut self,
+        item_id: String,
+        image_type: String,
+        index: u32,
+        max_dimension: u32,
+    ) -> Result<Vec<u8>, String> {
+        let view = self.access("item-image")?.view(types::ItemScope::Server)?;
+        crate::surroundings::item_image(&view, &item_id, &image_type, index, max_dimension)
+    }
+
+    fn users(&mut self) -> Result<Vec<types::UserInfo>, String> {
+        let view = self.access("users")?.view(types::ItemScope::Server)?;
+        crate::people::users(&view)
+    }
+
+    fn now_playing(&mut self) -> Result<Vec<types::PlayingInfo>, String> {
+        let view = self.access("now-playing")?.view(types::ItemScope::Server)?;
+        crate::people::now_playing(&view)
+    }
+
+    fn caller_limits(&mut self) -> Result<types::UserLimits, String> {
+        crate::people::caller_limits(self)
+    }
+
     fn media_info(&mut self, item_id: String) -> Result<types::MediaTechnicalInfo, String> {
-        let cx = self
-            .collaborators
-            .get()
-            .ok_or("media-info is not available during plugin load")?;
-        crate::capabilities::media_info(cx, self.call_deadline, &item_id)
+        let access = self.access("media-info")?;
+        access.check_items(std::slice::from_ref(&item_id))?;
+        crate::capabilities::media_info(access.cx, self.call_deadline, &item_id)
     }
 
     fn extract_audio(&mut self, window: types::AudioWindow) -> Result<types::AudioChunk, String> {
-        let cx = self
-            .collaborators
-            .get()
-            .ok_or("extract-audio is not available during plugin load")?;
-        crate::capabilities::extract_audio(cx, self.call_deadline, self.memory_limit_bytes, &window)
+        let access = self.access("extract-audio")?;
+        access.check_items(std::slice::from_ref(&window.item_id))?;
+        crate::capabilities::extract_audio(
+            access.cx,
+            self.call_deadline,
+            self.memory_limit_bytes,
+            &window,
+        )
     }
 
     fn extract_frames(
         &mut self,
         request: types::FrameRequest,
     ) -> Result<Vec<types::VideoFrame>, String> {
-        let cx = self
-            .collaborators
-            .get()
-            .ok_or("extract-frames is not available during plugin load")?;
-        crate::capabilities::extract_frames(cx, self.call_deadline, &request)
+        let access = self.access("extract-frames")?;
+        access.check_items(std::slice::from_ref(&request.item_id))?;
+        crate::capabilities::extract_frames(access.cx, self.call_deadline, &request)
     }
 
-    fn query_items(&mut self, query: types::ItemQuery) -> Result<Vec<types::ItemSummary>, String> {
-        let cx = self
-            .collaborators
-            .get()
-            .ok_or("query-items is not available during plugin load")?;
-        crate::capabilities::query_items(cx, self.call_deadline, &query)
+    fn query_items(&mut self, mut query: types::ItemQuery) -> Result<types::ItemPage, String> {
+        let access = self.access("query-items")?;
+        query.scope = access.scope(query.scope)?;
+        crate::capabilities::query_items(access.cx, self.call_deadline, &query)
     }
 
     fn write_media_segments(
@@ -486,15 +591,14 @@ impl host::Host for HostState {
         item_id: String,
         segments: Vec<types::MediaSegment>,
     ) -> Result<(), String> {
-        let cx = self
-            .collaborators
-            .get()
-            .ok_or("write-media-segments is not available during plugin load")?;
+        let access = self.access("write-media-segments")?;
+        access.check_permission("write media segments", |p| p.is_administrator)?;
+        access.check_items(std::slice::from_ref(&item_id))?;
         // Each plugin writes under its own provider id, so replacement can
         // never touch another provider's (or a user's) segments.
         let provider_id = format!("wasm:{}", self.plugin_id);
         crate::capabilities::write_media_segments_from_plugin(
-            cx,
+            access.cx,
             &self.plugin_name,
             &provider_id,
             self.state_path.as_deref(),

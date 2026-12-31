@@ -107,6 +107,10 @@ pub struct RemoteLyricInfo {
     pub lyrics: LyricResponse,
 }
 
+/// The lyric formats a provider may hand over, which are the extensions they are
+/// saved with: those `LrcLyricParser` and `TxtLyricParser` read.
+pub const LYRIC_FORMATS: &[&str] = &["lrc", "elrc", "txt"];
+
 /// A single remote lyric provider — the `ILyricProvider` strategy (LrcLib, …).
 ///
 /// The [`LyricManager`] owns a registry of these: it fans
@@ -117,11 +121,18 @@ pub struct RemoteLyricInfo {
 #[async_trait]
 pub trait LyricProvider: Send + Sync {
     /// The provider's stable display name (e.g. `LrcLib`).
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
 
     /// Default search priority, matching Jellyfin IHasOrder (zero when absent).
     fn order(&self) -> i32 {
         0
+    }
+
+    /// Whether the provider takes part at all. One a disabled plugin supplies
+    /// answers `false`, so it is gone from searches, downloads and the list of
+    /// providers, as upstream never loads a disabled plugin's `ILyricProvider`.
+    async fn is_enabled(&self) -> bool {
+        true
     }
 
     /// Searches this provider for lyrics matching `request` (song name /

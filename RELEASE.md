@@ -75,6 +75,14 @@ from.
    one. It lands through a pull request into the branch you release from. The
    `github-release-overview` skill drafts it, for a patch release too, which has no overview.
 
+   **Plugin contract.** Before the freeze, compare `crates/ferrofin-wasm/wit/ferrofin-plugin.wit`
+   with the copy of its version in `crates/ferrofin-wasm/wit/<version>/`:
+   - no copy: this release is the first to ship that version. Copy the file there without its
+     "not released yet" line (dropped from both), and add it to `released_contracts_are_frozen`
+     in `crates/ferrofin-wasm/tests/validator.rs`;
+   - a difference: it may only add host functions or optional exports, since the released part
+     never changes. Copy the file again and update its hash in that test.
+
    **Freeze.** From here until the tag exists, nothing merges into the release branch. If its
    head moves anyway, start again from step 1: the workflow tags the head at the time it
    runs.

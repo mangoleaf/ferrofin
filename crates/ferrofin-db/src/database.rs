@@ -177,9 +177,13 @@ pub(crate) struct SqliteParts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SqliteTuning {
     /// The size, in MiB, a longer write-ahead log is cut back to when it starts
-    /// over (`PRAGMA journal_size_limit`). It does not stop the log from growing:
-    /// the log starts over only at a commit that finds all of it checkpointed and
-    /// no longer read.
+    /// over (`PRAGMA journal_size_limit`). It also roughly bounds the log's
+    /// growth: once a background checkpoint leaves the log past this size, the
+    /// checkpoint task catches up on the writer so the log restarts (gl-2179, see
+    /// `wal_checkpoints`). The log starts over only at a commit that finds all of
+    /// it checkpointed and no longer read, so it can still pass this size while a
+    /// long-lived reader holds the log open, or within one large transaction
+    /// (a scan batch, a migration) that cannot restart mid-way.
     pub journal_size_limit_mib: u32,
     /// How many seconds a statement waits for a lock another connection or
     /// program holds before it fails with `SQLITE_BUSY`.
@@ -518,7 +522,11 @@ impl Database {
             .connect_with(options)
             .await?;
         tokio::spawn(tracing::Instrument::instrument(
-            crate::wal_checkpoints::run(checkpointer.clone(), Arc::clone(&checkpoints)),
+            crate::wal_checkpoints::run(
+                checkpointer.clone(),
+                writer.clone(),
+                Arc::clone(&checkpoints),
+            ),
             tracing::info_span!(parent: None, "wal_checkpoints"),
         ));
         // Warns once the writer stays out longer than a write waits for it.
