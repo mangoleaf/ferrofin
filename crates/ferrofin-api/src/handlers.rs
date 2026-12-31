@@ -4941,8 +4941,15 @@ const WASM_SUBTITLES: &str = "A WASM plugin's results are the first 50, without 
      is saved. Kept: jellyfin-web writes the format into its page unescaped, and GET \
      /Providers/Subtitles/Subtitles/{subtitleId} serves the file as its type.";
 
+/// Where the LRC parser of every route that reads lyrics differs from upstream's.
+const LRC_TEXT_LIMIT: &str = "LRC lyrics whose lines, each counted once per start time, hold more \
+     than 30 MB of text are read as plain text, and a search leaves out what one source finds past \
+     that; upstream repeats a line for every start time it \
+     has, so 2 MB of lyrics can become a 100 GB response. Kept: a crafted file would take all \
+     the server's memory.";
+
 /// Where a WASM plugin that finds lyrics differs from an `ILyricProvider`.
-const WASM_LYRICS: &str = "A WASM plugin's results are the first 50, holding no more text \
+const WASM_LYRICS: &str = "A WASM plugin's results are the first 50, sent with no more text \
      between them than one lyrics file may (FERROFIN_WASM_WRITE_CONTENT_MB), without one whose \
      id is empty or over 512 bytes or whose format is not lrc, elrc or txt; a download over \
      that size or in another format fails. Upstream lists and saves all that its parsers read, \
@@ -6418,6 +6425,7 @@ pub const VERIFIED: &[Verified] = &[
                LrcLyricParser then TxtLyricParser)",
         date: "2026-11-11",
         divergences: &[
+            LRC_TEXT_LIMIT,
             "A Lyric stream whose file cannot be read (removed outside the server before the next \
          refresh, or unreadable) is skipped and the next stream read; upstream's \
          File.ReadAllTextAsync throws on the first such stream, a plain-text 404 when the \
@@ -6441,6 +6449,7 @@ pub const VERIFIED: &[Verified] = &[
                with save_extension, try_save_to_files)",
         date: "2026-11-11",
         divergences: &[
+            LRC_TEXT_LIMIT,
             "An upload with no Content-Length (a chunked body) is read and saved; upstream \
          tests Request.ContentLength and answers every chunked upload 400 \"No lyrics \
          uploaded\". Jellyfin bug not ported.",
@@ -6479,7 +6488,7 @@ pub const VERIFIED: &[Verified] = &[
                ferrofin-providers lrclib.rs and ferrofin-wasm media_sources.rs search (a WASM \
                plugin's ILyricProvider, behind LrcLib)",
         date: "2026-12-31",
-        divergences: &[WASM_LYRICS],
+        divergences: &[WASM_LYRICS, LRC_TEXT_LIMIT],
         refs: &[],
     },
     Verified {
@@ -6496,7 +6505,7 @@ pub const VERIFIED: &[Verified] = &[
                Split('_', 2), from LrcLib or a WASM plugin's ILyricProvider, ferrofin-wasm \
                media_sources.rs get_lyrics; save_targets, try_save_to_files)",
         date: "2026-12-31",
-        divergences: &[WASM_LYRICS],
+        divergences: &[WASM_LYRICS, LRC_TEXT_LIMIT],
         refs: &[],
     },
     Verified {
@@ -6510,7 +6519,7 @@ pub const VERIFIED: &[Verified] = &[
                a WASM plugin's ILyricProvider, ferrofin-wasm media_sources.rs get_lyrics; \
                parse_by_format)",
         date: "2026-12-31",
-        divergences: &[WASM_LYRICS],
+        divergences: &[WASM_LYRICS, LRC_TEXT_LIMIT],
         refs: &[],
     },
     Verified {

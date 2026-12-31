@@ -382,6 +382,7 @@ impl FerrofinLyricManager {
             }
         };
         let namespace = provider_id(provider.name());
+        let mut room = MAX_LYRICS_TEXT;
         results
             .into_iter()
             .filter_map(|result| {
@@ -389,6 +390,12 @@ impl FerrofinLyricManager {
                 // parsed lyric (upstream `parsedLyrics.Metadata = result.Metadata`
                 // — the only place a `LyricDto` ever gets metadata).
                 let mut lyrics = parse_by_format(&result.lyrics.format, &result.lyrics.text)?;
+                let text = lyrics.lyrics.iter().map(|line| line.text.len()).sum();
+                let Some(left) = room.checked_sub(text) else {
+                    tracing::debug!(provider = provider.name(), "lyrics too long to list");
+                    return None;
+                };
+                room = left;
                 lyrics.metadata = result.metadata;
                 Some(RemoteLyricInfoDto {
                     id: format!("{namespace}_{}", result.id),
@@ -830,26 +837,23 @@ struct TimeTag {
 /// Equivalent to the `LrcParser` library's `TimeTagUtils` regexes
 /// (`\[(\d{1,}):(\d{2})\.(\d{2,3})\]` and its `<>` twin): a delimited run that
 /// is not a valid time tag is left in the surrounding text verbatim, which is
-/// why Jellyfin keeps `[ti:T]` and `<00:08>` inside the lyric (measured), and
-/// why the scan restarts just past a rejected `[` so `[abc[00:05.00]` still
-/// yields the inner timestamp — exactly what the regex engine does.
+/// why Jellyfin keeps `[ti:T]` and `<00:08>` inside the lyric (measured). A tag
+/// holds no delimiter, so only the last `[` before a `]` can open one:
+/// `[abc[00:05.00]` yields the inner timestamp, as the regex engine does, and
+/// each part of the line is read once however many `[` it has.
 fn find_time_tags(line: &str, open: char, close: char) -> Vec<TimeTag> {
     let mut out = Vec::new();
     let mut base = 0usize;
-    while let Some(rel) = line[base..].find(open) {
-        let start = base + rel;
-        let inner_from = start + open.len_utf8();
-        let Some(rel_end) = line[inner_from..].find(close) else {
-            break;
-        };
-        let inner_to = inner_from + rel_end;
-        if let Some(ms) = parse_time_tag(&line[inner_from..inner_to]) {
-            let end = inner_to + close.len_utf8();
-            out.push(TimeTag { start, end, ms });
-            base = end;
-        } else {
-            base = inner_from;
+    while let Some(rel) = line[base..].find(close) {
+        let inner_to = base + rel;
+        let end = inner_to + close.len_utf8();
+        if let Some(rel) = line[base..inner_to].rfind(open) {
+            let start = base + rel;
+            if let Some(ms) = parse_time_tag(&line[start + open.len_utf8()..inner_to]) {
+                out.push(TimeTag { start, end, ms });
+            }
         }
+        base = end;
     }
     out
 }
@@ -911,9 +915,10 @@ struct TimedText {
 ///
 /// It matters — a line ending in a whitespace-only segment inserts the same
 /// `(len - 1, End)` key twice (once from the blank-segment branch, once from
-/// the no-remaining-text branch) and Jellyfin keeps the earlier time.
+/// the no-remaining-text branch) and Jellyfin keeps the earlier time. The keys
+/// only move forward, so a key that is there already is the last one.
 fn try_add_tag(tags: &mut Vec<(TextIndex, i64)>, index: TextIndex, ms: i64) {
-    if !tags.iter().any(|(k, _)| *k == index) {
+    if tags.last().is_none_or(|(k, _)| *k != index) {
         tags.push((index, ms));
     }
 }
@@ -1056,6 +1061,12 @@ struct LrcLine {
     tags: Vec<(TextIndex, i64)>,
 }
 
+/// The most text the lines of one LRC document, or of all the lyrics one source
+/// finds in a search, may have between them: 30 MB, as much as an upload may be.
+/// A line counts once for every start time it has. Without a limit 2 MB of
+/// lyrics can stand for 100 GB.
+const MAX_LYRICS_TEXT: usize = 30_000_000;
+
 /// Parses an LRC/ELRC document into a [`LyricDto`]. Port of
 /// `LrcLyricParser.ParseLyrics` over the `LrcParser` library's decoder.
 ///
@@ -1065,9 +1076,10 @@ struct LrcLine {
 /// carry no line time tag, so `StartTimes` is empty and they produce no lyric
 /// at all). Returns `None` when no timestamped line was produced
 /// (`sortedLyricData.Count == 0`), which is what makes an untimed `.lrc` fall
-/// through to [`parse_txt`].
+/// through to [`parse_txt`], and so does one of more than [`MAX_LYRICS_TEXT`].
 fn parse_lrc(content: &str) -> Option<LyricDto> {
     let mut lines: Vec<LrcLine> = Vec::new();
+    let mut text_len = 0usize;
     for raw in split_lines(content) {
         // `LyricParser.Decode` drops whitespace-only lines before parsing.
         if raw.trim().is_empty() {
@@ -1086,6 +1098,10 @@ fn parse_lrc(content: &str) -> Option<LyricDto> {
                 tags: Vec::new(),
             }
         };
+        text_len = text_len.saturating_add(decoded.text.len().saturating_mul(start_times.len()));
+        if text_len > MAX_LYRICS_TEXT {
+            return None;
+        }
         for start_ms in start_times {
             lines.push(LrcLine {
                 text: decoded.text.clone(),
@@ -1114,8 +1130,8 @@ fn parse_lrc(content: &str) -> Option<LyricDto> {
                 cues.push(LyricLineCue {
                     position: a,
                     end_position: b,
-                    start: cur.1 * TICKS_PER_MS,
-                    end: Some(next.1 * TICKS_PER_MS),
+                    start: cur.1.saturating_mul(TICKS_PER_MS),
+                    end: Some(next.1.saturating_mul(TICKS_PER_MS)),
                 });
             }
             // The last tag runs to the end of the line; its `end` is the next
@@ -1126,14 +1142,16 @@ fn parse_lrc(content: &str) -> Option<LyricDto> {
                 cues.push(LyricLineCue {
                     position: a,
                     end_position: end_of_text,
-                    start: last.1 * TICKS_PER_MS,
-                    end: lines.get(i + 1).map(|n| n.start_ms * TICKS_PER_MS),
+                    start: last.1.saturating_mul(TICKS_PER_MS),
+                    end: lines
+                        .get(i + 1)
+                        .map(|n| n.start_ms.saturating_mul(TICKS_PER_MS)),
                 });
             }
         }
         out.push(LyricLine {
             text: line.text.clone(),
-            start: Some(line.start_ms * TICKS_PER_MS),
+            start: Some(line.start_ms.saturating_mul(TICKS_PER_MS)),
             cues: Some(cues),
         });
     }
@@ -1764,6 +1782,27 @@ mod tests {
         );
         let seen = first.last_request.lock().expect("lock").clone();
         assert!(seen.expect("request").search_all_providers);
+    }
+
+    /// Each of these is short of what one document may hold, but a source can
+    /// send many of them at once.
+    #[tokio::test]
+    async fn a_search_lists_no_more_text_than_one_document_may_hold() {
+        let db = test_support::test_db().await;
+        let item_id = seed_audio(&db, "/nonexistent/song.mp3").await;
+        let long = format!("{}{}", "[00:01.00]".repeat(1_000), "a".repeat(20_000));
+        let mut provider = FakeLyricProvider::new("First");
+        provider.search_results = vec![
+            synced_result("long", &long),
+            synced_result("too_much", &long),
+            synced_result("short", "[00:02.00]Two"),
+        ];
+        let mgr = manager_over(&db, vec![Arc::new(provider) as Arc<dyn LyricProvider>]);
+
+        let results = mgr.search_lyrics(item_id).await.expect("search");
+        let ids: Vec<_> = results.iter().map(|r| r.id.as_str()).collect();
+        let source = provider_id("First");
+        assert_eq!(ids, [format!("{source}_long"), format!("{source}_short")]);
     }
 
     /// Reading an item's lyric files (`File.ReadAllTextAsync` upstream) runs
@@ -2782,6 +2821,39 @@ mod tests {
             ),
         ];
         assert_lrc(&cases);
+    }
+
+    /// Whoever writes a lyrics file (a plugin, an upload, a downloaded album)
+    /// must not keep the server busy with it: the brackets took minutes when
+    /// each one read the rest of the line, the word tags when each one was
+    /// compared with all before it.
+    #[test]
+    fn a_crafted_line_is_parsed_in_no_time() {
+        let started = std::time::Instant::now();
+        let brackets = format!("{}]", "[".repeat(2 << 20));
+        assert!(parse_lrc(&brackets).is_none());
+        let words = format!("[00:01.00]{}", "<00:02.00>a".repeat(200_000));
+        let lyrics = parse_lrc(&words).expect("one line");
+        assert_eq!(lyrics.lyrics[0].text.len(), 200_000);
+        assert_eq!(lyrics.lyrics[0].cues.as_ref().map(Vec::len), Some(200_000));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// Each start time of a line repeats its text, so a small file can stand
+    /// for more text than the server has memory. It is shown as it is written.
+    #[test]
+    fn a_line_repeated_beyond_reason_is_plain_text() {
+        let long = format!("{}{}", "[00:01.00]".repeat(1_000), "a".repeat(100_000));
+        assert!(parse_lrc(&long).is_none());
+        let shown = parse_by_name("lyric.lrc", &long).expect("plain text");
+        assert_eq!(shown.lyrics.len(), 1);
+        assert_eq!(shown.lyrics[0].text, long);
+        // A time beyond what the answer can say is the last one it can.
+        let late = parse_lrc("[100000000000000:00.00]x").expect("a line");
+        assert_eq!(late.lyrics[0].start, Some(i64::MAX));
+        // A chorus is no such line.
+        let chorus = format!("{}La la la", "[00:01.00]".repeat(1_000));
+        assert_eq!(parse_lrc(&chorus).expect("lines").lyrics.len(), 1_000);
     }
 
     /// `LrcLyricParser.Decode` refuses to attribute word time tags when the

@@ -52,6 +52,8 @@ sha2.workspace = true
 ferrofin-drawing.workspace = true
 # Embedded lyrics (SYLT, file order) for the scan's lyric pick.
 lofty.workspace = true
+# Lyrics metadata: first-seen order, as the .NET dictionary it ports.
+indexmap.workspace = true
 # Backup archives (`time` stamps entries with now); also the comic-archive
 # fixtures of the book runtime tests.
 zip = { workspace = true, features = ["time"] }

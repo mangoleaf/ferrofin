@@ -1518,6 +1518,7 @@ dependencies = [
  "futures-util",
  "icu_collator",
  "image",
+ "indexmap 2.14.2",
  "libc",
  "lofty",
  "notify",

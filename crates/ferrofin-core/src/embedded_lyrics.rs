@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::io::Seek;
 use std::path::Path;
 
+use indexmap::IndexMap;
 use lofty::ape::{ApeFile, ApeTag};
 use lofty::config::ParseOptions;
 use lofty::error::{FileParseError, UnknownFormatError};
@@ -264,7 +265,7 @@ struct Lyrics {
     synchronized: Vec<Phrase>,
     /// LRC `[key:value]` lines, in first-seen order (a .NET `Dictionary` with
     /// no removals enumerates in insertion order).
-    metadata: Vec<(String, String)>,
+    metadata: IndexMap<String, String>,
 }
 
 /// A .NET exception inside `Parse`, which then keeps the text unsynchronised.
@@ -324,7 +325,7 @@ impl Lyrics {
             format: Format::Unsynchronized,
             unsynchronized: text,
             synchronized: Vec::new(),
-            metadata: Vec::new(),
+            metadata: IndexMap::new(),
         }
     }
 
@@ -387,10 +388,7 @@ fn parse_lrc(data: &str) -> Result<Lyrics, Malformed> {
             };
             let key = line[1..colon].trim().to_owned();
             let value = line[colon + 1..end].trim().to_owned();
-            match lyrics.metadata.iter_mut().find(|(k, _)| *k == key) {
-                Some(entry) => entry.1 = value,
-                None => lyrics.metadata.push((key, value)),
-            }
+            lyrics.metadata.insert(key, value);
             continue;
         }
         let start = &line[1..end];
@@ -597,6 +595,25 @@ mod tests {
     #[case(-1, "-1:59.100")]
     fn encodes_lrc_timecodes_as_atl(#[case] ms: i32, #[case] code: &str) {
         assert_eq!(encode_timecode_ms(ms), code);
+    }
+
+    /// Each line that names something was compared with all named before it, so
+    /// a crafted tag kept a library scan on one file for minutes.
+    #[test]
+    fn many_metadata_lines_are_read_in_no_time() {
+        let started = std::time::Instant::now();
+        let mut tag = (0..300_000)
+            .map(|i| format!("[{i}:a]\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        tag.push_str("[7:b]\n[00:01.00]x\n");
+        let text = from_tags(&HashMap::from([("lyrics".to_owned(), tag)])).expect("lyrics");
+        assert!(text.starts_with("[0:a]\n[1:a]\n"), "in the order they came");
+        assert!(
+            text.contains("\n[6:a]\n[7:b]\n[8:a]\n"),
+            "the last value counts"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[rstest]
