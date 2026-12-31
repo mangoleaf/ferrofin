@@ -84,7 +84,7 @@ pub async fn acquire(
                "ExpiresAtMs"    = excluded."ExpiresAtMs",
                "Metadata"       = excluded."Metadata"
             WHERE "FerrofinLeases"."OwnerInstanceId" IS NULL
-               OR "FerrofinLeases"."ExpiresAtMs" < excluded."RenewedAtMs"
+               OR "FerrofinLeases"."ExpiresAtMs" <= excluded."RenewedAtMs"
            RETURNING "FencingToken""#
     );
     sql::query_scalar::<i64>(SQL)
@@ -178,13 +178,21 @@ pub async fn read(conn: &mut Conn<'_>, name: &str) -> Result<Option<Lease>> {
 /// # Errors
 /// A database error.
 pub async fn still_owned(conn: &mut Conn<'_>, name: &str, owner: &str, token: i64) -> Result<bool> {
-    const SQL: &str = concat!(
+    const SQLITE: &str = concat!(
         r#"SELECT "FencingToken" FROM "FerrofinLeases"
             WHERE "Name" = ?1 AND "OwnerInstanceId" = ?2 AND "FencingToken" = ?3
               AND "ExpiresAtMs" > "#,
         now_ms_sql!()
     );
-    Ok(sql::query_scalar::<i64>(SQL)
+    // PostgreSQL takes the row lock for the rest of the transaction, so a
+    // takeover (an UPDATE of the same row) waits until the fenced write
+    // commits: the check and the protected write are atomic across pods.
+    const POSTGRES: &str = r#"SELECT "FencingToken" FROM "FerrofinLeases"
+            WHERE "Name" = $1 AND "OwnerInstanceId" = $2 AND "FencingToken" = $3
+              AND "ExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
+            FOR UPDATE"#;
+    Ok(sql::query_scalar::<i64>(SQLITE)
+        .on_postgres(POSTGRES)
         .bind(name)
         .bind(owner)
         .bind(token)

@@ -32,6 +32,8 @@ pub struct ScanRequestRecord {
     pub status: String,
     /// Who asked (a user id, `scheduler`, `monitor`, ...).
     pub requested_by: Option<String>,
+    /// The serialized request a worker needs to run this row after a crash.
+    pub payload: Option<String>,
     /// When it was queued, in database milliseconds.
     pub requested_at_ms: i64,
     /// The pod running it.
@@ -56,8 +58,8 @@ pub struct ScanRequestRecord {
 macro_rules! columns {
     () => {
         r#""Id", "RequestKey", "TargetKind", "TargetId", "Priority", "Status",
-    "RequestedBy", "RequestedAtMs", "ClaimedBy", "ClaimedAtMs", "FencingToken", "Attempt",
-    "HeartbeatAtMs", "ExpiresAtMs", "FinishedAtMs", "Result""#
+    "RequestedBy", "Payload", "RequestedAtMs", "ClaimedBy", "ClaimedAtMs", "FencingToken",
+    "Attempt", "HeartbeatAtMs", "ExpiresAtMs", "FinishedAtMs", "Result""#
     };
 }
 
@@ -70,8 +72,8 @@ pub async fn enqueue(conn: &mut Conn<'_>, request: &ScanRequestRecord) -> Result
     const SQL: &str = concat!(
         r#"INSERT INTO "FerrofinScanRequests"
                ("RequestKey", "TargetKind", "TargetId", "Priority", "Status", "RequestedBy",
-                "RequestedAtMs", "FencingToken", "Attempt")
-           VALUES (?1, ?2, ?3, ?4, 'pending', ?5, "#,
+                "Payload", "RequestedAtMs", "FencingToken", "Attempt")
+           VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, "#,
         now_ms_sql!(),
         r#", 0, 0)
            ON CONFLICT DO NOTHING
@@ -83,6 +85,7 @@ pub async fn enqueue(conn: &mut Conn<'_>, request: &ScanRequestRecord) -> Result
         .bind(request.target_id.as_deref())
         .bind(request.priority)
         .bind(request.requested_by.as_deref())
+        .bind(request.payload.as_deref())
         .fetch_optional(&mut *conn)
         .await
         .map_err(DbError::from)
@@ -265,6 +268,31 @@ pub async fn reset_expired(conn: &mut Conn<'_>) -> Result<u64> {
         .rows_affected())
 }
 
+/// The retention of finished scan rows, in milliseconds (24 h).
+pub const FINISHED_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Deletes finished rows older than [`FINISHED_RETENTION_MS`]; returns how
+/// many.
+///
+/// # Errors
+/// A database error.
+pub async fn prune_finished(conn: &mut Conn<'_>) -> Result<u64> {
+    const SQL: &str = concat!(
+        r#"DELETE FROM "FerrofinScanRequests"
+            WHERE "Status" IN ('completed', 'failed', 'cancelled')
+              AND "FinishedAtMs" IS NOT NULL
+              AND "FinishedAtMs" <= "#,
+        now_ms_sql!(),
+        r#" - "#,
+        r#"86400000"#
+    );
+    Ok(sql::query(SQL)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected())
+}
+
 /// Cancels every active request with `request_key`; returns how many.
 ///
 /// # Errors
@@ -315,6 +343,27 @@ pub async fn active_count(conn: &mut Conn<'_>) -> Result<i64> {
     .fetch_one(&mut *conn)
     .await
     .map_err(DbError::from)
+}
+
+/// The newest row for `request_key`, in any status.
+///
+/// # Errors
+/// A database error.
+pub async fn latest_for_key(
+    conn: &mut Conn<'_>,
+    request_key: &str,
+) -> Result<Option<ScanRequestRecord>> {
+    const SQL: &str = concat!(
+        r#"SELECT "#,
+        columns!(),
+        r#" FROM "FerrofinScanRequests" WHERE "RequestKey" = ?1
+            ORDER BY "Id" DESC LIMIT 1"#
+    );
+    sql::query_as::<ScanRequestRecord>(SQL)
+        .bind(request_key)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(DbError::from)
 }
 
 /// One row by id.

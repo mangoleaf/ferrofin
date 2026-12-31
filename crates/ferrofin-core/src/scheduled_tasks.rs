@@ -1078,7 +1078,7 @@ impl FerrofinTaskManager {
     /// yield again): [`stop_run`](Self::stop_run) has recorded it already.
     /// Like `stop_run`, the state changes under the lock before the result is
     /// published and saved, so a run is ended once.
-    fn record_result(&self, key: &str, run: &TaskProgress, result: &TaskResult) {
+    fn record_result(&self, key: &str, run: &TaskProgress, result: &TaskResult, drain: bool) {
         let mut guard = lock(&self.tasks);
         let Some(reg) = guard.get_mut(key).filter(|reg| reg.is_live(run)) else {
             tracing::debug!(
@@ -1097,7 +1097,9 @@ impl FerrofinTaskManager {
         self.publish_task_completed(result);
         self.log_failed_task(result);
         self.persist_result(key, result);
-        self.drain_busy_queue();
+        if drain {
+            self.drain_busy_queue();
+        }
     }
 
     /// `TaskManager.QueueScheduledTask`: starts the task when it is idle,
@@ -1230,6 +1232,7 @@ impl FerrofinTaskManager {
     /// background unit of work per RULES_LOGGING); `.instrument()` makes the
     /// spawned future carry it, since a span created before `spawn` does not
     /// follow the task by itself.
+    #[allow(clippy::too_many_lines)] // lease acquire, run, loss check, result, release
     fn queue_with_trigger(
         &self,
         key: &str,
@@ -1288,7 +1291,34 @@ impl FerrofinTaskManager {
                 };
                 let started = std::time::Instant::now();
                 tracing::info!("scheduled task started");
-                let (outcome, panicked_at) = execute_contained(task.as_ref(), &progress).await;
+                // If the lease is lost mid-run, stop the task (fail closed):
+                // another pod may take the task over after its TTL.
+                let (outcome, panicked_at, lease_lost) = if let Some(held) = lease.as_ref() {
+                    tokio::select! {
+                        result = execute_contained(task.as_ref(), &progress) => {
+                            (result.0, result.1, held.lost())
+                        }
+                        () = held.wait_lost() => {
+                            progress.cancel_token().cancel();
+                            (Err(ServiceError::backend("the scheduled task lost its cluster lease")), None, true)
+                        }
+                    }
+                } else {
+                    let (outcome, panicked_at) =
+                        execute_contained(task.as_ref(), &progress).await;
+                    (outcome, panicked_at, false)
+                };
+                if lease_lost {
+                    tracing::warn!(
+                        task = %key_owned,
+                        "scheduled task lost its cluster lease; its run is discarded"
+                    );
+                    if let Some(lease) = lease.as_mut() {
+                        lease.release().await;
+                    }
+                    this.abandon(&key_owned, &progress);
+                    return;
+                }
                 let elapsed_ms = started.elapsed().as_millis();
                 let result = match &outcome {
                     Ok(()) if progress.was_stopped() => "cancelled",
@@ -1303,11 +1333,21 @@ impl FerrofinTaskManager {
                         tracing::error!(elapsed_ms, outcome = result, error = %e, "scheduled task failed");
                     }
                 }
-                // Released before `finish`, whose drain may start the next run.
+                // The last-run result is written while the lease is still
+                // held; release before draining the next queued run.
+                this.finish_with_drain(
+                    &key_owned,
+                    &task,
+                    start,
+                    &outcome,
+                    panicked_at,
+                    &progress,
+                    false,
+                );
                 if let Some(lease) = lease.as_mut() {
                     lease.release().await;
                 }
-                this.finish(&key_owned, &task, start, &outcome, panicked_at, &progress);
+                this.drain_busy_queue();
             }
             .instrument(span),
         ));
@@ -1365,6 +1405,7 @@ impl FerrofinTaskManager {
     /// [`Idle`](TaskState::Idle), unless the run was stopped already (see
     /// [`record_result`](Self::record_result)). `start` is when the run was
     /// claimed; `panicked_at` is where a body that panicked did.
+    #[cfg(test)]
     fn finish(
         &self,
         key: &str,
@@ -1373,6 +1414,24 @@ impl FerrofinTaskManager {
         outcome: &Result<(), ServiceError>,
         panicked_at: Option<String>,
         progress: &TaskProgress,
+    ) {
+        self.finish_with_drain(key, task, start, outcome, panicked_at, progress, true);
+    }
+
+    /// [`finish`](Self::finish), optionally without draining the queue: the
+    /// cluster-lease path keeps its lease through result persistence and only
+    /// releases and drains afterwards, so the next owner cannot start beside
+    /// this pod's last-run write.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_with_drain(
+        &self,
+        key: &str,
+        task: &Arc<dyn ScheduledTask>,
+        start: chrono::DateTime<Utc>,
+        outcome: &Result<(), ServiceError>,
+        panicked_at: Option<String>,
+        progress: &TaskProgress,
+        drain: bool,
     ) {
         let (status, error_message, long_error_message) = match outcome {
             Ok(()) if progress.was_stopped() => (TaskCompletionStatus::Cancelled, None, None),
@@ -1397,6 +1456,7 @@ impl FerrofinTaskManager {
                 error_message,
                 long_error_message,
             },
+            drain,
         );
     }
 
@@ -5399,11 +5459,91 @@ mod tests {
         assert!(due(utc(2026, 10, 25, 2, 0)));
     }
 
-    /// `HA-05`: of two pods whose triggers fire together, one wins the
-    /// `task:<key>` lease and runs; the loser is a no-op. When the holder's
-    /// lease is injected as expired, the other pod takes over with a higher
-    /// fence.
-    #[allow(clippy::too_many_lines)] // two pods, lease expiry, takeover
+    struct MarkerTask {
+        marker: std::path::PathBuf,
+        park: bool,
+    }
+
+    #[allow(clippy::unnecessary_literal_bound)]
+    #[async_trait]
+    impl ScheduledTask for MarkerTask {
+        fn key(&self) -> &str {
+            "ha-05-task"
+        }
+        fn name(&self) -> &str {
+            "HA-05 Marker Task"
+        }
+        fn description(&self) -> &str {
+            "writes a run marker"
+        }
+        fn category(&self) -> &str {
+            "Test"
+        }
+        async fn execute(&self, _progress: &TaskProgress) -> Result<(), ServiceError> {
+            std::fs::write(&self.marker, "ran").expect("write run marker");
+            if self.park {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    struct PodGuard(Option<std::process::Child>);
+
+    impl PodGuard {
+        fn kill_and_wait(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for PodGuard {
+        fn drop(&mut self) {
+            self.kill_and_wait();
+        }
+    }
+
+    const HA05_POD_MODE: &str = "FERROFIN_HA_POD";
+
+    fn ha05_test_name() -> String {
+        let module = module_path!();
+        format!(
+            "{}::ha_05_scheduled_task_runs_once_per_cluster_and_fails_over",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        )
+    }
+
+    async fn ha05_pod_db() -> ferrofin_db::Database {
+        let mut settings = ferrofin_db::postgres::PostgresSettings {
+            host: std::env::var("FERROFIN_HA_HOST").expect("pod host"),
+            port: Some(
+                std::env::var("FERROFIN_HA_PORT")
+                    .expect("pod port")
+                    .parse()
+                    .expect("port"),
+            ),
+            user: std::env::var("FERROFIN_HA_USER").expect("pod user"),
+            name: std::env::var("FERROFIN_HA_DB").expect("pod database"),
+            password: None,
+            ssl_mode: None,
+            ssl_root_cert: None,
+        };
+        let password = std::env::var("FERROFIN_HA_PASS").unwrap_or_default();
+        if !password.is_empty() {
+            settings.password = Some(ferrofin_model::secret::Secret::new(password));
+        }
+        ferrofin_db::Database::connect_postgres(&settings, Some(2), Some(128))
+            .await
+            .expect("pod database")
+    }
+
+    /// `HA-05`: a real pod process holds `task:<key>` and writes the shared
+    /// run marker; a second pod's trigger is a no-op. After SIGKILL and an
+    /// injected expiry on the database clock, the survivor runs once more and
+    /// the fence grows.
+    #[allow(clippy::too_many_lines)] // two processes, SIGKILL, expiry, takeover
     #[tokio::test]
     async fn ha_05_scheduled_task_runs_once_per_cluster_and_fails_over() {
         use ferrofin_db::cluster_leases;
@@ -5411,69 +5551,94 @@ mod tests {
         use ferrofin_db::sql;
         use ferrofin_db::test_support::postgres::TestServer;
 
+        if std::env::var(HA05_POD_MODE).is_ok() {
+            let db = ha05_pod_db().await;
+            let marker =
+                std::path::PathBuf::from(std::env::var("FERROFIN_HA_MARKER").expect("marker file"));
+            let manager = FerrofinTaskManager::new().with_cluster_instance(db, "ha-05-a");
+            manager.register(Arc::new(MarkerTask { marker, park: true }));
+            manager.queue("ha-05-task").expect("queue child task");
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
         let Some(server) = TestServer::from_env() else {
             return;
         };
         let test = server.migrated().await;
         let db_a = test.open().await;
         let db_b = test.open().await;
-        let runs = Arc::new(AtomicU32::new(0));
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let a = FerrofinTaskManager::new().with_cluster_instance(db_a.clone(), "ha-05-a");
+        let marker_dir = tempfile::tempdir().expect("marker dir");
+        let child_marker = marker_dir.path().join("child-run");
+        let survivor_marker = marker_dir.path().join("survivor-run");
+
+        // Pod A is a real process whose task writes its marker and parks.
+        let exe = std::env::current_exe().expect("test binary");
+        let child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg(ha05_test_name())
+            .arg("--nocapture")
+            .env(HA05_POD_MODE, "hold")
+            .env("FERROFIN_HA_MARKER", &child_marker)
+            .env("FERROFIN_HA_HOST", &test.settings.host)
+            .env(
+                "FERROFIN_HA_PORT",
+                test.settings.port.unwrap_or(5432).to_string(),
+            )
+            .env("FERROFIN_HA_USER", &test.settings.user)
+            .env("FERROFIN_HA_DB", &test.settings.name)
+            .env(
+                "FERROFIN_HA_PASS",
+                test.settings
+                    .password
+                    .as_ref()
+                    .map_or("", ferrofin_model::secret::Secret::expose),
+            )
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn pod A");
+        let mut pod = PodGuard(Some(child));
+
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                if child_marker.exists() {
+                    let mut connection = db_a.writer().acquire().await.expect("acquire");
+                    let lease = cluster_leases::read(&mut connection, "task:ha-05-task")
+                        .await
+                        .expect("lease");
+                    drop(connection);
+                    if lease
+                        .is_some_and(|lease| lease.owner_instance_id.as_deref() == Some("ha-05-a"))
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("pod A holds the task lease and wrote its marker");
+
+        // Pod B's trigger while A is alive is a no-op.
         let b = FerrofinTaskManager::new().with_cluster_instance(db_b.clone(), "ha-05-b");
-        a.register(Arc::new(CountedGatedTask {
-            runs: Arc::clone(&runs),
-            gate: Arc::clone(&gate),
+        b.register(Arc::new(MarkerTask {
+            marker: survivor_marker.clone(),
+            park: false,
         }));
-        b.register(Arc::new(CountedGatedTask {
-            runs: Arc::clone(&runs),
-            gate: Arc::clone(&gate),
-        }));
-
-        // Both triggers fire at once.
-        a.queue("counted-gated").expect("queue a");
-        b.queue("counted-gated").expect("queue b");
-        wait_for_runs(&runs, 1).await;
-
-        // Exactly one pod holds a running claim; the other abandoned its own.
-        let state = |m: &FerrofinTaskManager| m.get("counted-gated").map(|info| info.state);
+        b.queue("ha-05-task").expect("queue B");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !matches!(
-            (state(&a), state(&b)),
-            (Some(TaskState::Running), Some(TaskState::Idle))
-                | (Some(TaskState::Idle), Some(TaskState::Running))
-        ) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "one pod runs, one idles"
-            );
+        while b.get("ha-05-task").map(|info| info.state) != Some(TaskState::Idle) {
+            assert!(std::time::Instant::now() < deadline, "B's refused run ends");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-
-        // While the holder is alive, the other pod's retry wins nothing.
-        let (holder, loser) = if state(&a) == Some(TaskState::Running) {
-            (&a, &b)
-        } else {
-            (&b, &a)
-        };
-        let before = runs.load(Ordering::SeqCst);
-        loser.queue("counted-gated").expect("retry");
-        let retry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while state(loser) != Some(TaskState::Idle) {
-            assert!(
-                std::time::Instant::now() < retry_deadline,
-                "the refused retry returns to idle"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            runs.load(Ordering::SeqCst),
-            before,
-            "a second run was refused"
+        assert!(
+            !survivor_marker.exists(),
+            "pod B must not run while A holds the lease"
         );
 
-        // Owner death: inject the lease's expiry on the database clock, then
-        // the loser takes over.
+        // SIGKILL A, inject expiry on the database clock, trigger B.
+        pod.kill_and_wait();
         {
             let mut connection = db_a.writer().acquire().await.expect("writer");
             let now = cluster_sessions::database_now_ms(&mut connection)
@@ -5481,30 +5646,40 @@ mod tests {
                 .expect("clock");
             sql::query(r#"UPDATE "FerrofinLeases" SET "ExpiresAtMs" = ?1 WHERE "Name" = ?2"#)
                 .bind(now - 1)
-                .bind("task:counted-gated")
+                .bind("task:ha-05-task")
                 .execute(&mut connection)
                 .await
                 .expect("expire");
         }
-        loser.queue("counted-gated").expect("takeover");
-        wait_for_runs(&runs, 2).await;
-
-        // The fence grew, and the old holder cannot renew it any more.
-        let mut connection = db_b.writer().acquire().await.expect("acquire");
-        let lease = cluster_leases::read(&mut connection, "task:counted-gated")
-            .await
-            .expect("read")
-            .expect("the lease");
-        assert!(lease.fencing_token >= 2, "the takeover bumped the fence");
-        drop(connection);
-
-        gate.notify_waiters();
+        b.queue("ha-05-task").expect("takeover on B");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !survivor_marker.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pod B takes over after expiry");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while state(&a) != Some(TaskState::Idle) || state(&b) != Some(TaskState::Idle) {
-            assert!(std::time::Instant::now() < deadline, "both runs end");
+        while b.get("ha-05-task").map(|info| info.state) != Some(TaskState::Idle) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "B's takeover run ends"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert_eq!(runs.load(Ordering::SeqCst), 2, "exactly two runs");
-        let _ = holder;
+        let markers: Vec<_> = std::fs::read_dir(marker_dir.path())
+            .expect("marker dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(markers.len(), 2, "one marker per run: {markers:?}");
+        assert!(markers.iter().any(|name| name == "child-run"));
+        assert!(markers.iter().any(|name| name == "survivor-run"));
+        let mut connection = db_a.writer().acquire().await.expect("acquire");
+        let lease = cluster_leases::read(&mut connection, "task:ha-05-task")
+            .await
+            .expect("read")
+            .expect("lease");
+        assert!(lease.fencing_token >= 2, "the takeover bumped the fence");
     }
 }

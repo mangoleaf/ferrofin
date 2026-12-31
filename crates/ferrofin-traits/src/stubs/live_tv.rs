@@ -961,6 +961,16 @@ pub trait RecordingOwnership: Send + Sync {
 
     /// Releases the tuner lease if `token` still holds it.
     async fn release_tuner(&self, tuner_key: &str, token: i64) -> Result<bool, ServiceError>;
+
+    /// Locks and checks that `token` still owns `recording_id` inside the
+    /// caller's transaction, before settling its shared timer/recording rows
+    /// (the fence write, I3).
+    async fn lock_recording(
+        &self,
+        conn: &mut ferrofin_db::sql::Conn<'_>,
+        recording_id: &str,
+        token: i64,
+    ) -> Result<bool, ServiceError>;
 }
 
 fn _assert_object_safe_recording_ownership(_: &dyn RecordingOwnership) {}

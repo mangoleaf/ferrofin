@@ -103,14 +103,24 @@ fn condition(sql: &str) -> String {
     let flat: Vec<&str> = open[0].0.split_whitespace().collect();
     let flat = flat.join(" ").replace("\" = 1", "\"");
     // PostgreSQL renders `x IN (a, b)` as `x = ANY ARRAY[a::text, b::text]`;
-    // SQLite keeps the `IN` form. Compare them as the same predicate.
-    match flat.split_once(" = ANY ARRAY[") {
-        Some((left, right)) => {
-            let right = right.trim_end_matches(']').replace("::text", "");
-            format!("{left} IN {right}")
+    // SQLite keeps the `IN` form. Compare them as the same predicate, keeping
+    // anything after the array's closing bracket.
+    let mut normalized = String::with_capacity(flat.len());
+    let mut rest = flat.as_str();
+    while let Some((before, after)) = rest.split_once(" = ANY ARRAY[") {
+        normalized.push_str(before);
+        normalized.push_str(" IN ");
+        if let Some((inside, tail)) = after.split_once(']') {
+            normalized.push_str(&inside.replace("::text", ""));
+            rest = tail;
+        } else {
+            normalized.push_str(&after.replace("::text", ""));
+            rest = "";
+            break;
         }
-        None => flat,
     }
+    normalized.push_str(rest);
+    normalized
 }
 
 async fn sqlite_schema(pool: &SqlitePool) -> Schema {

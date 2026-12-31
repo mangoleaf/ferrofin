@@ -27,6 +27,42 @@ pub fn renew_every(ttl_ms: i64) -> Duration {
     Duration::from_millis(u64::try_from(ttl_ms / 3).unwrap_or(1).max(1))
 }
 
+/// The lifetime of a short operation lease (the SyncPlay/Quick Connect write
+/// locks): long enough to cover a busy operation, short enough that a crashed
+/// holder blocks peers for seconds rather than a minute. Held leases renew it.
+pub const OPERATION_TTL_MS: i64 = 15_000;
+
+/// Tracks whether a claim's last successful heartbeat is still inside its TTL:
+/// a heartbeat error does not stop the work until the TTL has passed without
+/// any success (fail closed after an outage longer than the lease).
+#[derive(Debug, Clone, Copy)]
+pub struct HeartbeatDeadline {
+    last_ok: tokio::time::Instant,
+    ttl: Duration,
+}
+
+impl HeartbeatDeadline {
+    /// Starts at now, with `ttl_ms` lifetime.
+    #[must_use]
+    pub fn new(ttl_ms: i64) -> Self {
+        Self {
+            last_ok: tokio::time::Instant::now(),
+            ttl: Duration::from_millis(u64::try_from(ttl_ms).unwrap_or(0)),
+        }
+    }
+
+    /// A heartbeat succeeded (or the claim was newly acquired).
+    pub fn mark_ok(&mut self) {
+        self.last_ok = tokio::time::Instant::now();
+    }
+
+    /// Whether the TTL has elapsed since the last success.
+    #[must_use]
+    pub fn expired(&self) -> bool {
+        self.last_ok.elapsed() >= self.ttl
+    }
+}
+
 /// A lease this process holds.
 pub struct HeldLease {
     db: Database,
@@ -36,6 +72,8 @@ pub struct HeldLease {
     ttl_ms: i64,
     /// Set when a renewal found the lease gone: the work must stop.
     lost: Arc<AtomicBool>,
+    /// Wakes a running task when the lease is lost.
+    lost_notify: Arc<tokio::sync::Notify>,
     renewal: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -94,6 +132,7 @@ impl HeldLease {
             token,
             ttl_ms,
             lost: Arc::new(AtomicBool::new(false)),
+            lost_notify: Arc::new(tokio::sync::Notify::new()),
             renewal: None,
         }))
     }
@@ -141,6 +180,17 @@ impl HeldLease {
         self.lost.load(Ordering::Acquire)
     }
 
+    /// Resolves once the lease has been lost (or immediately if it already is).
+    pub async fn wait_lost(&self) {
+        let notified = self.lost_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.lost() {
+            return;
+        }
+        notified.await;
+    }
+
     /// Whether `(owner, token)` still holds an unexpired lease, checked in the
     /// caller's transaction before a protected write (I3).
     ///
@@ -163,7 +213,9 @@ impl HeldLease {
         let token = self.token;
         let ttl_ms = self.ttl_ms;
         let lost = Arc::clone(&self.lost);
+        let lost_notify = Arc::clone(&self.lost_notify);
         self.renewal = Some(tokio::spawn(async move {
+            let mut deadline = HeartbeatDeadline::new(ttl_ms);
             let mut ticker = tokio::time::interval(renew_every(ttl_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
@@ -175,18 +227,39 @@ impl HeldLease {
                     }
                     Err(err) => {
                         tracing::warn!(lease = %name, %err, "lease renew: no connection");
+                        if deadline.expired() {
+                            tracing::warn!(
+                                lease = %name,
+                                token,
+                                "lease renew unavailable past its TTL; stopping its work"
+                            );
+                            lost.store(true, Ordering::Release);
+                            lost_notify.notify_waiters();
+                            return;
+                        }
                         continue;
                     }
                 };
                 match renewed {
-                    Ok(true) => {}
+                    Ok(true) => deadline.mark_ok(),
                     Ok(false) => {
                         tracing::warn!(lease = %name, token, "lease lost; stopping its work");
                         lost.store(true, Ordering::Release);
+                        lost_notify.notify_waiters();
                         return;
                     }
                     Err(err) => {
                         tracing::warn!(lease = %name, %err, "lease renew failed");
+                        if deadline.expired() {
+                            tracing::warn!(
+                                lease = %name,
+                                token,
+                                "lease renew failed past its TTL; stopping its work"
+                            );
+                            lost.store(true, Ordering::Release);
+                            lost_notify.notify_waiters();
+                            return;
+                        }
                     }
                 }
             }
@@ -228,17 +301,53 @@ pub fn instance_id() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
     use ferrofin_db::cluster_leases::{self, DEFAULT_TTL_MS};
+    use ferrofin_db::cluster_scan_requests::{self, ScanRequestRecord};
     use ferrofin_db::cluster_sessions;
     use ferrofin_db::sql;
     use ferrofin_db::test_support::postgres::TestServer;
+    use ferrofin_db::test_support::test_db;
 
     use super::*;
 
     /// The environment variable that turns this test binary into a pod.
     const POD_MODE: &str = "FERROFIN_HA_POD";
+
+    /// Kills and reaps the child on every exit, including a failed assertion.
+    struct PodGuard(Option<Child>);
+
+    impl PodGuard {
+        fn new(child: Child) -> Self {
+            Self(Some(child))
+        }
+
+        fn kill_and_wait(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+
+        fn wait_exit(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.wait();
+            }
+        }
+
+        fn id(&self) -> u32 {
+            self.0.as_ref().expect("child is running").id()
+        }
+    }
+
+    impl Drop for PodGuard {
+        fn drop(&mut self) {
+            self.kill_and_wait();
+        }
+    }
 
     /// The name the harness gives HA-14's test, for spawning a pod process.
     fn test_name() -> String {
@@ -253,14 +362,24 @@ mod tests {
     fn spawn_pod(
         settings: &ferrofin_db::postgres::PostgresSettings,
         mode: &str,
-    ) -> std::process::Child {
-        let mut command =
-            std::process::Command::new(std::env::current_exe().expect("the test binary"));
+        lease: &str,
+        marker: Option<&std::path::Path>,
+        skew_clock: bool,
+    ) -> PodGuard {
+        let exe = std::env::current_exe().expect("the test binary");
+        let mut command = if skew_clock {
+            let mut command = Command::new("faketime");
+            command.arg("-f").arg("+1h").arg(exe);
+            command
+        } else {
+            Command::new(exe)
+        };
         command
             .arg("--exact")
             .arg(test_name())
             .arg("--nocapture")
             .env(POD_MODE, mode)
+            .env("FERROFIN_HA_LEASE", lease)
             .env("FERROFIN_HA_HOST", &settings.host)
             .env(
                 "FERROFIN_HA_PORT",
@@ -275,11 +394,14 @@ mod tests {
                     .as_ref()
                     .map_or("", ferrofin_model::secret::Secret::expose),
             );
-        command.spawn().expect("spawn a pod process")
+        if let Some(marker) = marker {
+            command.env("FERROFIN_HA_MARKER", marker);
+        }
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        PodGuard::new(command.spawn().expect("spawn a pod process"))
     }
 
-    /// What a pod process does.
-    async fn run_pod(mode: &str) {
+    async fn connect_pod_db() -> Database {
         let mut settings = ferrofin_db::postgres::PostgresSettings {
             host: std::env::var("FERROFIN_HA_HOST").expect("pod host"),
             port: Some(
@@ -298,19 +420,57 @@ mod tests {
         if !password.is_empty() {
             settings.password = Some(ferrofin_model::secret::Secret::new(password));
         }
-        let db = Database::connect_postgres(&settings, Some(2), Some(128))
+        Database::connect_postgres(&settings, Some(2), Some(128))
             .await
-            .expect("pod database");
+            .expect("pod database")
+    }
+
+    /// What a pod process does.
+    async fn run_pod(mode: &str) {
+        let db = connect_pod_db().await;
+        let lease_name = std::env::var("FERROFIN_HA_LEASE").unwrap_or_else(|_| "ha:14".to_owned());
         match mode {
             // Pod A takes the lease, then parks until the parent SIGKILLs it.
             "hold" => {
-                let _lease = HeldLease::acquire(&db, "ha:14", "pod-a")
+                let _lease = HeldLease::acquire(&db, &lease_name, "pod-a")
                     .await
                     .expect("acquire")
                     .expect("the pod takes the lease");
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
+            }
+            // Pod A takes the lease, waits until the parent writes `go` while
+            // it is SIGSTOPped, then attempts its stale fenced write and
+            // reports the rows it changed to `result`.
+            "probe" => {
+                let lease = HeldLease::acquire(&db, &lease_name, "pod-a")
+                    .await
+                    .expect("acquire")
+                    .expect("the pod takes the lease");
+                let token = lease.token();
+                let marker =
+                    PathBuf::from(std::env::var("FERROFIN_HA_MARKER").expect("marker dir"));
+                std::fs::write(marker.join("ready"), token.to_string()).expect("ready marker");
+                while !marker.join("go").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let mut connection = db.writer().acquire().await.expect("writer");
+                let changed = sql::query(
+                    r#"UPDATE "FerrofinScanRequests" SET "Result" = 'stale'
+                        WHERE "RequestKey" = 'ha14-probe'
+                          AND EXISTS (SELECT 1 FROM "FerrofinLeases"
+                                       WHERE "Name" = ?1 AND "OwnerInstanceId" = 'pod-a'
+                                         AND "FencingToken" = ?2
+                                         AND "ExpiresAtMs" > ferrofin_now_ms())"#,
+                )
+                .bind(&lease_name)
+                .bind(token)
+                .execute(&mut connection)
+                .await
+                .expect("probe write")
+                .rows_affected();
+                std::fs::write(marker.join("result"), changed.to_string()).expect("result marker");
             }
             other => panic!("unknown pod mode {other}"),
         }
@@ -330,9 +490,69 @@ mod tests {
             .expect("expire");
     }
 
+    async fn wait_for_owner(db: &Database, name: &str, owner: &str) -> i64 {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let mut connection = db.writer().acquire().await.expect("acquire");
+                let lease = cluster_leases::read(&mut connection, name)
+                    .await
+                    .expect("read");
+                drop(connection);
+                if let Some(lease) = lease
+                    && lease.owner_instance_id.as_deref() == Some(owner)
+                {
+                    return lease.fencing_token;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the pod acquired the lease")
+    }
+
+    /// The heartbeat deadline shared by scans and captures expires only after
+    /// a full TTL without a success.
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_deadline_expires_after_ttl_without_success() {
+        let mut deadline = HeartbeatDeadline::new(100);
+        assert!(!deadline.expired());
+        tokio::time::advance(Duration::from_millis(99)).await;
+        assert!(!deadline.expired());
+        tokio::time::advance(Duration::from_millis(2)).await;
+        assert!(deadline.expired());
+        deadline.mark_ok();
+        assert!(!deadline.expired());
+        tokio::time::advance(Duration::from_millis(50)).await;
+        deadline.mark_ok();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert!(!deadline.expired(), "successful heartbeats keep it alive");
+    }
+
+    /// A renewal that cannot reach the database fails closed once its TTL
+    /// passes without a heartbeat: the work stops.
+    #[tokio::test]
+    async fn lease_renewal_fails_closed_after_ttl_without_a_connection() {
+        let db = test_db().await;
+        let mut lease = HeldLease::acquire_with_ttl(&db, "ha:fail-closed", "pod-a", 100)
+            .await
+            .expect("acquire")
+            .expect("lease");
+        lease.start_renewal();
+        db.close().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !lease.lost() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a renewal that fails past the TTL marks the lease lost");
+    }
+
     /// `HA-14`: a pod killed right after acquiring holds no durable claim; once
-    /// its lease expires another pod takes over with a higher fence, and the
-    /// zombie's renew and release match nothing.
+    /// its lease expires another pod takes over with a higher fence, the
+    /// zombie's renew/release match nothing, and a SIGSTOPped zombie resumed
+    /// after takeover makes its fenced write update zero rows.
+    #[allow(clippy::too_many_lines)] // SIGKILL, takeover, SIGSTOP/SIGCONT probe
     #[tokio::test]
     async fn ha_14_kill_9_after_lease_acquire_keeps_no_split_brain() {
         if let Ok(mode) = std::env::var(POD_MODE) {
@@ -346,28 +566,11 @@ mod tests {
         let db = test.open().await;
 
         // Pod A is a real process; wait for its lease row by polling.
-        let mut pod = spawn_pod(&test.settings, "hold");
-        let first = tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                let mut connection = db.writer().acquire().await.expect("acquire");
-                let lease = cluster_leases::read(&mut connection, "ha:14")
-                    .await
-                    .expect("read");
-                drop(connection);
-                if let Some(lease) = lease
-                    && lease.owner_instance_id.as_deref() == Some("pod-a")
-                {
-                    return lease.fencing_token;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the pod acquired the lease");
+        let mut pod = spawn_pod(&test.settings, "hold", "ha:14", None, false);
+        let first = wait_for_owner(&db, "ha:14", "pod-a").await;
 
         // SIGKILL: no shutdown path, no release.
-        pod.kill().expect("kill the pod");
-        pod.wait().expect("reap the pod");
+        pod.kill_and_wait();
         assert!(
             HeldLease::acquire(&db, "ha:14", "pod-b")
                 .await
@@ -378,7 +581,6 @@ mod tests {
 
         // Inject expiry on the database clock, as the TTL would.
         expire(&db, "ha:14").await;
-
         let second = HeldLease::acquire(&db, "ha:14", "pod-b")
             .await
             .expect("acquire")
@@ -399,29 +601,118 @@ mod tests {
                 .expect("release"),
             "the zombie cannot release the new owner's lease"
         );
+        cluster_scan_requests::enqueue(
+            &mut connection,
+            &ScanRequestRecord {
+                request_key: "ha14-probe".to_owned(),
+                target_kind: "all".to_owned(),
+                priority: 1,
+                ..ScanRequestRecord::default()
+            },
+        )
+        .await
+        .expect("probe row");
         drop(connection);
+
+        // SIGSTOP variant: the old owner is paused holding the row, expires,
+        // another pod takes over, then the old owner is resumed and its
+        // fenced write (guarded by its stale token) changes zero rows.
+        let marker = tempfile::tempdir().expect("marker dir");
+        let mut zombie = spawn_pod(
+            &test.settings,
+            "probe",
+            "ha:14-zombie",
+            Some(marker.path()),
+            false,
+        );
+        let _ = wait_for_owner(&db, "ha:14-zombie", "pod-a").await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !marker.path().join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("probe pod ready");
+        let stopped = Command::new("kill")
+            .arg("-STOP")
+            .arg(zombie.id().to_string())
+            .status()
+            .expect("SIGSTOP");
+        assert!(stopped.success(), "SIGSTOP sent");
+        expire(&db, "ha:14-zombie").await;
+        let survivor = HeldLease::acquire(&db, "ha:14-zombie", "pod-b")
+            .await
+            .expect("acquire")
+            .expect("takeover while the zombie is stopped");
+        std::fs::write(marker.path().join("go"), "go").expect("go marker");
+        let resumed = Command::new("kill")
+            .arg("-CONT")
+            .arg(zombie.id().to_string())
+            .status()
+            .expect("SIGCONT");
+        assert!(resumed.success(), "SIGCONT sent");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !marker.path().join("result").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("zombie probe result");
+        zombie.wait_exit();
+        let changed = std::fs::read_to_string(marker.path().join("result")).expect("result");
+        assert_eq!(
+            changed.trim(),
+            "0",
+            "the zombie's fenced write changed no rows"
+        );
+        let mut connection = db.writer().acquire().await.expect("acquire");
+        let probe = cluster_scan_requests::active(&mut connection, "ha14-probe")
+            .await
+            .expect("active row")
+            .expect("probe row");
+        assert!(
+            cluster_scan_requests::by_id(&mut connection, probe.id)
+                .await
+                .expect("by id")
+                .expect("row")
+                .result
+                .is_none(),
+            "the stale fenced write left the protected row untouched"
+        );
+        assert!(survivor.still_owned(&mut connection).await.expect("check"));
     }
 
-    /// `HA-15`: a lease's expiry is the database clock. A live row is not
-    /// acquirable, an injected past expiry is, and the old holder is fenced out.
+    /// `HA-15`: lease expiry uses the database clock across two processes: a
+    /// live row held by another process is not acquirable; a past expiry on
+    /// the database clock is, and the fence only grows.
     #[tokio::test]
     async fn ha_15_lease_expiry_uses_the_database_clock() {
+        if let Ok(mode) = std::env::var(POD_MODE) {
+            run_pod(&mode).await;
+            return;
+        }
         let Some(server) = TestServer::from_env() else {
             return;
         };
         let test = server.migrated().await;
         let db_a = test.open().await;
         let db_b = test.open().await;
-        let first = HeldLease::acquire(&db_a, "ha:15", "pod-a")
-            .await
-            .expect("acquire")
-            .expect("pod A takes it");
+        // Two processes; the optional libfaketime wrapper is used when the
+        // host has `faketime` (its clock skew does not move the DB clock).
+        let faketime = Command::new("faketime")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
+        let mut pod = spawn_pod(&test.settings, "hold", "ha:15", None, faketime);
+        let first = wait_for_owner(&db_a, "ha:15", "pod-a").await;
         assert!(
             HeldLease::acquire(&db_b, "ha:15", "pod-b")
                 .await
                 .expect("acquire")
                 .is_none(),
-            "a live lease is not acquirable"
+            "a live lease is not acquirable, even when the holder's clock is skewed"
         );
 
         // A past expiry on the database clock frees it.
@@ -430,13 +721,57 @@ mod tests {
             .await
             .expect("acquire")
             .expect("the expired lease is acquirable");
-        assert!(second.token() > first.token(), "the fence only grows");
+        assert!(second.token() > first, "the fence only grows");
+        pod.kill_and_wait();
 
         let mut connection = db_a.writer().acquire().await.expect("acquire");
         assert!(
-            !first.still_owned(&mut connection).await.expect("check"),
+            !cluster_leases::still_owned(&mut connection, "ha:15", "pod-a", first)
+                .await
+                .expect("check"),
             "the old holder is fenced out"
         );
         assert!(second.still_owned(&mut connection).await.expect("check"));
+    }
+
+    /// The PostgreSQL fence check takes the lease row lock: a takeover waits
+    /// for the fenced transaction to commit before it bumps the fence.
+    #[tokio::test]
+    async fn still_owned_locks_the_lease_row_until_commit() {
+        let Some(server) = TestServer::from_env() else {
+            return;
+        };
+        let test = server.migrated().await;
+        let db_a = test.open().await;
+        let db_b = test.open().await;
+        let held = HeldLease::acquire(&db_a, "ha:locked", "pod-a")
+            .await
+            .expect("acquire")
+            .expect("lease");
+        let mut transaction = db_a.begin_row_write().await.expect("begin");
+        assert!(held.still_owned(&mut transaction).await.expect("fence"));
+        // Expire the row inside the locking transaction: a takeover now has to
+        // wait for the lock to be released at commit.
+        sql::query(r#"UPDATE "FerrofinLeases" SET "ExpiresAtMs" = 0 WHERE "Name" = 'ha:locked'"#)
+            .execute(&mut *transaction)
+            .await
+            .expect("expire in lock transaction");
+
+        let db_b_task = db_b.clone();
+        let mut takeover =
+            tokio::spawn(async move { HeldLease::acquire(&db_b_task, "ha:locked", "pod-b").await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut takeover)
+                .await
+                .is_err(),
+            "a takeover blocks on the fence row lock"
+        );
+        transaction.commit().await.expect("commit");
+        let acquired = takeover
+            .await
+            .expect("join")
+            .expect("acquire")
+            .expect("after commit the takeover succeeds");
+        assert_eq!(acquired.token(), held.token() + 1);
     }
 }

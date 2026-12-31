@@ -399,6 +399,34 @@ async fn recording_and_tuner_ownership_are_exclusive_and_fail_over() {
             .is_none()
     );
 
+    // An expired tuner row under a different tuner key for the same recording
+    // does not block a new attempt after takeover.
+    let expired_tuner =
+        cluster_livetv::claim_tuner(&mut conn, "tuner-old", "recording-4", "pod-a", 60_000)
+            .await
+            .expect("claim")
+            .expect("old tuning");
+    assert!(
+        cluster_livetv::claim_tuner(&mut conn, "tuner-new", "recording-4", "pod-b", 60_000,)
+            .await
+            .expect("claim")
+            .is_none(),
+        "a live tuner row of the same recording still refuses a second tuner"
+    );
+    sql::query(
+        r#"UPDATE "FerrofinTunerLeases" SET "ExpiresAtMs" = 0 WHERE "TunerKey" = 'tuner-old'"#,
+    )
+    .execute(&mut conn)
+    .await
+    .expect("expire old tuner");
+    let new_tuner =
+        cluster_livetv::claim_tuner(&mut conn, "tuner-new", "recording-4", "pod-b", 60_000)
+            .await
+            .expect("claim")
+            .expect("the expired old tuner row is cleared on takeover");
+    assert_eq!(new_tuner, 1);
+    assert_eq!(expired_tuner, 1);
+
     // Expired rows are swept and freed.
     let _ = cluster_livetv::claim_recording(&mut conn, "recording-3", "pod-a", None, "starting", 0)
         .await

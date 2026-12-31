@@ -60,7 +60,7 @@ pub type ScanProgressSink = std::sync::Arc<dyn Fn(f64) + Send + Sync>;
 /// one scan run as one, under the trigger of the request that scan runs as —
 /// the queued request the later ones joined, or a queued full scan that took
 /// over the pending requests it covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ScanTrigger {
     /// A request over the API: `POST /Library/Refresh`, an item's or a
     /// folder's refresh, a library change, and the "Scan Media Library" task
@@ -123,7 +123,7 @@ impl std::fmt::Display for ScanTrigger {
 
 /// What a queued refresh scan covers — the item-less stand-in for the
 /// `Folder` a C# refresh validates.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ScanTarget {
     /// Every library (`RootFolder.ValidateChildren`).
     All,

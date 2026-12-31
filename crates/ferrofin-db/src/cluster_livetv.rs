@@ -11,6 +11,8 @@
 //! wins per recording and per tuner, and an owner that died lets another pod
 //! take over with a higher fence.
 
+use sqlx::error::DatabaseError;
+
 use crate::dialect::now_ms_sql;
 use crate::sql::{self, Conn};
 use crate::{DbError, Result};
@@ -98,6 +100,41 @@ pub async fn claim_recording(
         .fetch_optional(&mut *conn)
         .await
         .map_err(DbError::from)
+}
+
+/// Locks and checks that `(owner, token)` still holds an unexpired recording
+/// claim inside the caller's transaction: the fence for settlement writes.
+///
+/// PostgreSQL takes the ownership row lock (`FOR UPDATE`), so a takeover waits
+/// for the settling transaction to commit before its conflict update runs.
+///
+/// # Errors
+/// A database error.
+pub async fn still_owned_recording(
+    conn: &mut Conn<'_>,
+    recording_id: &str,
+    owner: &str,
+    token: i64,
+) -> Result<bool> {
+    const SQLITE: &str = concat!(
+        r#"SELECT "FencingToken" FROM "FerrofinRecordingOwners"
+            WHERE "RecordingId" = ?1 AND "OwnerInstanceId" = ?2 AND "FencingToken" = ?3
+              AND "ExpiresAtMs" > "#,
+        now_ms_sql!()
+    );
+    const POSTGRES: &str = r#"SELECT "FencingToken" FROM "FerrofinRecordingOwners"
+            WHERE "RecordingId" = $1 AND "OwnerInstanceId" = $2 AND "FencingToken" = $3
+              AND "ExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
+            FOR UPDATE"#;
+    Ok(sql::query_scalar::<i64>(SQLITE)
+        .on_postgres(POSTGRES)
+        .bind(recording_id)
+        .bind(owner)
+        .bind(token)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .is_some())
 }
 
 /// Pushes a recording claim's expiry out; `false` means it was lost.
@@ -207,6 +244,19 @@ pub async fn claim_tuner(
         r#"
            RETURNING "FencingToken""#
     );
+    // A stale expired row for a different tuner key must not block the new
+    // attempt, and the unique RecordingId index is the conflict rule.
+    const EXPIRE_ONE: &str = concat!(
+        r#"DELETE FROM "FerrofinTunerLeases"
+            WHERE "RecordingId" = ?1 AND "TunerKey" <> ?2 AND "ExpiresAtMs" <= "#,
+        now_ms_sql!()
+    );
+    sql::query(EXPIRE_ONE)
+        .bind(recording_id)
+        .bind(tuner_key)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?;
     let rows = match sql::query_scalar::<i64>(SQL)
         .bind(tuner_key)
         .bind(recording_id)
@@ -217,7 +267,13 @@ pub async fn claim_tuner(
     {
         Ok(rows) => rows,
         // The unique RecordingId index: this recording already holds a tuner.
-        Err(err) if err.to_string().to_lowercase().contains("unique") => return Ok(None),
+        Err(err)
+            if err
+                .as_database_error()
+                .is_some_and(DatabaseError::is_unique_violation) =>
+        {
+            return Ok(None);
+        }
         Err(err) => return Err(DbError::from(err)),
     };
     Ok(rows)
@@ -306,8 +362,15 @@ pub async fn expire(conn: &mut Conn<'_>) -> Result<u64> {
         now_ms_sql!()
     );
     const RECORDINGS: &str = concat!(
-        r#"DELETE FROM "FerrofinRecordingOwners" WHERE "ExpiresAtMs" <= "#,
-        now_ms_sql!()
+        r#"DELETE FROM "FerrofinRecordingOwners"
+            WHERE "ExpiresAtMs" <= "#,
+        now_ms_sql!(),
+        r#"
+              AND NOT EXISTS (
+                  SELECT 1 FROM "FerrofinLiveTvRecordings"
+                   WHERE "TimerId" = "FerrofinRecordingOwners"."RecordingId"
+                     AND "Status" = 'InProgress'
+              )"#
     );
     let mut dropped = sql::query(TUNERS)
         .execute(&mut *conn)

@@ -72,6 +72,32 @@ impl ClaimWorker {
         priority: i64,
         requested_by: Option<&str>,
     ) -> Result<Option<i64>, ServiceError> {
+        self.enqueue_scan_payload(
+            request_key,
+            target_kind,
+            target_id,
+            priority,
+            requested_by,
+            None,
+        )
+        .await
+    }
+
+    /// Queues a scan with the serialized request a recovering worker needs to
+    /// run the row after the owner crashes.
+    ///
+    /// # Errors
+    /// A database error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_scan_payload(
+        &self,
+        request_key: &str,
+        target_kind: &str,
+        target_id: Option<&str>,
+        priority: i64,
+        requested_by: Option<&str>,
+        payload: Option<&str>,
+    ) -> Result<Option<i64>, ServiceError> {
         let mut connection = self.connect().await?;
         cluster_scan_requests::enqueue(
             &mut connection,
@@ -81,11 +107,23 @@ impl ClaimWorker {
                 target_id: target_id.map(ToOwned::to_owned),
                 priority,
                 requested_by: requested_by.map(ToOwned::to_owned),
+                payload: payload.map(ToOwned::to_owned),
                 ..ScanRequestRecord::default()
             },
         )
         .await
         .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
+    }
+
+    /// Deletes finished scan rows past their 24 h retention.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn prune_finished_scans(&self) -> Result<u64, ServiceError> {
+        let mut connection = self.connect().await?;
+        cluster_scan_requests::prune_finished(&mut connection)
+            .await
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
     }
 
     /// Claims the next pending scan for this pod, bumping its fence and
@@ -126,6 +164,20 @@ impl ClaimWorker {
     ) -> Result<Option<ScanRequestRecord>, ServiceError> {
         let mut connection = self.connect().await?;
         cluster_scan_requests::active(&mut connection, request_key)
+            .await
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
+    }
+
+    /// The newest row for `request_key`, in any status.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn latest_scan(
+        &self,
+        request_key: &str,
+    ) -> Result<Option<ScanRequestRecord>, ServiceError> {
+        let mut connection = self.connect().await?;
+        cluster_scan_requests::latest_for_key(&mut connection, request_key)
             .await
             .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
     }
@@ -319,6 +371,16 @@ impl RecordingOwnership for ClaimWorker {
             .await
             .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))
     }
+    async fn lock_recording(
+        &self,
+        conn: &mut Conn<'_>,
+        recording_id: &str,
+        token: i64,
+    ) -> Result<bool, ServiceError> {
+        cluster_livetv::still_owned_recording(conn, recording_id, &self.owner, token)
+            .await
+            .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))
+    }
 }
 
 #[cfg(test)]
@@ -338,20 +400,35 @@ mod tests {
     /// The environment variable that turns this test binary into a pod.
     const POD_MODE: &str = "FERROFIN_HA_POD";
 
-    /// The name the harness gives HA-06's test, for spawning a pod process.
+    /// The name of the SQL-level crash/re-claim test, for spawning a pod.
     fn test_name() -> String {
         let module = module_path!();
         format!(
-            "{}::ha_06_scan_is_claimed_once_and_reclaimed_after_a_crash",
+            "{}::scan_claims_coalesce_and_reclaim_after_crash_sql",
             module.split_once("::").map_or(module, |(_, rest)| rest)
         )
     }
 
+    /// Kills and reaps the child on every exit, including a failed assertion.
+    struct PodGuard(Option<std::process::Child>);
+
+    impl PodGuard {
+        fn kill_and_wait(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for PodGuard {
+        fn drop(&mut self) {
+            self.kill_and_wait();
+        }
+    }
+
     /// Spawns this test binary as one pod process on the test database.
-    fn spawn_pod(
-        settings: &ferrofin_db::postgres::PostgresSettings,
-        mode: &str,
-    ) -> std::process::Child {
+    fn spawn_pod(settings: &ferrofin_db::postgres::PostgresSettings, mode: &str) -> PodGuard {
         let mut command =
             std::process::Command::new(std::env::current_exe().expect("the test binary"));
         command
@@ -373,7 +450,7 @@ mod tests {
                     .as_ref()
                     .map_or("", ferrofin_model::secret::Secret::expose),
             );
-        command.spawn().expect("spawn a pod process")
+        PodGuard(Some(command.spawn().expect("spawn a pod process")))
     }
 
     /// What a pod process does.
@@ -422,7 +499,7 @@ mod tests {
     /// with a higher attempt and fence.
     #[allow(clippy::too_many_lines)] // coalesce, claim, crash, reclaim
     #[tokio::test]
-    async fn ha_06_scan_is_claimed_once_and_reclaimed_after_a_crash() {
+    async fn scan_claims_coalesce_and_reclaim_after_crash_sql() {
         if let Ok(mode) = std::env::var(POD_MODE) {
             run_pod(&mode).await;
             return;
@@ -487,8 +564,7 @@ mod tests {
 
         // SIGKILL the owner, inject expiry on the database clock, and the next
         // attempt reclaims it.
-        pod.kill().expect("kill the pod");
-        pod.wait().expect("reap the pod");
+        pod.kill_and_wait();
         {
             let mut connection = db.writer().acquire().await.expect("writer");
             let now = cluster_sessions::database_now_ms(&mut connection)

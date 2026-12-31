@@ -24,7 +24,6 @@ use serde_json::json;
 use tracing::Instrument;
 use uuid::Uuid;
 
-use ferrofin_db::cluster_leases::DEFAULT_TTL_MS;
 use ferrofin_db::{Database, cluster, cluster_sessions, cluster_syncplay};
 use ferrofin_model::sync_play::{
     GroupDoesNotExistUpdate, GroupInfoDto, GroupJoinedUpdate, GroupLeftUpdate, GroupQueueMode,
@@ -44,7 +43,7 @@ use ferrofin_util::shuffle_extensions::shuffle;
 use ferrofin_util::ticks::TICKS_PER_MS;
 
 use crate::collection_manager::require_user;
-use crate::ha_leases::HeldLease;
+use crate::ha_leases::{HeldLease, OPERATION_TTL_MS};
 
 /// Default latency cushion added when scheduling a command's `When`, in ms.
 /// ponytail: Jellyfin's `Group.DefaultPing`; surface as a setting if tuned.
@@ -2240,13 +2239,14 @@ impl FerrofinSyncPlayManager {
             &cluster.db,
             "syncplay",
             &cluster.origin,
-            DEFAULT_TTL_MS,
+            OPERATION_TTL_MS,
             StdDuration::from_secs(60),
         )
         .await?
         else {
             return Err(ServiceError::busy("the sync-play write lease is held", 1));
         };
+        write.start_renewal();
         let mut transaction = match cluster.db.begin_row_write().await {
             Ok(transaction) => transaction,
             Err(err) => {
@@ -2805,6 +2805,24 @@ struct ClusterParts {
     cluster: Arc<SyncPlayCluster>,
 }
 
+/// Checks every held lease still owns its row inside `transaction` (I3),
+/// taking the PostgreSQL row locks that keep a takeover waiting for this
+/// transaction's commit.
+async fn check_fences(
+    leases: &[HeldLease],
+    transaction: &mut ferrofin_db::sql::Tx<'static>,
+) -> Result<(), ServiceError> {
+    for lease in leases {
+        if !lease.still_owned(&mut *transaction).await? {
+            return Err(ServiceError::busy(
+                format!("the lease {} was lost", lease.name()),
+                1,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Saves the registry, publishes the recorded broadcasts and commits; rolls
 /// back on any failure.
 async fn commit_cluster(
@@ -2815,24 +2833,7 @@ async fn commit_cluster(
     leases: &mut Vec<HeldLease>,
 ) -> Result<(), ServiceError> {
     // The fence (I3): a holder whose lease expired or moved must not write.
-    let mut fence_error = None;
-    for lease in leases.iter() {
-        match lease.still_owned(&mut transaction).await {
-            Ok(true) => {}
-            Ok(false) => {
-                fence_error = Some(ServiceError::busy(
-                    format!("the lease {} was lost", lease.name()),
-                    1,
-                ));
-                break;
-            }
-            Err(err) => {
-                fence_error = Some(err);
-                break;
-            }
-        }
-    }
-    if let Some(err) = fence_error {
+    if let Err(err) = check_fences(leases, &mut transaction).await {
         let _ = transaction.rollback().await;
         release_all(leases).await;
         return Err(err);
@@ -2900,22 +2901,24 @@ async fn cluster_sweep_once(parts: &ClusterParts) -> Result<bool, ServiceError> 
     parts.pending.lock().expect("sync-play pending").clear();
     // The sweep lease makes one pod time the groups out; the write lease then
     // serialises it with requests.
-    let Some(sweep) =
+    let Some(mut sweep) =
         HeldLease::acquire(&parts.cluster.db, "sweep:syncplay", &parts.cluster.origin).await?
     else {
         return Ok(true);
     };
+    sweep.start_renewal();
     let mut leases = vec![sweep];
     let outcome = match HeldLease::acquire_waiting(
         &parts.cluster.db,
         "syncplay",
         &parts.cluster.origin,
-        DEFAULT_TTL_MS,
+        OPERATION_TTL_MS,
         StdDuration::from_secs(60),
     )
     .await
     {
-        Ok(Some(write)) => {
+        Ok(Some(mut write)) => {
+            write.start_renewal();
             leases.push(write);
             cluster_sweep_locked(parts, &registry, &mut leases).await
         }
@@ -2967,6 +2970,10 @@ async fn cluster_sweep_locked(
     if groups.is_empty() {
         // Commit the pruning; also clear local memory so deleted groups do not
         // linger here until another operation reloads the rows.
+        if let Err(err) = check_fences(leases, &mut transaction).await {
+            let _ = transaction.rollback().await;
+            return Err(err);
+        }
         let _ = transaction.commit().await;
         let mut guard = lock_registry(registry);
         install_groups(&mut guard, &[], &[]);
@@ -2981,6 +2988,10 @@ async fn cluster_sweep_locked(
     if deliveries.is_empty() {
         // Nothing timed out: only the pruning above may have changed rows, so
         // skip rewriting the registry and publishing.
+        if let Err(err) = check_fences(leases, &mut transaction).await {
+            let _ = transaction.rollback().await;
+            return Err(err);
+        }
         let _ = transaction.commit().await;
         return Ok(true);
     }
@@ -3095,11 +3106,11 @@ async fn session_ended_cluster(parts: &ClusterParts, session: &SyncPlaySession) 
     let Some(registry) = parts.registry.upgrade() else {
         return;
     };
-    let Ok(Some(write)) = HeldLease::acquire_waiting(
+    let Ok(Some(mut write)) = HeldLease::acquire_waiting(
         &parts.cluster.db,
         "syncplay",
         &parts.cluster.origin,
-        DEFAULT_TTL_MS,
+        OPERATION_TTL_MS,
         StdDuration::from_secs(60),
     )
     .await
@@ -3107,6 +3118,7 @@ async fn session_ended_cluster(parts: &ClusterParts, session: &SyncPlaySession) 
         tracing::warn!("sync-play: the write lease stayed held; dropping a session-ended leave");
         return;
     };
+    write.start_renewal();
     let mut leases = vec![write];
     let outcome = session_ended_locked(parts, &registry, session, &mut leases).await;
     release_all(&mut leases).await;
@@ -3168,6 +3180,7 @@ async fn session_ended_locked(
         )
         .await
     } else {
+        check_fences(leases, &mut transaction).await?;
         let _ = transaction.commit().await;
         Ok(())
     }

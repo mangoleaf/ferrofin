@@ -20,6 +20,7 @@ CREATE TABLE "FerrofinScanRequests" (
     "Priority" BIGINT NOT NULL,
     "Status" TEXT COLLATE "C" NOT NULL,
     "RequestedBy" TEXT COLLATE "C",
+    "Payload" TEXT COLLATE "C",
     "RequestedAtMs" BIGINT NOT NULL,
     "ClaimedBy" TEXT COLLATE "C",
     "ClaimedAtMs" BIGINT,

@@ -60,7 +60,7 @@ pub enum RefreshPriority {
 /// Port of the `MetadataRefreshMode` enum carried by C#
 /// `MetadataRefreshOptions`; only the mode field is retained (the directory
 /// service / per-provider replace flags are impl-internal).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum MetadataRefreshMode {
     /// Do not refresh.
     #[default]
@@ -83,7 +83,7 @@ pub enum MetadataRefreshMode {
 // `ReplaceAllImages`, `RemoveOldMetadata`, `ForceSave`,
 // `RegenerateTrickplay`): they are not states of one machine.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MetadataRefreshOptions {
     /// How metadata should be (re)fetched.
     pub metadata_refresh_mode: MetadataRefreshMode,

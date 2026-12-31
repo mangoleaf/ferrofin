@@ -1930,7 +1930,7 @@ pub use ferrofin_traits::tasks::ScanCancel;
 pub type ScanProgress = dyn Fn(f64) + Send + Sync;
 
 /// Which of its closing passes a scan runs once its items are done.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ScanPasses {
     /// Every post-scan pass — library validation's `RunPostScanTasks` (the
     /// scheduled scan, `POST /Library/Refresh`, a library change) — and,

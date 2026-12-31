@@ -89,6 +89,16 @@ const BY_HAND: &[(&str, &str, &str)] = &[
         r#"UPDATE "FerrofinScanRequests" SET "Status" = 'running', "ClaimedBy" = ?1 …"#,
         "PostgreSQL claims with FOR UPDATE SKIP LOCKED, which SQLite cannot run",
     ),
+    (
+        "crates/ferrofin-db/src/cluster_leases.rs",
+        r#"SELECT "FencingToken" FROM "FerrofinLeases" WHERE "Name" = ?1 …"#,
+        "PostgreSQL takes the lease row lock with FOR UPDATE for the fenced write",
+    ),
+    (
+        "crates/ferrofin-db/src/cluster_livetv.rs",
+        r#"SELECT "FencingToken" FROM "FerrofinRecordingOwners" WHERE "RecordingId" = ?1 …"#,
+        "PostgreSQL takes the recording ownership row lock with FOR UPDATE for settlement",
+    ),
 ];
 
 /// Texts that start like a statement and that the reader finds no call for, by

@@ -4,10 +4,10 @@
 //!
 //! On PostgreSQL two pods' timers can fire for the same showing; the claim
 //! tables decide which pod records it, and a pod that loses its claim (its
-//! row expired and another pod took over) stops its capture instead of
-//! writing beside the new owner. On SQLite no ownership sits behind the
-//! trait and [`HeldCapture`] is a no-op, the single process owning every
-//! capture.
+//! row expired and another pod took over, or heartbeats fail past the TTL)
+//! stops its capture instead of writing beside the new owner. On SQLite no
+//! ownership sits behind the trait and [`HeldCapture`] is a no-op, the single
+//! process owning every capture.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,41 @@ pub(crate) const CAPTURE_CLAIM_TTL_MS: i64 = 60_000;
 /// can fail before it expires.
 fn renew_every(ttl_ms: i64) -> Duration {
     Duration::from_millis(u64::try_from(ttl_ms / 3).unwrap_or(1).max(1))
+}
+
+/// Tracks the last successful heartbeat against its TTL: heartbeat errors
+/// fail closed once the TTL has passed with no success.
+#[derive(Debug, Clone, Copy)]
+struct HeartbeatDeadline {
+    last_ok: tokio::time::Instant,
+    ttl: Duration,
+}
+
+impl HeartbeatDeadline {
+    fn new(ttl_ms: i64) -> Self {
+        Self {
+            last_ok: tokio::time::Instant::now(),
+            ttl: Duration::from_millis(u64::try_from(ttl_ms).unwrap_or(0)),
+        }
+    }
+
+    fn mark_ok(&mut self) {
+        self.last_ok = tokio::time::Instant::now();
+    }
+
+    fn expired(&self) -> bool {
+        self.last_ok.elapsed() >= self.ttl
+    }
+}
+
+/// Why a capture did or did not get its cluster ownership.
+pub(crate) enum ClaimOutcome {
+    /// This pod owns the recording (and its tuner, when it has one).
+    Acquired(HeldCapture),
+    /// Another live owner holds the recording.
+    RecordingHeldByPeer,
+    /// Another live owner holds the tuner (the recording was released again).
+    TunerBusy,
 }
 
 /// The ownership held while one capture runs.
@@ -53,12 +88,8 @@ impl std::fmt::Debug for HeldCapture {
 }
 
 impl HeldCapture {
-    /// Claims the recording and its tuner for this pod, or `None` when another
-    /// live owner has them. `on_lost` runs if a heartbeat later finds the
-    /// claim gone (the capture cancels itself there).
-    ///
-    /// With no cluster ownership (SQLite) nothing is claimed and a no-op
-    /// guard is returned.
+    /// Claims the recording and its tuner for this pod. With no cluster
+    /// ownership (SQLite) nothing is claimed and a no-op guard is returned.
     pub(crate) async fn acquire(
         ownership: Option<&Arc<dyn RecordingOwnership>>,
         recording_id: &str,
@@ -66,15 +97,15 @@ impl HeldCapture {
         tuner_key: Option<&str>,
         ttl_ms: i64,
         on_lost: impl FnOnce() + Send + 'static,
-    ) -> Result<Option<Self>, ServiceError> {
+    ) -> Result<ClaimOutcome, ServiceError> {
         let Some(ownership) = ownership else {
-            return Ok(Some(Self::local()));
+            return Ok(ClaimOutcome::Acquired(Self::local()));
         };
         let Some(recording_token) = ownership
             .claim_recording(recording_id, channel_id, ttl_ms)
             .await?
         else {
-            return Ok(None);
+            return Ok(ClaimOutcome::RecordingHeldByPeer);
         };
         let tuner = match tuner_key {
             Some(key) => match ownership.claim_tuner(key, recording_id, ttl_ms).await {
@@ -83,7 +114,7 @@ impl HeldCapture {
                     let _ = ownership
                         .release_recording(recording_id, recording_token)
                         .await;
-                    return Ok(None);
+                    return Ok(ClaimOutcome::TunerBusy);
                 }
                 Err(error) => {
                     let _ = ownership
@@ -105,7 +136,7 @@ impl HeldCapture {
             Arc::clone(&lost),
             on_lost,
         );
-        Ok(Some(Self {
+        Ok(ClaimOutcome::Acquired(Self {
             ownership: Some(Arc::clone(ownership)),
             recording_id: recording_id.to_owned(),
             recording_token,
@@ -127,8 +158,15 @@ impl HeldCapture {
         }
     }
 
+    /// Whether this claim took over an existing recording (a higher fence),
+    /// so its capture appends to the existing file.
+    pub(crate) fn is_takeover(&self) -> bool {
+        self.recording_token > 1
+    }
+
     /// The heartbeat task: renews the recording and tuner claims every third
-    /// of their lifetime, and stops the capture when one is gone.
+    /// of their lifetime, stops the capture when one is lost, and fails closed
+    /// once its TTL passes without a successful heartbeat.
     fn renew(
         ownership: Arc<dyn RecordingOwnership>,
         recording_id: &str,
@@ -147,6 +185,8 @@ impl HeldCapture {
                     on_lost();
                 }
             };
+            let mut recording_deadline = HeartbeatDeadline::new(ttl_ms);
+            let mut tuner_deadline = HeartbeatDeadline::new(ttl_ms);
             let mut ticker = tokio::time::interval(renew_every(ttl_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
@@ -156,7 +196,7 @@ impl HeldCapture {
                     .heartbeat_recording(&recording_id, recording_token, "recording", ttl_ms)
                     .await
                 {
-                    Ok(true) => {}
+                    Ok(true) => recording_deadline.mark_ok(),
                     Ok(false) => {
                         tracing::warn!(
                             recording_id,
@@ -167,6 +207,14 @@ impl HeldCapture {
                     }
                     Err(error) => {
                         tracing::warn!(recording_id, %error, "live tv: recording ownership heartbeat failed");
+                        if recording_deadline.expired() {
+                            tracing::warn!(
+                                recording_id,
+                                "live tv: recording ownership heartbeat failed past its TTL; stopping its capture"
+                            );
+                            claim_lost();
+                            return;
+                        }
                     }
                 }
                 if let Some((tuner_key, tuner_token)) = &tuner {
@@ -174,7 +222,7 @@ impl HeldCapture {
                         .heartbeat_tuner(tuner_key, &recording_id, *tuner_token, ttl_ms)
                         .await
                     {
-                        Ok(true) => {}
+                        Ok(true) => tuner_deadline.mark_ok(),
                         Ok(false) => {
                             tracing::warn!(
                                 recording_id,
@@ -186,6 +234,15 @@ impl HeldCapture {
                         }
                         Err(error) => {
                             tracing::warn!(recording_id, tuner = %tuner_key, %error, "live tv: tuner ownership heartbeat failed");
+                            if tuner_deadline.expired() {
+                                tracing::warn!(
+                                    recording_id,
+                                    tuner = %tuner_key,
+                                    "live tv: tuner ownership heartbeat failed past its TTL; stopping its capture"
+                                );
+                                claim_lost();
+                                return;
+                            }
                         }
                     }
                 }
@@ -196,6 +253,20 @@ impl HeldCapture {
     /// Whether a heartbeat found the ownership gone.
     pub(crate) fn lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
+    }
+
+    /// Fences a settlement transaction on this capture's recording token,
+    /// locking the ownership row until the transaction commits.
+    pub(crate) async fn fence(
+        &self,
+        conn: &mut ferrofin_db::sql::Conn<'_>,
+    ) -> Result<bool, ServiceError> {
+        let Some(ownership) = &self.ownership else {
+            return Ok(true);
+        };
+        ownership
+            .lock_recording(conn, &self.recording_id, self.recording_token)
+            .await
     }
 
     /// Releases the tuner and the recording (and stops renewing), best effort:

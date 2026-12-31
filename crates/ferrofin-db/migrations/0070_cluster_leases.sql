@@ -34,6 +34,7 @@ CREATE TABLE "FerrofinScanRequests" (
     "Priority" INTEGER NOT NULL,
     "Status" TEXT NOT NULL,
     "RequestedBy" TEXT NULL,
+    "Payload" TEXT NULL,
     "RequestedAtMs" INTEGER NOT NULL,
     "ClaimedBy" TEXT NULL,
     "ClaimedAtMs" INTEGER NULL,

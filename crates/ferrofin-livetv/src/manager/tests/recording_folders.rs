@@ -952,9 +952,17 @@ async fn recording_postprocess_refreshes_the_processed_file(#[case] exit_code: i
     crate::dvr_repository::insert_recording(&mgr.db, recording_id, &info, &target, Utc::now())
         .await
         .expect("recording");
-    mgr.settle_timer(timer, &info, Some(recording_id), &target, true, Ok(()))
-        .await
-        .expect("settled");
+    mgr.settle_timer(
+        timer,
+        &info,
+        Some(recording_id),
+        &target,
+        true,
+        Ok(()),
+        None,
+    )
+    .await
+    .expect("settled");
     assert_eq!(library.refreshed(), [target.display().to_string()]);
     assert_eq!(
         mgr.get_timer(&info.id)

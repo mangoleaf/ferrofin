@@ -77,6 +77,7 @@ async fn start(
             target,
             &MediaSourceInfo::default(),
             (series, options),
+            None,
         )
         .await
         .expect("started");
