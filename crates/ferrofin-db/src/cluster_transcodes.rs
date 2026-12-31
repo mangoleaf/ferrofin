@@ -235,10 +235,11 @@ pub async fn acquire(
                "Error"            = NULL,
                "Attempt"          = "FerrofinTranscodeJobs"."Attempt" + 1,
                "UpdatedAtMs"      = excluded."UpdatedAtMs"
-            WHERE "FerrofinTranscodeJobs"."OwnerInstanceId" IS NULL
-               OR "FerrofinTranscodeJobs"."LeaseExpiresAtMs" <= "#,
+            WHERE ("FerrofinTranscodeJobs"."State" IN ('starting', 'running', 'handoff')
+                   AND ("FerrofinTranscodeJobs"."OwnerInstanceId" IS NULL
+                        OR "FerrofinTranscodeJobs"."LeaseExpiresAtMs" <= "#,
         now_ms_sql!(),
-        r#"
+        r#"))
                OR "FerrofinTranscodeJobs"."State" IN ('finished', 'failed')
            RETURNING "FencingToken", "RunStartSegment", "CompletedSegment""#
     );
@@ -778,6 +779,98 @@ pub async fn delete_terminal(conn: &mut Conn<'_>, output_id: &str) -> Result<boo
         == 1)
 }
 
+/// Temporarily claims a terminal row for the cleanup sweep: `State = 'reaping'`
+/// so no concurrent `acquire` can start a generation under a directory being
+/// removed. Only matches the exact terminal `(fence, attempt)` still at or past
+/// its lease and unowned; returns whether the transition happened.
+///
+/// # Errors
+/// A database error.
+pub async fn begin_reap(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+    fence: i64,
+    attempt: i64,
+) -> Result<bool> {
+    const SQL: &str = concat!(
+        r#"UPDATE "FerrofinTranscodeJobs"
+              SET "State" = 'reaping', "UpdatedAtMs" = "#,
+        now_ms_sql!(),
+        r#"
+            WHERE "OutputId" = ?1 AND "FencingToken" = ?2 AND "Attempt" = ?3
+              AND "State" IN ('finished', 'failed')
+              AND "OwnerInstanceId" IS NULL
+              AND "LeaseExpiresAtMs" <= "#,
+        now_ms_sql!()
+    );
+    Ok(sql::query(SQL)
+        .bind(output_id)
+        .bind(fence)
+        .bind(attempt)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected()
+        == 1)
+}
+
+/// Deletes a row the sweep claimed with [`begin_reap`], only if it is still
+/// the same reaping `(fence, attempt)`.
+///
+/// # Errors
+/// A database error.
+pub async fn finish_reap(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+    fence: i64,
+    attempt: i64,
+) -> Result<bool> {
+    const SQL: &str = r#"DELETE FROM "FerrofinTranscodeJobs"
+            WHERE "OutputId" = ?1 AND "State" = 'reaping'
+              AND "FencingToken" = ?2 AND "Attempt" = ?3"#;
+    Ok(sql::query(SQL)
+        .bind(output_id)
+        .bind(fence)
+        .bind(attempt)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected()
+        == 1)
+}
+
+/// Restores a reaping row to its previous terminal state after the sweep could
+/// not remove its directory.
+///
+/// # Errors
+/// A database error.
+pub async fn restore_reaped(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+    fence: i64,
+    attempt: i64,
+    state: &str,
+) -> Result<bool> {
+    const SQL: &str = concat!(
+        r#"UPDATE "FerrofinTranscodeJobs"
+              SET "State" = ?1, "UpdatedAtMs" = "#,
+        now_ms_sql!(),
+        r#"
+            WHERE "OutputId" = ?2 AND "State" = 'reaping'
+              AND "FencingToken" = ?3 AND "Attempt" = ?4"#
+    );
+    Ok(sql::query(SQL)
+        .bind(state)
+        .bind(output_id)
+        .bind(fence)
+        .bind(attempt)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected()
+        == 1)
+}
+
 /// One output's cross-pod consumer activity: active request marks summed over
 /// every pod and the newest activity on the database clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -826,13 +919,21 @@ pub async fn record_activity_aged(
         r#" - ?4)
            ON CONFLICT ("OutputId", "InstanceId") DO UPDATE SET
                "ActiveRequests" = excluded."ActiveRequests",
-               "LastActivityAtMs" = excluded."LastActivityAtMs""#
+               "LastActivityAtMs" = CASE
+                   WHEN "FerrofinTranscodeActivity"."LastActivityAtMs" > excluded."LastActivityAtMs"
+                   THEN "FerrofinTranscodeActivity"."LastActivityAtMs"
+                   ELSE excluded."LastActivityAtMs" END"#
     );
+    let active = active_requests.max(0);
+    // An active consumer keeps its stamp fresh on every sync: only a dead pod
+    // stops syncing, so its stale count ages out with its stamp instead of
+    // pinning an output for the activity retention.
+    let effective_age = if active > 0 { 0 } else { age_ms.max(0) };
     sql::query(SQL)
         .bind(output_id)
         .bind(instance_id)
-        .bind(active_requests.max(0))
-        .bind(age_ms.max(0))
+        .bind(active)
+        .bind(effective_age)
         .execute(&mut *conn)
         .await
         .map_err(DbError::from)?;
@@ -869,6 +970,21 @@ pub async fn touch_activity(conn: &mut Conn<'_>, output_id: &str, instance_id: &
 /// # Errors
 /// A database error.
 pub async fn cluster_activity(conn: &mut Conn<'_>, output_id: &str) -> Result<ClusterActivity> {
+    cluster_activity_within(conn, output_id, i64::MAX).await
+}
+
+/// Reads `output_id`'s activity against the database clock, counting an active
+/// request only from a pod row whose activity stamp is no older than
+/// `stale_after_ms` (a dead pod's leftover `ActiveRequests > 0` ages out with
+/// its stamp instead of pinning the output).
+///
+/// # Errors
+/// A database error.
+pub async fn cluster_activity_within(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+    stale_after_ms: i64,
+) -> Result<ClusterActivity> {
     const SQL: &str = r#"SELECT "ActiveRequests", "LastActivityAtMs"
            FROM "FerrofinTranscodeActivity" WHERE "OutputId" = ?1"#;
     #[derive(sqlx::FromRow)]
@@ -883,16 +999,19 @@ pub async fn cluster_activity(conn: &mut Conn<'_>, output_id: &str) -> Result<Cl
         .fetch_all(&mut *conn)
         .await
         .map_err(DbError::from)?;
+    let now_ms = db_now_ms(conn).await?;
+    let cutoff = now_ms.saturating_sub(stale_after_ms.max(0));
     let mut active_requests = 0_i64;
     let mut last_activity_at_ms = None;
     for row in rows {
-        active_requests = active_requests.saturating_add(row.active_requests);
         if let Some(last) = row.last_activity_at_ms {
             last_activity_at_ms =
                 Some(last_activity_at_ms.map_or(last, |current: i64| current.max(last)));
+            if last >= cutoff {
+                active_requests = active_requests.saturating_add(row.active_requests);
+            }
         }
     }
-    let now_ms = db_now_ms(conn).await?;
     Ok(ClusterActivity {
         active_requests,
         last_activity_at_ms,

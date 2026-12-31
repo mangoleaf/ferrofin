@@ -27,6 +27,9 @@ const CLIENT: &str =
     r#"MediaBrowser Client="ha-lifecycle", Device="test", DeviceId="ha-lifecycle", Version="1""#;
 const DEADLINE: Duration = Duration::from_secs(60);
 
+/// `(State, OwnerInstanceId, CompletedSegment, HandoffSegment, FencingToken, OutputId)`.
+type HandedOffRow = (String, Option<String>, i64, Option<i64>, i64, String);
+
 /// What stands between a server and its database: forwards TCP until `down`.
 struct Proxy {
     port: u16,
@@ -472,16 +475,15 @@ async fn ha_11_sigterm_hands_off_a_real_transcode_before_releasing_its_lease() {
     let handed_off = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let mut connection = db.pool().acquire().await.expect("read");
-            let row: Option<(String, Option<String>, i64, Option<i64>, i64, String)> =
-                sql::query_as(
-                    r#"SELECT "State", "OwnerInstanceId", "CompletedSegment", "HandoffSegment",
+            let row: Option<HandedOffRow> = sql::query_as(
+                r#"SELECT "State", "OwnerInstanceId", "CompletedSegment", "HandoffSegment",
                               "FencingToken", "OutputId"
                         FROM "FerrofinTranscodeJobs"
                         WHERE "PlaySessionId" = 'ha-11-live'"#,
-                )
-                .fetch_optional(&mut connection)
-                .await
-                .expect("row");
+            )
+            .fetch_optional(&mut connection)
+            .await
+            .expect("row");
             drop(connection);
             if let Some((state, owner, segment, handoff, fence, output_id)) = row
                 && state == "handoff"

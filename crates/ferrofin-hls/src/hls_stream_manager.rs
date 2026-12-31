@@ -612,15 +612,9 @@ where
         self.owned_playlist(canonical).await.0
     }
 
-    /// The resume floor of `canonical`'s current generation: no job may start
-    /// below it, because a takeover resumes at the previous generation's last
-    /// committed segment + 1 and segment numbers are never rewritten (D4).
-    /// `0` when no row names a generation.
-    async fn resume_floor(&self, canonical: &Path) -> i64 {
-        self.manager
-            .transcode_generation(canonical)
-            .await
-            .map_or(0, |generation| generation.run_start_segment)
+    /// The current generation and whether a live owner holds it.
+    async fn generation_status(&self, canonical: &Path) -> Option<(TranscodeGeneration, bool)> {
+        self.manager.generation_status(canonical).await
     }
 
     /// Waits (bounded, polled) until the served playlist exists and matches
@@ -916,9 +910,18 @@ where
         // after the previous generation's last commit, D4), so a request for an
         // older segment that is not on the share is stale, not a restart: 404,
         // never a new ffmpeg re-numbering over segments a client may still fetch
-        // from an earlier generation.
-        let floor = self.resume_floor(&playlist_path).await;
-        if i64::from(segment_id) < floor {
+        // from an earlier generation. For a non-live row (expired, handoff,
+        // free) the takeover floor is CompletedSegment + 1, not the old
+        // generation's RunStartSegment.
+        let status = self.generation_status(&playlist_path).await;
+        let live_owner = status.as_ref().is_some_and(|(_, live)| *live);
+        let generation_floor = status
+            .as_ref()
+            .map_or(0, |(generation, _)| segment_floor(generation));
+        let takeover_floor = status
+            .as_ref()
+            .map_or(0, |(generation, live)| resume_floor(generation, *live));
+        if i64::from(segment_id) < generation_floor {
             return Err(ServiceError::not_found("transcode segment not found"));
         }
         self.foreign_seek_guard(&playlist_path, segment_id).await?;
@@ -928,16 +931,15 @@ where
         // plan that fails leaves the running job alone, as upstream resolves
         // the state before `KillTranscodingJobs`.
         let mut plan = None;
-        // A takeover resumes at the row's RunStartSegment (CompletedSegment +
-        // 1), unless the request is a far seek ahead of the wait gap. An
-        // expired owner is taken over by the claim in `start_ffmpeg`; live
-        // foreign owners were handled above.
-        let live_owner = self.manager.generation_live_for_path(&playlist_path).await;
+        // A takeover resumes at the row's next writable segment
+        // (CompletedSegment + 1), unless the request is a far seek ahead of the
+        // wait gap. An expired owner is taken over by the claim in
+        // `start_ffmpeg`; live foreign owners were handled above.
         let plan_segment = if !live_owner
-            && floor > 0
-            && i64::from(segment_id) - floor <= i64::from(SEGMENT_WAIT_GAP)
+            && takeover_floor > 0
+            && i64::from(segment_id) - takeover_floor <= i64::from(SEGMENT_WAIT_GAP)
         {
-            i32::try_from(floor).unwrap_or(segment_id)
+            i32::try_from(takeover_floor).unwrap_or(segment_id)
         } else {
             segment_id
         };
@@ -1003,11 +1005,20 @@ where
                 }
             }
             // An entry that follows another pod's owner never touches the
-            // remote generation's files. While that owner is live a seek waits
-            // (typed Busy); once its lease expired or it handed off, detach the
-            // local entry and take the output over here (DT-06).
+            // remote generation's files. While that exact generation is live a
+            // seek waits (typed Busy); once its lease expired, it handed off or
+            // a successor generation replaced it, detach the local entry and
+            // proceed (DT-06).
             if self.manager.is_attached(&handle) {
-                if self.manager.generation_live_for_path(&playlist_path).await {
+                let attached_fence = self
+                    .manager
+                    .attached_generation(&handle)
+                    .map(|generation| generation.fence);
+                let same_live_generation = match self.generation_status(&playlist_path).await {
+                    Some((generation, true)) => attached_fence == Some(generation.fence),
+                    _ => false,
+                };
+                if same_live_generation {
                     return Err(ServiceError::busy(
                         "transcode is owned by another instance; seek waits for takeover",
                         5,
@@ -1173,9 +1184,13 @@ where
             .touch_cluster_activity(&plan.playlist_path)
             .await;
         let (served_playlist, generation) = self.owned_playlist(&plan.playlist_path).await;
+        let live = self
+            .generation_status(&plan.playlist_path)
+            .await
+            .is_some_and(|(_, live)| live);
         let floor = generation
             .as_ref()
-            .map_or(0, |generation| generation.run_start_segment);
+            .map_or(0, |generation| resume_floor(generation, live));
         let mut init_path = generation
             .and_then(|generation| generation.init_path)
             .map_or_else(|| init_segment_file(&served_playlist, ext), PathBuf::from);
@@ -1752,13 +1767,10 @@ where
         // ffmpeg writes the event playlist into the owner's generation staging
         // directory; read the generation the row names, else the planned path.
         let (mut playlist_path, generation) = self.owned_playlist(&planned_playlist).await;
-        // A generation that continues an earlier one (a takeover) restarted
-        // the encoder, so its first segment is a discontinuity for the client
-        // (design section 8.2).
-        let discontinuity_at = generation
-            .as_ref()
-            .filter(|generation| generation.run_start_segment > 0)
-            .map(|generation| generation.run_start_segment);
+        let generation_live = self
+            .generation_status(&planned_playlist)
+            .await
+            .is_some_and(|(_, live)| live);
         // ffmpeg's stderr goes to the server log directory (upstream's
         // `LogDirectoryPath`), so every diagnostic below points the operator at
         // the directory `GET /System/Logs` lists rather than at a temp file.
@@ -1811,11 +1823,12 @@ where
                     .await?;
                 // A takeover generation starts after the previous one's last
                 // commit (D4): the event playlist's first segment is that
-                // resume point, not 0. Re-plan at its playlist time so an
-                // encoder never renumbers over published segments.
+                // resume point, not 0 (or the old generation's RunStartSegment
+                // on a gen-1 handoff/expiry). Re-plan at its playlist time so
+                // an encoder never renumbers over published segments.
                 let run_start = generation
                     .as_ref()
-                    .map_or(0, |generation| generation.run_start_segment);
+                    .map_or(0, |generation| resume_floor(generation, generation_live));
                 let (plan, held, plan_segment) = if run_start > 0 {
                     let (start, ticks) =
                         self.resume_segment(request, &initial_plan, run_start).await;
@@ -1897,6 +1910,14 @@ where
 
         self.manager.publish_segments_now().await;
         playlist_path = self.served_playlist(&planned_playlist).await;
+        // Recompute after any start above: the new generation's RunStartSegment
+        // is what makes its first segment a discontinuity for the client.
+        let discontinuity_at = self
+            .manager
+            .transcode_generation(&planned_playlist)
+            .await
+            .filter(|generation| generation.run_start_segment > 0)
+            .map(|generation| generation.run_start_segment);
         self.wait_for_served_playlist(&planned_playlist, &playlist_path)
             .await?;
         let text = tokio::fs::read_to_string(&playlist_path)
@@ -1936,7 +1957,6 @@ where
         let (dir, path) = self
             .resolve_in_transcode_dir(file_name, require_m3u8)
             .await?;
-        self.manager.touch_cluster_activity(&path).await;
         // Segments are read from the generation the ownership row names
         // through `dynamic_segment`; the legacy playlist/init routes resolve
         // their file inside that generation too. On PostgreSQL a canonical
@@ -2036,6 +2056,9 @@ where
         // Upstream's `PhysicalFile` throws `FileNotFoundException`, a 404.
         if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
             return Err(ServiceError::not_found("transcode file not found"));
+        }
+        if let Some(output_id) = output_id_for_transcode_path(&path) {
+            self.manager.touch_cluster_activity_id(&output_id).await;
         }
         let ext = path
             .extension()
@@ -2317,6 +2340,49 @@ fn live_playlist_text(
         Some(boundary) => with_discontinuity(&text, boundary),
         None => text,
     }
+}
+
+/// The resume floor of a generation for planning a new encoder (an init or a
+/// live playlist): a non-live row is taken over at the next writable segment
+/// (`max(RunStartSegment, CompletedSegment + 1)`; a handoff row has
+/// `CompletedSegment == HandoffSegment`), while a live generation keeps its
+/// own first segment.
+fn resume_floor(generation: &TranscodeGeneration, live: bool) -> i64 {
+    if live {
+        generation.run_start_segment
+    } else {
+        generation
+            .run_start_segment
+            .max(generation.completed_segment + 1)
+    }
+}
+
+/// The stale-segment floor: a missing segment below the generation's next
+/// writable number (its last committed + 1) is a 404, never a restart that
+/// rewrites published numbers (D4).
+fn segment_floor(generation: &TranscodeGeneration) -> i64 {
+    generation
+        .run_start_segment
+        .max(generation.completed_segment + 1)
+}
+
+/// The output id a legacy transcode file belongs to: a playlist stem, an init
+/// `{stem}-1.{ext}`, or a `{stem}{index}.{ext}` segment.
+fn output_id_for_transcode_path(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u8"))
+    {
+        return Some(stem.to_owned());
+    }
+    if let Some(base) = stem.strip_suffix("-1") {
+        return Some(base.to_owned());
+    }
+    if let Some((stem, _, _)) = parse_segment_file_name(path) {
+        return Some(stem);
+    }
+    Some(stem.to_owned())
 }
 
 /// The `#EXTINF:` tag as text (the byte constant above is for the hot poll).
@@ -5896,6 +5962,19 @@ mod tests {
             .await
             .expect("non-empty init with committed start serves");
         assert_eq!(served.path, init.to_string_lossy());
+        // DT-08: legacy init activity is recorded under the canonical output id.
+        let mut conn = db.writer().acquire().await.unwrap();
+        let right = ferrofin_db::cluster_transcodes::cluster_activity(&mut conn, "out")
+            .await
+            .unwrap();
+        assert!(
+            right.last_activity_at_ms.is_some(),
+            "activity under output id"
+        );
+        let wrong = ferrofin_db::cluster_transcodes::cluster_activity(&mut conn, "out-1")
+            .await
+            .unwrap();
+        assert_eq!(wrong.last_activity_at_ms, None, "no activity under out-1");
     }
 
     /// An attached entry's seek/kill path must never touch the remote owner's
@@ -6121,6 +6200,280 @@ mod tests {
             (8, 8 * 6 * 10_000_000)
         );
         assert_eq!(mgr.resume_segment(&no_offset, &plan, 0).await, (0, 0));
+    }
+
+    /// DT-06: after an expired gen-1 owner, the first live-playlist request
+    /// plans the event transcode at CompletedSegment + 1 (not the old
+    /// RunStartSegment 0), acquires gen 2 and serves the discontinuity.
+    #[tokio::test]
+    async fn dt_06_expired_gen1_live_playlist_takes_over_at_next_segment() {
+        let db = ferrofin_db::test_support::test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let owner_script = FakeScript {
+            segment_files: vec!["out0.ts".to_owned()],
+            extra_files: vec!["out.m3u8".to_owned()],
+            exits_immediately: false,
+            ..FakeScript::default()
+        };
+        let (owner, _) = manager_owned(tmp.path(), owner_script, "ts", &db, "pod-a").await;
+        owner.dynamic_segment(&req(), 0, false).await.unwrap();
+        // The old generation's playlist is gone (a missing playlist is when
+        // the live route starts a job); its committed segment remains.
+        std::fs::remove_file(tmp.path().join("out/gen-0000000001/out.m3u8")).unwrap();
+        let gen2 = tmp.path().join("out/gen-0000000002");
+        std::fs::create_dir_all(&gen2).unwrap();
+        std::fs::write(gen2.join("out1.ts"), b"seg1").unwrap();
+        std::fs::write(
+            gen2.join("out.m3u8"),
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nhls/out/out1.ts\n\
+             #EXTINF:2.0,\nhls/out/out1.ts\n#EXTINF:2.0,\nhls/out/out1.ts\n",
+        )
+        .unwrap();
+        let mut conn = db.writer().acquire().await.unwrap();
+        ferrofin_db::cluster_transcodes::expire_lease(&mut conn, "out")
+            .await
+            .unwrap();
+        drop(conn);
+        // Register pod-b's serving presence for placement (as manager_owned does).
+        let _ = manager_owned(tmp.path(), FakeScript::default(), "ts", &db, "pod-b").await;
+        let plans: PlanCalls = Arc::new(Mutex::new(Vec::new()));
+        let reader = HlsStreamManagerImpl::new(
+            FakePlanner {
+                dir: tmp.path().to_path_buf(),
+                segment_container: "ts".to_owned(),
+                requests: Arc::clone(&plans),
+                remux: false,
+                runtime_ticks: Arc::new(Mutex::new(Vec::new())),
+                labels: std::sync::atomic::AtomicUsize::new(0),
+                tuner: None,
+                label_gate: tokio::sync::Mutex::new(()),
+            },
+            FakeSegmentTranscoder::new(FakeScript::default()),
+            Arc::new(
+                TranscodeManagerImpl::new(NoopSessionReporter).with_transcode_ownership(Arc::new(
+                    ferrofin_mediaencoding::transcoding::ownership::TranscodeOwnership::new(
+                        db.clone(),
+                        "pod-b",
+                    ),
+                )),
+            ),
+            generator(),
+            Arc::new(FakePaths {
+                transcode: tmp.path().to_string_lossy().into_owned(),
+            }),
+            TEST_FFMPEG_PATH,
+        );
+        let _ = reader.live_playlist(&req()).await;
+        assert!(
+            plans
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, segment, kind)| *segment == Some(1) && *kind == PlaylistKind::Event),
+            "event plan at CompletedSegment + 1: {:?}",
+            plans.lock().unwrap()
+        );
+        let generation = reader
+            .manager
+            .transcode_generation(&tmp.path().join("out.m3u8"))
+            .await
+            .expect("generation");
+        assert_eq!(generation.fence, 2);
+        assert_eq!(generation.run_start_segment, 1);
+        let text = std::fs::read_to_string(&generation.playlist_path).unwrap();
+        assert!(text.contains("#EXTINF"), "{text}");
+    }
+
+    /// DT-06: a handoff row with gen-1 RunStartSegment 0 and CompletedSegment
+    /// 0 plans the takeover event playlist at HandoffSegment + 1.
+    #[tokio::test]
+    async fn dt_06_handoff_live_playlist_takes_over_at_next_segment() {
+        let db = ferrofin_db::test_support::test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let owner_script = FakeScript {
+            segment_files: vec!["out0.ts".to_owned()],
+            extra_files: vec!["out.m3u8".to_owned()],
+            exits_immediately: false,
+            ..FakeScript::default()
+        };
+        let (owner, _) = manager_owned(tmp.path(), owner_script, "ts", &db, "pod-a").await;
+        owner.dynamic_segment(&req(), 0, false).await.unwrap();
+        // The old generation's playlist is gone (a missing playlist is when
+        // the live route starts a job); its committed segment remains.
+        std::fs::remove_file(tmp.path().join("out/gen-0000000001/out.m3u8")).unwrap();
+        let mut conn = db.writer().acquire().await.unwrap();
+        let row = ferrofin_db::cluster_transcodes::by_id(&mut conn, "out")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            ferrofin_db::cluster_transcodes::handoff(
+                &mut conn,
+                "out",
+                "pod-a",
+                row.fencing_token,
+                0,
+                60_000
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            ferrofin_db::cluster_transcodes::release(&mut conn, "out", "pod-a", row.fencing_token)
+                .await
+                .unwrap()
+        );
+        drop(conn);
+        let gen2 = tmp.path().join("out/gen-0000000002");
+        std::fs::create_dir_all(&gen2).unwrap();
+        std::fs::write(gen2.join("out1.ts"), b"seg1").unwrap();
+        std::fs::write(
+            gen2.join("out.m3u8"),
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nhls/out/out1.ts\n\
+             #EXTINF:2.0,\nhls/out/out1.ts\n#EXTINF:2.0,\nhls/out/out1.ts\n",
+        )
+        .unwrap();
+        // Register pod-b's serving presence for placement (as manager_owned does).
+        let _ = manager_owned(tmp.path(), FakeScript::default(), "ts", &db, "pod-b").await;
+        let plans: PlanCalls = Arc::new(Mutex::new(Vec::new()));
+        let reader = HlsStreamManagerImpl::new(
+            FakePlanner {
+                dir: tmp.path().to_path_buf(),
+                segment_container: "ts".to_owned(),
+                requests: Arc::clone(&plans),
+                remux: false,
+                runtime_ticks: Arc::new(Mutex::new(Vec::new())),
+                labels: std::sync::atomic::AtomicUsize::new(0),
+                tuner: None,
+                label_gate: tokio::sync::Mutex::new(()),
+            },
+            FakeSegmentTranscoder::new(FakeScript::default()),
+            Arc::new(
+                TranscodeManagerImpl::new(NoopSessionReporter).with_transcode_ownership(Arc::new(
+                    ferrofin_mediaencoding::transcoding::ownership::TranscodeOwnership::new(
+                        db.clone(),
+                        "pod-b",
+                    ),
+                )),
+            ),
+            generator(),
+            Arc::new(FakePaths {
+                transcode: tmp.path().to_string_lossy().into_owned(),
+            }),
+            TEST_FFMPEG_PATH,
+        );
+        let _ = reader.live_playlist(&req()).await;
+        assert!(
+            plans
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, segment, kind)| *segment == Some(1) && *kind == PlaylistKind::Event),
+            "event plan at HandoffSegment + 1: {:?}",
+            plans.lock().unwrap()
+        );
+        let generation = reader
+            .manager
+            .transcode_generation(&tmp.path().join("out.m3u8"))
+            .await
+            .expect("generation");
+        assert_eq!(generation.fence, 2);
+        assert_eq!(generation.run_start_segment, 1);
+    }
+
+    /// DT-06: a missing stale segment below the takeover floor before takeover
+    /// is a 404 without mutating the row (no abandon/fence bump).
+    #[tokio::test]
+    async fn dt_06_missing_stale_segment_before_takeover_is_404_without_row_change() {
+        let db = ferrofin_db::test_support::test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let owner_script = FakeScript {
+            segment_files: vec!["out0.ts".to_owned()],
+            extra_files: vec!["out.m3u8".to_owned()],
+            exits_immediately: false,
+            ..FakeScript::default()
+        };
+        let (owner, _) = manager_owned(tmp.path(), owner_script, "ts", &db, "pod-a").await;
+        owner.dynamic_segment(&req(), 0, false).await.unwrap();
+        std::fs::remove_file(tmp.path().join("out/gen-0000000001/out0.ts")).unwrap();
+        let mut conn = db.writer().acquire().await.unwrap();
+        ferrofin_db::cluster_transcodes::expire_lease(&mut conn, "out")
+            .await
+            .unwrap();
+        let before = ferrofin_db::cluster_transcodes::by_id(&mut conn, "out")
+            .await
+            .unwrap()
+            .unwrap();
+        drop(conn);
+        let (reader, reader_spawns) =
+            manager_owned(tmp.path(), FakeScript::default(), "ts", &db, "pod-b").await;
+        let err = reader
+            .dynamic_segment(&req(), 0, false)
+            .await
+            .expect_err("stale missing segment is 404");
+        assert!(matches!(err, ServiceError::NotFound(_)), "{err:?}");
+        assert!(reader_spawns.requests.lock().unwrap().is_empty());
+        let mut conn = db.writer().acquire().await.unwrap();
+        let after = ferrofin_db::cluster_transcodes::by_id(&mut conn, "out")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.fencing_token, before.fencing_token);
+        assert_eq!(after.attempt, before.attempt);
+        assert_eq!(after.state, before.state);
+    }
+
+    /// DT-06: a stale attached entry is detached promptly on lease expiry and
+    /// the same request takes over, without waiting out the attached timeout.
+    #[tokio::test]
+    async fn dt_06_stale_attached_entry_is_detached_and_takes_over() {
+        let db = ferrofin_db::test_support::test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let owner_script = FakeScript {
+            segment_files: vec!["out0.ts".to_owned()],
+            extra_files: vec!["out.m3u8".to_owned()],
+            exits_immediately: false,
+            ..FakeScript::default()
+        };
+        let (owner, _) = manager_owned(tmp.path(), owner_script, "ts", &db, "pod-a").await;
+        owner.dynamic_segment(&req(), 0, false).await.unwrap();
+        let takeover_script = FakeScript {
+            segment_files: vec!["out1.ts".to_owned()],
+            extra_files: vec!["out.m3u8".to_owned()],
+            exits_immediately: false,
+            ..FakeScript::default()
+        };
+        let (reader, reader_spawns) =
+            manager_owned(tmp.path(), takeover_script, "ts", &db, "pod-b").await;
+        let canonical = tmp.path().join("out.m3u8");
+        let handle = attach_reader_entry(&reader, &req(), &canonical).await;
+        assert!(reader.manager.is_attached(&handle));
+        let mut conn = db.writer().acquire().await.unwrap();
+        ferrofin_db::cluster_transcodes::expire_lease(&mut conn, "out")
+            .await
+            .unwrap();
+        drop(conn);
+        let started = std::time::Instant::now();
+        let served = reader.dynamic_segment(&req(), 1, false).await.unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "stale attached wait must not wait out the timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            served.path.contains("gen-0000000002/out1.ts"),
+            "{}",
+            served.path
+        );
+        assert_eq!(reader_spawns.requests.lock().unwrap().len(), 1);
+        let row = reader
+            .manager
+            .transcode_generation(&canonical)
+            .await
+            .expect("generation");
+        assert_eq!(row.fence, 2);
+        assert_eq!(row.owner_instance_id.as_deref(), Some("pod-b"));
+        assert_eq!(row.run_start_segment, 1);
     }
 
     #[tokio::test]

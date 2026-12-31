@@ -1746,6 +1746,7 @@ dependencies = [
  "chrono",
  "encoding_rs",
  "ferrofin-common",
+ "ferrofin-core",
  "ferrofin-db",
  "ferrofin-model",
  "ferrofin-traits",

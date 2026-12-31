@@ -210,6 +210,10 @@ impl TranscodeOwnership {
         let mut transaction = self.db.writer().begin_write().await?;
         let existing = cluster_transcodes::by_id(&mut transaction, &job.output_id).await?;
         let now = cluster_transcodes::db_now_ms(&mut transaction).await?;
+        if let Some(row) = &existing {
+            let decision = cluster_transcodes::retry_decision(row, now);
+            tracing::debug!(output_id = %job.output_id, ?decision, "transcode ownership decision");
+        }
         let live = existing.as_ref().is_some_and(|row| {
             row.owner_instance_id.is_some()
                 && row.lease_expires_at_ms > now
@@ -232,6 +236,12 @@ impl TranscodeOwnership {
                 );
             }
             return Ok(ClaimOutcome::Attached(TranscodeGeneration::from_row(&row)));
+        }
+        if existing.as_ref().is_some_and(|row| row.state == "reaping") {
+            transaction.rollback().await?;
+            return Err(DbError::TranscodeOwnership(
+                "transcode output is being reaped; retry shortly".to_owned(),
+            ));
         }
         if let Some((need, hardware_job)) = placement
             && let Err(refusal) =
@@ -438,6 +448,20 @@ impl TranscodeOwnership {
     ) -> Result<cluster_transcodes::ClusterActivity, DbError> {
         let mut connection = self.db.pool().acquire().await?;
         cluster_transcodes::cluster_activity(&mut connection, output_id).await
+    }
+
+    /// Cluster activity counting active requests only from rows whose stamp is
+    /// within `window_ms` (a dead pod's stale count ages out).
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn cluster_activity_within(
+        &self,
+        output_id: &str,
+        window_ms: i64,
+    ) -> Result<cluster_transcodes::ClusterActivity, DbError> {
+        let mut connection = self.db.pool().acquire().await?;
+        cluster_transcodes::cluster_activity_within(&mut connection, output_id, window_ms).await
     }
 }
 

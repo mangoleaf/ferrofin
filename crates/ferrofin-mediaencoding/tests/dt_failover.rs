@@ -162,26 +162,14 @@ async fn run_pod_if_child() -> bool {
             let last = encode(&owned, &output, 0..=5, Duration::from_millis(5)).await;
             assert_eq!(last, Some(5), "committed before handoff");
             terminate.recv().await;
-            let mut conn = db.writer().acquire().await.expect("writer");
-            assert!(
-                cluster_transcodes::handoff(&mut conn, &output, &pod, owned.token(), 5, TTL_MS)
-                    .await
-                    .expect("handoff commit"),
-                "handoff cursor committed under the fence"
-            );
-            write_result(&root, "pod-a", "handoff_committed\n");
-            let release = root.join("results").join("release");
-            assert!(
-                wait_for_path(&release, Duration::from_secs(30)).await,
-                "parent lets the release run"
-            );
-            assert!(
-                cluster_transcodes::release(&mut conn, &output, &pod, owned.token())
-                    .await
-                    .expect("release"),
-                "lease released after the handoff commit"
-            );
-            "released\n".to_owned()
+            let summary = ferrofin_core::ha_drain::DrainCoordinator::new(db.clone(), &pod)
+                .hand_off_transcodes(TTL_MS)
+                .await
+                .expect("drain coordinator handoff");
+            assert_eq!(summary.handed_off, 1, "{summary:?}");
+            assert_eq!(summary.released, 1, "{summary:?}");
+            assert!(summary.is_clean(), "{summary:?}");
+            "handed_off\n".to_owned()
         }
         other => panic!("unknown scenario {other}"),
     };
@@ -333,12 +321,18 @@ async fn dt_06_sigkill_failover_resumes_at_the_next_segment() {
         &output,
         &test_id,
     );
-    let dead = wait_for_row(&db, &output, "A committed four segments", |row| {
+    let _ = wait_for_row(&db, &output, "A committed four segments", |row| {
         row.completed_segment >= 4
     })
     .await;
     owner.0.kill().expect("SIGKILL");
     let _ = owner.wait(Duration::from_secs(10));
+    // Re-read after the owner is gone: it may commit one more segment between
+    // the poll and signal delivery.
+    let dead = cluster_transcodes::by_id(&mut db.writer().acquire().await.unwrap(), &output)
+        .await
+        .unwrap()
+        .unwrap();
     let completed = dead.completed_segment;
     let old_fence = dead.fencing_token;
     expire(&db, &output).await;
@@ -375,8 +369,11 @@ async fn dt_06_sigkill_failover_resumes_at_the_next_segment() {
         assert_eq!(body, format!("gen={} seg={index}\n", row.fencing_token));
     }
     let gap = started.elapsed();
-    eprintln!("DT-06 failover gap: {gap:?}");
-    assert!(gap <= Duration::from_secs(5), "gap {gap:?}");
+    eprintln!("DT-06 ownership-layer SIGKILL successor spawn latency: {gap:?}");
+    assert!(
+        gap <= Duration::from_secs(5),
+        "ownership-layer successor spawn latency {gap:?}"
+    );
 }
 
 /// DT-02/DT-03: SIGSTOP the owner, expire its lease, let a successor take
@@ -494,34 +491,20 @@ async fn dt_13_sigterm_hands_off_before_releasing() {
     .await;
     let old_fence = ready.fencing_token;
     signal(owner.id(), "TERM");
-    assert!(
-        wait_for_path(
-            &root.path().join("results/pod-a.txt"),
-            Duration::from_secs(10)
-        )
-        .await
-    );
+    let status = owner.wait(Duration::from_secs(10)).expect("owner exit");
+    assert!(status.success(), "SIGTERM exit: {status}");
     let result = read_result(root.path(), "pod-a");
-    // The cursor is committed while the row is still owned: the order proves
-    // handoff happens before release (HA-11).
-    assert!(result.contains("handoff_committed"), "{result}");
+    assert!(result.contains("handed_off"), "{result}");
     let mut conn = db.writer().acquire().await.unwrap();
     let row = cluster_transcodes::by_id(&mut conn, &output)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(row.state, "handoff");
-    assert_eq!(row.owner_instance_id.as_deref(), Some("pod-a"));
+    assert_eq!(row.owner_instance_id, None);
     assert_eq!(row.handoff_segment, Some(5));
     assert_eq!(row.completed_segment, 5);
     drop(conn);
-    std::fs::write(root.path().join("results/release"), b"").unwrap();
-    let status = owner.wait(Duration::from_secs(10)).expect("owner exit");
-    assert!(status.success(), "SIGTERM exit: {status}");
-    assert!(
-        read_result(root.path(), "pod-a").contains("released"),
-        "released after handoff"
-    );
     let mut successor = spawn_pod(
         &test_db.settings,
         root.path(),

@@ -2735,20 +2735,30 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         };
         let deadline = Instant::now() + Duration::from_millis(self.attached_wait_timeout_ms);
         loop {
-            if let Some(generation) = self.current_generation_by_id(&output_id).await {
-                if i64::from(index) >= generation.run_start_segment
-                    && i64::from(index) <= generation.completed_segment
-                {
-                    let seg = segment_path(Path::new(&generation.playlist_path), index, ext);
-                    if tokio::fs::try_exists(&seg).await.unwrap_or(false) {
-                        return true;
+            let current = match &self.ownership {
+                Some(ownership) => ownership.current_live(&output_id).await.ok().flatten(),
+                None => None,
+            };
+            match current {
+                Some((generation, live)) => {
+                    if i64::from(index) >= generation.run_start_segment
+                        && i64::from(index) <= generation.completed_segment
+                    {
+                        let seg = segment_path(Path::new(&generation.playlist_path), index, ext);
+                        if tokio::fs::try_exists(&seg).await.unwrap_or(false) {
+                            return true;
+                        }
+                    }
+                    if !live
+                        || (matches!(generation.state.as_str(), "failed" | "finished")
+                            && i64::from(index) > generation.completed_segment)
+                    {
+                        // The owner died, handed off or released: let the caller
+                        // detach this stale entry and take over (DT-06).
+                        return false;
                     }
                 }
-                if matches!(generation.state.as_str(), "failed" | "finished")
-                    && i64::from(index) > generation.completed_segment
-                {
-                    return false;
-                }
+                None => return false,
             }
             if !self.is_attached(handle) {
                 return false;
@@ -3210,7 +3220,10 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                     .and_then(|stem| stem.to_str())
                     .unwrap_or_default()
                     .to_owned();
-                match ownership.cluster_activity(&output_id).await {
+                match ownership
+                    .cluster_activity_within(&output_id, ping_timeout_ms)
+                    .await
+                {
                     Ok(activity)
                         if activity.active_requests > 0
                             || activity.last_activity_at_ms.is_some_and(|last| {
@@ -3629,10 +3642,16 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// Records this pod's activity for the output behind `canonical_playlist`
     /// so another pod's owner sees a consumer served from the share (DT-08).
     pub async fn touch_cluster_activity(&self, canonical_playlist: &Path) {
-        let Some(ownership) = &self.ownership else {
+        let Some(output_id) = canonical_playlist.file_stem().and_then(|s| s.to_str()) else {
             return;
         };
-        let Some(output_id) = canonical_playlist.file_stem().and_then(|s| s.to_str()) else {
+        self.touch_cluster_activity_id(output_id).await;
+    }
+
+    /// Records this pod's activity under an explicit output id (a legacy
+    /// init/segment route resolves its canonical id first).
+    pub async fn touch_cluster_activity_id(&self, output_id: &str) {
+        let Some(ownership) = &self.ownership else {
             return;
         };
         if let Err(error) = ownership.touch_activity(output_id).await {
@@ -6349,34 +6368,29 @@ mod start_ffmpeg_tests {
             .unwrap();
         let id = output_id(&output);
 
-        // Pod B is actively serving this output with an old stamp: the active
-        // count alone keeps it alive.
-        b.record_activity(&id, 1).await.unwrap();
+        // Pod B is actively serving this output: its sync keeps the stamp
+        // fresh (even if the caller passes an old age while active).
+        b.record_activity_aged(&id, 1, 60_000).await.unwrap();
         {
-            let mut conn = db.writer().acquire().await.unwrap();
-            ferrofin_db::sql::query(
-                r#"UPDATE "FerrofinTranscodeActivity" SET "LastActivityAtMs" = 0
-                    WHERE "OutputId" = ?1"#,
-            )
-            .bind(&id)
-            .execute(&mut conn)
-            .await
-            .unwrap();
+            let mut jobs = a.jobs.lock().unwrap();
+            jobs[0].last_activity = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(600))
+                .unwrap();
         }
-        expire_idle_windows(&a);
         assert!(
             a.reap_idle_jobs().await.is_empty(),
-            "another pod's active consumer keeps the owner alive"
+            "another pod's live active consumer keeps the owner alive"
         );
         assert_eq!(a.active_job_count(), 1);
 
-        // Zero active requests and an old activity stamp: the cluster says idle.
-        b.record_activity(&id, 0).await.unwrap();
+        // A dead pod's stale ActiveRequests > 0 with an old stamp must not pin
+        // the output: the row ages out and the idle owner is reaped.
+        b.record_activity_aged(&id, 2, 60_000).await.unwrap();
         {
             let mut conn = db.writer().acquire().await.unwrap();
             ferrofin_db::sql::query(
-                r#"UPDATE "FerrofinTranscodeActivity" SET "LastActivityAtMs" = 0
-                    WHERE "OutputId" = ?1"#,
+                r#"UPDATE "FerrofinTranscodeActivity" SET "ActiveRequests" = 2,
+                      "LastActivityAtMs" = 0 WHERE "OutputId" = ?1"#,
             )
             .bind(&id)
             .execute(&mut conn)
@@ -6384,7 +6398,11 @@ mod start_ffmpeg_tests {
             .unwrap();
         }
         let reaped = a.reap_idle_jobs().await;
-        assert_eq!(reaped.len(), 1, "the idle owner is reaped: {reaped:?}");
+        assert_eq!(
+            reaped.len(),
+            1,
+            "a dead pod's stale count cannot pin the owner: {reaped:?}"
+        );
         assert_eq!(a.active_job_count(), 0);
     }
 

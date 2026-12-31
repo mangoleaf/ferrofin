@@ -4,6 +4,7 @@
 
 use ferrofin_db::cluster_transcodes::{self, PublishOutcome, TranscodeJob};
 use ferrofin_db::schema_compat;
+use ferrofin_db::sql;
 use ferrofin_db::test_support::test_db;
 
 fn job(output_id: &str) -> TranscodeJob {
@@ -578,4 +579,38 @@ async fn transcode_activity_aggregates_across_pods_and_prunes() {
         .expect("empty");
     assert_eq!(empty.active_requests, 0);
     assert_eq!(empty.last_activity_at_ms, None);
+
+    // An active consumer keeps a fresh stamp even when the caller passes an
+    // old age; a newer stamp is never moved backwards by a stale sync.
+    cluster_transcodes::record_activity_aged(&mut conn, "out-a", "pod-c", 1, 60_000)
+        .await
+        .expect("fresh active");
+    let fresh = cluster_transcodes::cluster_activity_within(&mut conn, "out-a", 60_000)
+        .await
+        .expect("fresh");
+    assert_eq!(fresh.active_requests, 1);
+    let fresh_stamp = fresh.last_activity_at_ms.expect("stamp");
+    cluster_transcodes::record_activity_aged(&mut conn, "out-a", "pod-c", 0, 60_000)
+        .await
+        .expect("stale zero");
+    let regressed = cluster_transcodes::cluster_activity(&mut conn, "out-a")
+        .await
+        .expect("regressed");
+    assert_eq!(
+        regressed.last_activity_at_ms,
+        Some(fresh_stamp),
+        "a stale sync cannot move the stamp backwards"
+    );
+    // A dead pod's old ActiveRequests > 0 ages out of the windowed count.
+    sql::query(
+        r#"UPDATE "FerrofinTranscodeActivity" SET "ActiveRequests" = 1,
+              "LastActivityAtMs" = 0 WHERE "OutputId" = 'out-a'"#,
+    )
+    .execute(&mut conn)
+    .await
+    .expect("age activity");
+    let stale = cluster_transcodes::cluster_activity_within(&mut conn, "out-a", 60_000)
+        .await
+        .expect("stale");
+    assert_eq!(stale.active_requests, 0, "stale active count ignored");
 }

@@ -8,29 +8,37 @@ onto the approved phase 1-3 slice (migrations 0071-0075).
   is the design's section 4.4 table as one pure function: a live lease
   attaches, `starting` without `ProcessId` may be retried, a `running` row (or
   any row with a process) expired is a takeover, `handoff` resumes at
-  `HandoffSegment + 1`, and terminal rows serve until retention. `acquire`
-  remains the single fenced upsert: it bumps the fence, clears `ProcessId` and
+  `HandoffSegment + 1`, and terminal rows serve until retention. The runtime
+  logs this classification when claiming; DT-07's no-retry-after-start rule is
+  enforced by `acquire`'s fence/`ProcessId` semantics (a takeover is always a
+  new generation) rather than by a separate runtime branch. `acquire` remains
+  the single fenced upsert: it bumps the fence, clears `ProcessId` and
   `HandoffSegment`, keeps `RunStartSegment = CompletedSegment + 1`, and counts
   `Attempt`; a takeover is therefore always a new generation, never a rewrite
   of an existing one. `abandon` gives a row back without moving its cursor.
   The existing `reap_expired` marks expired rows failed and frees them; the
-  next request still takes over at `CompletedSegment + 1`.
+  next request still takes over at `CompletedSegment + 1`. `acquire` refuses a
+  `reaping` row, so terminal cleanup never races a new generation.
 - **Takeover on request (DT-06).** `TranscodeOwnership::current_live` judges
   liveness on the database clock. The HLS read/start path now treats a lease
   that expired, a handoff, a release or a terminal row as takeover-able: a
   far seek on a live foreign owner stays typed `Busy`, while an expired owner
   is taken over by the normal claim; a stale local attached entry is detached
-  instead of waiting out its timeout. The successor is planned at
-  `RunStartSegment` (`CompletedSegment + 1`) for read-ahead requests, and at
-  the requested segment for a far seek past `SEGMENT_WAIT_GAP` (the existing
-  wait-or-restart rule). The fMP4 init resume offset is clamped to the
-  generation's floor, an event playlist takeover re-plans at the run start,
-  and a missing segment below the floor is a 404, never a restart over
-  published numbers. A takeover live playlist serves one synthetic
-  `#EXT-X-DISCONTINUITY` before its first segment (never written to the file,
-  so it is not doubled). A start whose explicit `-start_number` is below the
-  claimed row's floor gives the row back through `abandon` and asks the caller
-  to retry.
+  immediately on expiry or generation replacement instead of waiting out its
+  timeout. The successor is planned at the effective takeover floor
+  (`max(RunStartSegment, CompletedSegment + 1)` for a non-live row; a handoff
+  row has `CompletedSegment == HandoffSegment`) for read-ahead requests, and
+  at the requested segment for a far seek past `SEGMENT_WAIT_GAP` (the
+  existing wait-or-restart rule). The fMP4 init resume offset and the event
+  playlist takeover plan use that same floor, so a gen-1 handoff/expiry with
+  old `RunStartSegment = 0` plans at N+1 instead of failing through `abandon`.
+  The stale-segment floor is `max(RunStartSegment, CompletedSegment + 1)`: a
+  missing stale segment before or after takeover is a 404 without mutating the
+  row. A takeover live playlist serves one synthetic `#EXT-X-DISCONTINUITY`
+  before its first segment (never written to the file, so it is not doubled);
+  its boundary is recomputed from the served row after any takeover start. A
+  start whose explicit `-start_number` is below the claimed row's floor gives
+  the row back through `abandon` and asks the caller to retry.
 - **Cross-pod activity and idle reaping (DT-08).** Migration 0076 adds
   `FerrofinTranscodeActivity` `(OutputId, InstanceId)` with `ActiveRequests`
   and `LastActivityAtMs` on the database clock (composite primary key, no
@@ -38,22 +46,38 @@ onto the approved phase 1-3 slice (migrations 0071-0075).
   from the share touches the reader's activity row; the manager's controls
   loop syncs each local (owned or attached) entry's active-request count with
   its true activity age, so a stale idle job does not look freshly consumed.
-  The owner-side idle reaper is re-enabled on PostgreSQL: it reaps only when
-  the local consumer count is zero, the cluster active count is zero and the
-  newest activity across all pods is past the job's ping timeout; a database
-  read failure fails closed (no reap).
+  An active consumer's own sync refreshes its stamp; a dead pod's leftover
+  `ActiveRequests > 0` ages out with its stamp and is ignored once older than
+  the job's ping timeout (the windowed cluster query only counts active
+  requests with a fresh stamp). Activity stamps never move backwards. The
+  owner-side idle reaper is re-enabled on PostgreSQL: it reaps only when the
+  local consumer count is zero, the windowed cluster active count is zero and
+  the newest activity across all pods is past the job's ping timeout; a
+  database read failure fails closed (no reap). Legacy init/segment reads
+  touch activity under the resolved canonical output id, only after the file
+  exists.
 - **Fence-aware cleanup (DT-08).** `ferrofin_core::ha_transcodes::sweep_transcodes`
   runs under the `sweep:transcodes` HA lease with renewal, exposed as
-  `sweep_generations` for tests/direct callers. It reads every row first, so a
-  database failure deletes nothing. A live row's current generation and every
-  directory at or above its fence are never deleted; sealed older generations
-  are pruned only after a 10 minute client-window margin; a terminal row past
-  retention (default 24 h) loses its output tree, then its row and activity
-  rows; stale `.tmp` files older than 60 s are removed; orphan output
-  directories age out on retention. The server spawns a 60 s sweep loop when
-  running on PostgreSQL. The local rolling segment cleaner stays disabled on
-  PostgreSQL because cross-pod served-frontier retention is not tracked; the
-  shared sweep owns generation cleanup instead.
+  `sweep_generations` for tests/direct callers. It reads every row on the
+  reader pool and drops that connection before the filesystem walk; writer
+  connections are held only for short claim/rename/delete transactions. A
+  lost lease (`HeldLease::lost` or `still_owned` in each claiming transaction)
+  stops deletion. A terminal row is atomically moved to `State = 'reaping'`
+  and its tree renamed to a hidden quarantine path inside one writer
+  transaction (so a concurrent acquire cannot start a generation under it),
+  deleted outside the transaction, and the row deleted only if it is still the
+  same `(fence, attempt)`; a failed removal renames the tree back and restores
+  the terminal state. Orphan directories use the same check-and-rename
+  transaction. A live row's current generation is never removed; segments
+  older than the configured segment retention plus a 60 s margin are pruned
+  in both the current and sealed generations (sealed empty directories are
+  removed), and terminal trees reap after `max(24 h, segment retention)`.
+  The server threads `options.segment_keep_seconds` into the sweep; the local
+  rolling segment cleaner stays disabled on PostgreSQL because cross-pod
+  served-frontier retention is not tracked, and the shared sweep owns
+  segment/generation cleanup. `.tmp` retention is 60 s (design names the 10 s
+  job lease; the longer value is a deliberate conservative margin for slow
+  network writes).
 - **Shutdown and handoff (DT-13).** The existing drain order is preserved and
   now asserted through the successor: local ffmpeg stops before ownership is
   released, the last committed segment is flushed, `DrainCoordinator` commits
@@ -61,17 +85,25 @@ onto the approved phase 1-3 slice (migrations 0071-0075).
   owned and only then releases; the successor acquires immediately with
   fence + 1 at `HandoffSegment + 1`. The ignored real-ffmpeg rolling gate test
   now also asserts the handoff boundary and acquires the handed-off row as a
-  successor, and the multi-process harness drives SIGTERM through the same
-  commit-before-release order.
+  successor. The multi-process harness drives SIGTERM through the real
+  `DrainCoordinator::hand_off_transcodes` transaction and asserts the successor
+  resumes at `HandoffSegment + 1`; the real server SIGTERM with ffmpeg remains
+  the `#[ignore]`d `ha_lifecycle` gate test rather than part of the default
+  SQLite/PG suite.
 - **Tests.** SQLite and PostgreSQL regressions cover `retry_decision`, retry
-  vs takeover vs handoff rows, activity aggregation/prune, and the fence-aware
-  sweep under its lease. The HLS suite proves request takeover at N+1, the
-  404 floor, discontinuity insertion and resume-floor planning. A real
-  multi-process harness (`crates/ferrofin-mediaencoding/tests/dt_failover.rs`)
-  re-executes the test binary as pods against one disposable PostgreSQL and
-  shared directory: SIGKILL failover (resume at N+1, contiguous unrewritten
-  generations, bounded gap), SIGSTOP/SIGCONT zombie commit rejection, and
-  SIGTERM handoff with commit-before-release and successor resume.
+  vs takeover vs handoff rows, activity aggregation/prune/windowed stale
+  counts, the fence-aware sweep under its lease, lease loss, database
+  unreachability, removal-failure restore, and the terminal-reap/acquire race.
+  The HLS suite proves request takeover at N+1, expired and handoff event
+  playlist takeover at the effective floor, stale-segment 404 without row
+  mutation, stale attached-entry detach, discontinuity insertion, resume-floor
+  planning and correct legacy activity output ids. A real multi-process
+  harness (`crates/ferrofin-mediaencoding/tests/dt_failover.rs`) re-executes
+  the test binary as pods against one disposable PostgreSQL and shared
+  directory: SIGKILL failover (resume at N+1, contiguous unrewritten
+  generations, measured ownership-layer spawn latency), SIGSTOP/SIGCONT zombie
+  commit rejection, and SIGTERM handoff through `DrainCoordinator` with
+  successor resume.
 - **Migrations.** `0076_transcode_activity.sql` is the only new migration, in
   both chains, with pinned checksums and the regenerated PostgreSQL statement
   snapshot; the export loss report has a table note for the new table.
@@ -86,8 +118,9 @@ onto the approved phase 1-3 slice (migrations 0071-0075).
 - Progressive single-file jobs keep the phase 3 canonical output path; their
   row still takes over with a new fence and the stale owner is killed by its
   lost lease, but a zombie process writing the same canonical file is not
-  isolated by a generation directory (design 8.6 documents no segment resume;
-  per-generation progressive paths remain open).
+  isolated by a generation directory (design 8.6 documents no segment resume).
+  Per-generation progressive paths remain an open blocker/risk for Phase 4-5
+  sign-off: the row fence does not fence the file target for progressive jobs.
 - DT-11 metrics/dashboard and DT-12/14 RWX performance gates, the real
   rolling-update gate with an active HLS client, and the three-server HTTP
   harness remain for the metrics/perf and PR integration slices.

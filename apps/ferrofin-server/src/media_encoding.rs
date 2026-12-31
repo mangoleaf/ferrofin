@@ -284,6 +284,57 @@ fn spawn_pause_key_probe(
     ));
 }
 
+/// Spawns the periodic fence-aware transcode sweep on PostgreSQL, threading
+/// the configured segment retention into the sweep (design 8.5).
+fn spawn_transcode_sweep(
+    handle: &tokio::runtime::Handle,
+    db: Database,
+    root: std::path::PathBuf,
+    config: Arc<dyn ServerConfigurationManager>,
+) {
+    handle.spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let retention = sweep_retention(&config).await;
+            match ferrofin_core::ha_transcodes::sweep_transcodes_with_retention(
+                &db, &root, retention,
+            )
+            .await
+            {
+                Ok(Some(swept)) => tracing::debug!(
+                    generations_pruned = swept.generations_pruned,
+                    segments_pruned = swept.segments_pruned,
+                    outputs_reaped = swept.outputs_reaped,
+                    rows_deleted = swept.rows_deleted,
+                    temp_files_removed = swept.temp_files_removed,
+                    "swept expired transcode generations"
+                ),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "transcode generation sweep failed; nothing deleted");
+                }
+            }
+        }
+    });
+}
+
+/// The configured client segment window plus a margin, and terminal retention
+/// at least 24 h or the segment window when longer.
+async fn sweep_retention(
+    config: &Arc<dyn ServerConfigurationManager>,
+) -> ferrofin_core::ha_transcodes::SweepRetention {
+    let options = config.get_encoding_options().await.unwrap_or_default();
+    let keep_ms = i64::from(options.segment_keep_seconds.max(20)) * 1000
+        + ferrofin_core::ha_transcodes::SEGMENT_RETENTION_MARGIN_MS;
+    ferrofin_core::ha_transcodes::SweepRetention {
+        terminal_ms: ferrofin_core::ha_transcodes::GENERATION_RETENTION_MS.max(keep_ms),
+        segment_ms: keep_ms,
+    }
+}
+
 /// Builds the concrete media-encoding pair injected via
 /// [`AppState::with_media_encoding`](ferrofin_api::AppState::with_media_encoding).
 ///
@@ -394,6 +445,7 @@ pub fn build_media_encoding(
     if cleared > 0 {
         tracing::info!(deleted = cleared, "cleared the transcode cache");
     }
+    let sweep_config = Arc::clone(&config);
     let mut manager = TranscodeManagerImpl::new(reporter)
         .with_encoding_configuration(config)
         .with_transcode_limits(extras.transcode_limits);
@@ -423,33 +475,7 @@ pub fn build_media_encoding(
         ));
         if let Some(db) = sweep_db {
             let root = std::path::PathBuf::from(paths.transcode_path());
-            handle.spawn(async move {
-                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                ticker.tick().await;
-                loop {
-                    ticker.tick().await;
-                    match ferrofin_core::ha_transcodes::sweep_transcodes(
-                        &db,
-                        &root,
-                        ferrofin_core::ha_transcodes::GENERATION_RETENTION_MS,
-                    )
-                    .await
-                    {
-                        Ok(Some(swept)) => tracing::debug!(
-                            generations_pruned = swept.generations_pruned,
-                            outputs_reaped = swept.outputs_reaped,
-                            rows_deleted = swept.rows_deleted,
-                            temp_files_removed = swept.temp_files_removed,
-                            "swept expired transcode generations"
-                        ),
-                        Ok(None) => {}
-                        Err(error) => {
-                            tracing::warn!(%error, "transcode generation sweep failed; nothing deleted")
-                        }
-                    }
-                }
-            });
+            spawn_transcode_sweep(&handle, db, root, sweep_config);
         }
     }
     // A request naming a running job's play session reads that job's source.
