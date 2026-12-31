@@ -24,6 +24,7 @@ use serde_json::json;
 use tracing::Instrument;
 use uuid::Uuid;
 
+use ferrofin_db::cluster_leases::DEFAULT_TTL_MS;
 use ferrofin_db::{Database, cluster, cluster_sessions, cluster_syncplay};
 use ferrofin_model::sync_play::{
     GroupDoesNotExistUpdate, GroupInfoDto, GroupJoinedUpdate, GroupLeftUpdate, GroupQueueMode,
@@ -43,6 +44,7 @@ use ferrofin_util::shuffle_extensions::shuffle;
 use ferrofin_util::ticks::TICKS_PER_MS;
 
 use crate::collection_manager::require_user;
+use crate::ha_leases::HeldLease;
 
 /// Default latency cushion added when scheduling a command's `When`, in ms.
 /// ponytail: Jellyfin's `Group.DefaultPing`; surface as a setting if tuned.
@@ -2019,6 +2021,21 @@ struct SyncPlayCluster {
     bus_poll: tokio::sync::Mutex<()>,
 }
 
+/// A cluster write in flight: this process's operation guard and the row
+/// leases it holds.
+struct ClusterOperation {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    leases: Vec<HeldLease>,
+}
+
+/// Releases every held lease.
+async fn release_all(leases: &mut Vec<HeldLease>) {
+    for lease in leases.iter_mut() {
+        lease.release().await;
+    }
+    leases.clear();
+}
+
 impl SyncPlayCluster {
     /// Anchors this pod's cursor at the current tip exactly once, before the
     /// pod can acquire SyncPlay membership.
@@ -2207,7 +2224,7 @@ impl FerrofinSyncPlayManager {
     ) -> Result<
         (
             ferrofin_db::sql::Tx<'static>,
-            tokio::sync::OwnedMutexGuard<()>,
+            ClusterOperation,
             DateTime<Utc>,
         ),
         ServiceError,
@@ -2217,15 +2234,28 @@ impl FerrofinSyncPlayManager {
         };
         let guard = Arc::clone(&cluster.operation).lock_owned().await;
         cluster.ensure_bus_ready().await?;
-        let mut transaction = cluster
-            .db
-            .begin_row_write()
-            .await
-            .map_err(|err| ServiceError::backend(format!("sync-play transaction: {err}")))?;
-        if let Err(err) = cluster::lock_named(&mut transaction, "syncplay").await {
-            let _ = transaction.rollback().await;
-            return Err(ServiceError::backend(format!("sync-play lock: {err}")));
-        }
+        // The row lease is the cross-pod lock; in this process the guard above
+        // already serialises, so this wait is only ever for another pod.
+        let Some(mut write) = HeldLease::acquire_waiting(
+            &cluster.db,
+            "syncplay",
+            &cluster.origin,
+            DEFAULT_TTL_MS,
+            StdDuration::from_secs(60),
+        )
+        .await?
+        else {
+            return Err(ServiceError::busy("the sync-play write lease is held", 1));
+        };
+        let mut transaction = match cluster.db.begin_row_write().await {
+            Ok(transaction) => transaction,
+            Err(err) => {
+                write.release().await;
+                return Err(ServiceError::backend(format!(
+                    "sync-play transaction: {err}"
+                )));
+            }
+        };
         let loaded = async {
             let groups = cluster_syncplay::groups(&mut transaction).await?;
             let members = cluster_syncplay::members(&mut transaction).await?;
@@ -2237,6 +2267,7 @@ impl FerrofinSyncPlayManager {
             Ok(rows) => rows,
             Err(err) => {
                 let _ = transaction.rollback().await;
+                write.release().await;
                 return Err(ServiceError::backend(format!("sync-play rows: {err}")));
             }
         };
@@ -2245,7 +2276,14 @@ impl FerrofinSyncPlayManager {
             install_groups(&mut registry, &groups, &members);
         }
         self.pending.lock().expect("sync-play pending").clear();
-        Ok((transaction, guard, datetime_from_ms(now_ms)))
+        Ok((
+            transaction,
+            ClusterOperation {
+                _guard: guard,
+                leases: vec![write],
+            },
+            datetime_from_ms(now_ms),
+        ))
     }
 
     /// Loads the group rows for a read-only operation in one consistent read
@@ -2288,13 +2326,15 @@ impl FerrofinSyncPlayManager {
     async fn finish_cluster<T>(
         &self,
         transaction: ferrofin_db::sql::Tx<'static>,
-        _guard: tokio::sync::OwnedMutexGuard<()>,
+        operation: ClusterOperation,
         out: Result<T, ServiceError>,
     ) -> Result<T, ServiceError> {
+        let mut leases = operation.leases;
         let value = match out {
             Ok(value) => value,
             Err(err) => {
                 let _ = transaction.rollback().await;
+                release_all(&mut leases).await;
                 self.discard_cluster_changes();
                 return Err(err);
             }
@@ -2304,6 +2344,7 @@ impl FerrofinSyncPlayManager {
             &self.registry,
             &self.pending,
             self.bus.as_ref(),
+            &mut leases,
         )
         .await
         {
@@ -2771,13 +2812,38 @@ async fn commit_cluster(
     registry: &Mutex<Registry>,
     pending: &Mutex<Vec<BusBroadcast>>,
     bus: &dyn SessionMessageBus,
+    leases: &mut Vec<HeldLease>,
 ) -> Result<(), ServiceError> {
+    // The fence (I3): a holder whose lease expired or moved must not write.
+    let mut fence_error = None;
+    for lease in leases.iter() {
+        match lease.still_owned(&mut transaction).await {
+            Ok(true) => {}
+            Ok(false) => {
+                fence_error = Some(ServiceError::busy(
+                    format!("the lease {} was lost", lease.name()),
+                    1,
+                ));
+                break;
+            }
+            Err(err) => {
+                fence_error = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = fence_error {
+        let _ = transaction.rollback().await;
+        release_all(leases).await;
+        return Err(err);
+    }
     let records = {
         let registry = lock_registry(registry);
         registry_records(&registry)
     };
     if let Err(err) = cluster_syncplay::save_all(&mut transaction, &records).await {
         let _ = transaction.rollback().await;
+        release_all(leases).await;
         return Err(ServiceError::backend(format!("sync-play rows: {err}")));
     }
     let broadcasts = std::mem::take(&mut *pending.lock().expect("sync-play pending"));
@@ -2786,6 +2852,7 @@ async fn commit_cluster(
             Ok(payload) => payload,
             Err(err) => {
                 let _ = transaction.rollback().await;
+                release_all(leases).await;
                 return Err(ServiceError::backend(format!("sync-play broadcast: {err}")));
             }
         };
@@ -2800,13 +2867,15 @@ async fn commit_cluster(
         .await
         {
             let _ = transaction.rollback().await;
+            release_all(leases).await;
             return Err(ServiceError::backend(format!("sync-play bus: {err}")));
         }
     }
-    transaction
-        .commit()
-        .await
-        .map_err(|err| ServiceError::backend(format!("sync-play commit: {err}")))?;
+    if let Err(err) = transaction.commit().await {
+        release_all(leases).await;
+        return Err(ServiceError::backend(format!("sync-play commit: {err}")));
+    }
+    release_all(leases).await;
     // Delivered only now, after the rows and the bus message are durable: this
     // pod is the one consumer that skips its own message.
     for broadcast in broadcasts {
@@ -2829,18 +2898,46 @@ async fn cluster_sweep_once(parts: &ClusterParts) -> Result<bool, ServiceError> 
         return Ok(false);
     };
     parts.pending.lock().expect("sync-play pending").clear();
+    // The sweep lease makes one pod time the groups out; the write lease then
+    // serialises it with requests.
+    let Some(sweep) =
+        HeldLease::acquire(&parts.cluster.db, "sweep:syncplay", &parts.cluster.origin).await?
+    else {
+        return Ok(true);
+    };
+    let mut leases = vec![sweep];
+    let outcome = match HeldLease::acquire_waiting(
+        &parts.cluster.db,
+        "syncplay",
+        &parts.cluster.origin,
+        DEFAULT_TTL_MS,
+        StdDuration::from_secs(60),
+    )
+    .await
+    {
+        Ok(Some(write)) => {
+            leases.push(write);
+            cluster_sweep_locked(parts, &registry, &mut leases).await
+        }
+        Ok(None) => Ok(true),
+        Err(err) => Err(err),
+    };
+    release_all(&mut leases).await;
+    outcome
+}
+
+/// One sweep with the leases held.
+async fn cluster_sweep_locked(
+    parts: &ClusterParts,
+    registry: &Arc<Mutex<Registry>>,
+    leases: &mut Vec<HeldLease>,
+) -> Result<bool, ServiceError> {
     let mut transaction = parts
         .cluster
         .db
         .begin_row_write()
         .await
         .map_err(|err| ServiceError::backend(format!("sync-play sweep: {err}")))?;
-    for lease in ["sweep:syncplay", "syncplay"] {
-        if let Err(err) = cluster::lock_named(&mut transaction, lease).await {
-            let _ = transaction.rollback().await;
-            return Err(ServiceError::backend(format!("sync-play sweep: {err}")));
-        }
-    }
     // A pod that died leaves its members behind; the session row's expiry is
     // what says they are gone, and a group left with nobody goes with them.
     let pruned = async {
@@ -2871,16 +2968,16 @@ async fn cluster_sweep_once(parts: &ClusterParts) -> Result<bool, ServiceError> 
         // Commit the pruning; also clear local memory so deleted groups do not
         // linger here until another operation reloads the rows.
         let _ = transaction.commit().await;
-        let mut guard = lock_registry(&registry);
+        let mut guard = lock_registry(registry);
         install_groups(&mut guard, &[], &[]);
         guard.sweeping = false;
         return Ok(false);
     }
     {
-        let mut guard = lock_registry(&registry);
+        let mut guard = lock_registry(registry);
         install_groups(&mut guard, &groups, &members);
     }
-    let deliveries = sweep_group_waits(&registry, datetime_from_ms(now_ms)).unwrap_or_default();
+    let deliveries = sweep_group_waits(registry, datetime_from_ms(now_ms)).unwrap_or_default();
     if deliveries.is_empty() {
         // Nothing timed out: only the pruning above may have changed rows, so
         // skip rewriting the registry and publishing.
@@ -2904,7 +3001,14 @@ async fn cluster_sweep_once(parts: &ClusterParts) -> Result<bool, ServiceError> 
                 });
         }
     }
-    commit_cluster(transaction, &registry, &parts.pending, parts.bus.as_ref()).await?;
+    commit_cluster(
+        transaction,
+        registry,
+        &parts.pending,
+        parts.bus.as_ref(),
+        leases,
+    )
+    .await?;
     Ok(true)
 }
 
@@ -2991,18 +3095,39 @@ async fn session_ended_cluster(parts: &ClusterParts, session: &SyncPlaySession) 
     let Some(registry) = parts.registry.upgrade() else {
         return;
     };
-    let mut transaction = match parts.cluster.db.begin_row_write().await {
-        Ok(transaction) => transaction,
-        Err(err) => {
-            tracing::warn!(%err, "sync-play: session-ended transaction failed");
-            return;
-        }
-    };
-    if let Err(err) = cluster::lock_named(&mut transaction, "syncplay").await {
-        let _ = transaction.rollback().await;
-        tracing::warn!(%err, "sync-play: session-ended lock failed");
+    let Ok(Some(write)) = HeldLease::acquire_waiting(
+        &parts.cluster.db,
+        "syncplay",
+        &parts.cluster.origin,
+        DEFAULT_TTL_MS,
+        StdDuration::from_secs(60),
+    )
+    .await
+    else {
+        tracing::warn!("sync-play: the write lease stayed held; dropping a session-ended leave");
         return;
+    };
+    let mut leases = vec![write];
+    let outcome = session_ended_locked(parts, &registry, session, &mut leases).await;
+    release_all(&mut leases).await;
+    if let Err(err) = outcome {
+        tracing::warn!(%err, "sync-play: session-ended write failed");
     }
+}
+
+/// The leave itself, with the write lease held.
+async fn session_ended_locked(
+    parts: &ClusterParts,
+    registry: &Arc<Mutex<Registry>>,
+    session: &SyncPlaySession,
+    leases: &mut Vec<HeldLease>,
+) -> Result<(), ServiceError> {
+    let mut transaction = parts
+        .cluster
+        .db
+        .begin_row_write()
+        .await
+        .map_err(|err| ServiceError::backend(format!("sync-play session-ended: {err}")))?;
     let loaded = async {
         let groups = cluster_syncplay::groups(&mut transaction).await?;
         let members = cluster_syncplay::members(&mut transaction).await?;
@@ -3010,36 +3135,41 @@ async fn session_ended_cluster(parts: &ClusterParts, session: &SyncPlaySession) 
         Ok::<_, ferrofin_db::DbError>((groups, members, now_ms))
     }
     .await;
-    match loaded {
-        Ok((groups, members, now_ms)) => {
-            {
-                let mut guard = lock_registry(&registry);
-                install_groups(&mut guard, &groups, &members);
-            }
-            parts.pending.lock().expect("sync-play pending").clear();
-            let notices = {
-                let mut guard = lock_registry(&registry);
-                leave_locked_with_notices(&mut guard, session, datetime_from_ms(now_ms))
-            };
-            if let Some(notices) = notices {
-                parts.deliver(&notices.targets, &session.session_id, &notices.outbound);
-                parts.send(&session.session_id, notices.left_env);
-                for sid in notices.others {
-                    parts.send(&sid, notices.user_left_env.clone());
-                }
-                if let Err(err) =
-                    commit_cluster(transaction, &registry, &parts.pending, parts.bus.as_ref()).await
-                {
-                    tracing::warn!(%err, "sync-play: session-ended write failed");
-                }
-            } else {
-                let _ = transaction.commit().await;
-            }
-        }
+    let (groups, members, now_ms) = match loaded {
+        Ok(rows) => rows,
         Err(err) => {
             let _ = transaction.rollback().await;
-            tracing::warn!(%err, "sync-play: session-ended load failed");
+            return Err(ServiceError::backend(format!(
+                "sync-play session-ended load: {err}"
+            )));
         }
+    };
+    {
+        let mut guard = lock_registry(registry);
+        install_groups(&mut guard, &groups, &members);
+    }
+    parts.pending.lock().expect("sync-play pending").clear();
+    let notices = {
+        let mut guard = lock_registry(registry);
+        leave_locked_with_notices(&mut guard, session, datetime_from_ms(now_ms))
+    };
+    if let Some(notices) = notices {
+        parts.deliver(&notices.targets, &session.session_id, &notices.outbound);
+        parts.send(&session.session_id, notices.left_env);
+        for sid in notices.others {
+            parts.send(&sid, notices.user_left_env.clone());
+        }
+        commit_cluster(
+            transaction,
+            registry,
+            &parts.pending,
+            parts.bus.as_ref(),
+            leases,
+        )
+        .await
+    } else {
+        let _ = transaction.commit().await;
+        Ok(())
     }
 }
 

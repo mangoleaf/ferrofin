@@ -37,8 +37,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
+use sha2::Digest as _;
 use tracing::Instrument as _;
 
+use ferrofin_db::cluster_scan_requests::ScanRequestRecord;
 use ferrofin_db::entities::base_items::{BaseItemEntity, PeopleEntity};
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::{BaseItemKind, CollectionType};
@@ -57,6 +59,7 @@ use ferrofin_traits::persistence::{
 };
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 
+use crate::ha_claims::{CLAIM_TTL_MS, ClaimWorker};
 use crate::library_scan::{LaneRefresh, PriorityLane, ScanCancel, ScanPasses, ScanRun};
 use ferrofin_traits::library::ScanProgressSink;
 
@@ -175,6 +178,10 @@ pub struct FerrofinLibraryManager {
     /// covers the item ([`LibraryManager::queue_item_refresh`]). Set by the
     /// composition root; `None` (unit tests) refuses such a refresh.
     providers: Option<Arc<dyn ferrofin_traits::providers::ProviderManager>>,
+    /// The shared scan queue's worker side, on PostgreSQL: a scan runs only
+    /// in the pod holding its row (HA-06). `None` on SQLite, whose single
+    /// process keeps the local queue alone.
+    claims: Option<Arc<ClaimWorker>>,
     /// The files Live TV is writing right now
     /// ([`FerrofinLibraryManager::with_recording_paths`]); `None` (unit tests)
     /// has none.
@@ -453,6 +460,59 @@ impl ScanRequest {
             && self.passes == other.passes
             && self.priority == other.priority
             && self.aggregate == other.aggregate
+    }
+}
+
+impl ScanRequest {
+    /// The shared scan queue row this request runs as: its coalescing key,
+    /// target kind and target id.
+    ///
+    /// The key names the scope *and* how the run refreshes it, so two pods
+    /// coalesce exactly when running either request would do the same work
+    /// (the local queue's [`ScanQueue::enqueue`] rule) — a "replace all
+    /// metadata" never vanishes behind a default scan of the same library.
+    /// The refresh options are hashed rather than stored: the row's
+    /// `TargetId` is the scope, and the key only has to be equal for equal
+    /// requests.
+    fn claim_row(&self) -> (String, String, Option<String>) {
+        let (kind, target_id) = match &self.scope {
+            ScanTarget::All => ("all", None),
+            ScanTarget::Library(id) => ("library", Some(id.to_string())),
+            ScanTarget::Paths(paths) => ("paths", Some(path_list(paths))),
+            ScanTarget::Changed(paths) => ("changed", Some(path_list(paths))),
+            ScanTarget::Items(paths) => ("items", Some(path_list(paths))),
+            ScanTarget::Artist { id, path, folders } => (
+                "artist",
+                Some(format!(
+                    "{id}:{}",
+                    serde_json::to_string(&(path, folders)).unwrap_or_default()
+                )),
+            ),
+        };
+        let mut digest = sha2::Sha256::new();
+        for value in [
+            format!("{:?}", self.options),
+            format!("{:?}", self.ancestors),
+            format!("{:?}", self.passes),
+            self.aggregate.to_string(),
+        ] {
+            digest.update(value.as_bytes());
+            digest.update([0]);
+        }
+        let fingerprint: String = {
+            let digest = digest.finalize();
+            let mut hex = String::with_capacity(digest.len() * 2);
+            for byte in digest {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+            }
+            hex
+        };
+        let key = format!(
+            "{kind}:{}:{fingerprint}",
+            target_id.as_deref().unwrap_or_default()
+        );
+        (key, kind.to_owned(), target_id)
     }
 }
 
@@ -851,6 +911,11 @@ fn scope_label(scope: &ScanTarget) -> &'static str {
     }
 }
 
+/// A path list as one text key: JSON, so no path can run into the next.
+fn path_list(paths: &[String]) -> String {
+    serde_json::to_string(paths).unwrap_or_default()
+}
+
 /// The queue's worker: it runs the queued scans one at a time, each on a
 /// task of its own, until the queue is empty.
 ///
@@ -865,11 +930,14 @@ struct ScanWorker {
     runner: Arc<dyn ScanRunner>,
     queue: Arc<Mutex<ScanQueue>>,
     progress: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The shared queue's worker side, on PostgreSQL.
+    claims: Option<Arc<ClaimWorker>>,
 }
 
 impl ScanWorker {
     /// Drains the queue, then stands down. Runs inside the `library_scan`
     /// span of the request that started it.
+    #[allow(clippy::too_many_lines)]
     async fn drain(self) {
         let mut release = WorkerRelease {
             queue: Arc::clone(&self.queue),
@@ -882,6 +950,20 @@ impl ScanWorker {
         // `ferrofin_library_scan_in_progress` while the queue drains.
         let _in_progress = crate::scan_metrics::ScanInProgress::enter();
         tracing::info!("library scan started");
+        // A pod that crashed mid-scan left its rows running: they go back to
+        // pending before this drain reads the queue, so any pod may re-run
+        // them (the scan is idempotent). PostgreSQL only.
+        if let Some(claims) = &self.claims {
+            match claims.reset_expired_scans().await {
+                Ok(0) => {}
+                Ok(reset) => {
+                    tracing::info!(reset, "library scan: returned expired scans to the queue");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "library scan: resetting expired scans failed");
+                }
+            }
+        }
         let mut total = crate::library_scan::ScanOutcome::default();
         loop {
             let next = {
@@ -917,6 +999,39 @@ impl ScanWorker {
                 self.progress.send_modify(|n| *n = n.wrapping_add(1));
                 break;
             };
+            // On PostgreSQL a scan runs only in the pod holding its shared
+            // queue row: the same scan on two pods coalesces to one row, one
+            // claims it, and the other leaves it to the owner. SQLite has one
+            // process, so its queue alone is the claim.
+            let mut held = None;
+            if !request.priority
+                && let Some(claims) = &self.claims
+            {
+                match Self::claim(claims, &request, &cancel).await {
+                    Ok(Some(scan)) => held = Some(scan),
+                    Ok(None) => {
+                        tracing::debug!(
+                            trigger = request.trigger.as_str(),
+                            scope = scope_label(&request.scope),
+                            "the same scan is queued or running on another pod; leaving it there"
+                        );
+                        lock_queue(&self.queue).finish_running(&ScanResult::Completed);
+                        self.progress.send_modify(|n| *n = n.wrapping_add(1));
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            "claiming the shared scan row failed; the scan does not run"
+                        );
+                        lock_queue(&self.queue).finish_running(&ScanResult::Failed(format!(
+                            "the scan claim failed: {error}"
+                        )));
+                        self.progress.send_modify(|n| *n = n.wrapping_add(1));
+                        continue;
+                    }
+                }
+            }
             let span = tracing::info_span!(
                 "library_scan_pass",
                 trigger = request.trigger.as_str(),
@@ -944,6 +1059,11 @@ impl ScanWorker {
                 // A scan that ends normally has handed every refresh it
                 // served back; one that panicked has not.
                 queue.fail_serving();
+            }
+            if let Some(mut scan) = held.take()
+                && !scan.finish(&result).await
+            {
+                tracing::warn!("the scan's shared queue row was lost; its outcome was discarded");
             }
             self.progress.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -977,6 +1097,61 @@ impl ScanWorker {
                 "library scan complete"
             );
         }
+    }
+
+    /// Claims `request`'s shared queue row (PostgreSQL), returning the guard
+    /// that heartbeats and finishes it, or `None` when another pod has the
+    /// same work queued or running.
+    ///
+    /// The request is enqueued first, coalescing onto an active row with the
+    /// same key; the row is then claimed by id, so this pod never takes a row
+    /// it is not about to run (`FOR UPDATE SKIP LOCKED` keeps two claimers
+    /// off one row).
+    async fn claim(
+        claims: &Arc<ClaimWorker>,
+        request: &ScanRequest,
+        cancel: &ScanCancel,
+    ) -> Result<Option<HeldScan>, ServiceError> {
+        let (key, kind, target_id) = request.claim_row();
+        claims
+            .enqueue_scan(&key, &kind, target_id.as_deref(), 1, Some("scan"))
+            .await?;
+        let Some(active) = claims.active_scan(&key).await? else {
+            return Ok(None);
+        };
+        if active.status != "pending" {
+            return Ok(None);
+        }
+        let Some(record) = claims.claim_scan_row(active.id, CLAIM_TTL_MS).await? else {
+            return Ok(None);
+        };
+        let worker = Arc::clone(claims);
+        let renewal_record = record.clone();
+        let cancel = cancel.clone();
+        let renewal = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(crate::ha_leases::renew_every(CLAIM_TTL_MS));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match worker.heartbeat_scan(&renewal_record, CLAIM_TTL_MS).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!("the scan's shared queue claim was lost; stopping it");
+                        cancel.cancel();
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "scan queue heartbeat failed");
+                    }
+                }
+            }
+        });
+        Ok(Some(HeldScan {
+            worker: Arc::clone(claims),
+            record,
+            renewal: Some(renewal),
+        }))
     }
 
     /// Starts one scan on a task of its own, under `span`, reporting its
@@ -1072,6 +1247,44 @@ impl ScanWorker {
                 )
             }
             Err(_) => (ScanResult::Stopped, None),
+        }
+    }
+}
+
+/// A scan's shared queue row held while it runs: the fence plus its
+/// heartbeat.
+struct HeldScan {
+    worker: Arc<ClaimWorker>,
+    record: ScanRequestRecord,
+    renewal: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HeldScan {
+    /// Ends the row with the scan's outcome; `false` means the claim was lost
+    /// and the outcome was discarded.
+    async fn finish(&mut self, result: &ScanResult) -> bool {
+        if let Some(renewal) = self.renewal.take() {
+            renewal.abort();
+        }
+        let (status, detail) = match result {
+            ScanResult::Completed => ("completed", None),
+            ScanResult::Stopped => ("cancelled", None),
+            ScanResult::Failed(message) => ("failed", Some(message.as_str())),
+        };
+        match self.worker.finish_scan(&self.record, status, detail).await {
+            Ok(finished) => finished,
+            Err(error) => {
+                tracing::warn!(%error, "ending the shared scan row failed");
+                false
+            }
+        }
+    }
+}
+
+impl Drop for HeldScan {
+    fn drop(&mut self) {
+        if let Some(renewal) = self.renewal.take() {
+            renewal.abort();
         }
     }
 }
@@ -1309,6 +1522,7 @@ impl FerrofinLibraryManager {
             item_data: None,
             item_values_write_chunk: DEFAULT_ITEM_VALUES_WRITE_CHUNK as usize,
             providers: None,
+            claims: None,
             recording_paths: None,
         }
     }
@@ -2118,6 +2332,15 @@ impl FerrofinLibraryManager {
     #[cfg(test)]
     pub(crate) fn with_scan_runner(mut self, runner: Arc<dyn ScanRunner>) -> Self {
         self.scanner = Some(runner);
+        self
+    }
+
+    /// Attaches the shared scan queue's worker side (PostgreSQL): a queued
+    /// scan claims its database row first and runs only in the pod holding it
+    /// (HA-06). SQLite keeps its single-process queue.
+    #[must_use]
+    pub fn with_claim_worker(mut self, claims: Arc<ClaimWorker>) -> Self {
+        self.claims = Some(claims);
         self
     }
 }
@@ -4236,6 +4459,7 @@ impl FerrofinLibraryManager {
             runner,
             queue: Arc::clone(&self.scan_queue),
             progress: Arc::clone(&self.scan_progress),
+            claims: self.claims.clone(),
         };
         let span = tracing::info_span!(parent: None, "library_scan", trigger = trigger.as_str());
         // Source Task.Run captures the culture of the caller that starts the
@@ -6613,6 +6837,62 @@ mod tests {
             image.date_modified,
             ferrofin_model::json::datetime::dotnet_min()
         );
+    }
+
+    /// `HA-06` at the manager: of two pods queuing the same library scan, one
+    /// claims the shared row and walks the library; the other coalesces onto
+    /// it, leaves the walk to the owner and reports its request done.
+    #[allow(clippy::too_many_lines)] // two pods on one database, gated scan
+    #[tokio::test]
+    async fn two_pods_run_one_shared_scan() {
+        use ferrofin_db::test_support::postgres::TestServer;
+
+        let Some(server) = TestServer::from_env() else {
+            return;
+        };
+        let test = server.migrated().await;
+        let db_a = test.open().await;
+        let db_b = test.open().await;
+        let runner_a = GatedRunner::new();
+        let runner_b = GatedRunner::new();
+        let worker = |db: &Database, owner: &str| {
+            Arc::new(crate::ha_claims::ClaimWorker::with_owner(db.clone(), owner))
+        };
+        let mgr_a = manager(&db_a)
+            .with_scan_runner(runner_a.clone())
+            .with_claim_worker(worker(&db_a, "pod-a"));
+        let mgr_b = manager(&db_b)
+            .with_scan_runner(runner_b.clone())
+            .with_claim_worker(worker(&db_b, "pod-b"));
+
+        // Pod A queues the scan and holds it mid-walk.
+        let scan_a = tokio::spawn({
+            let mgr = mgr_a.clone();
+            async move { mgr.run_library_scan(ScanTrigger::Api, None).await }
+        });
+        runner_a.started(1).await;
+
+        // Pod B queues the same scan: it coalesces onto A's running row.
+        let scan_b = tokio::spawn({
+            let mgr = mgr_b.clone();
+            async move { mgr.run_library_scan(ScanTrigger::Api, None).await }
+        });
+        let b = tokio::time::timeout(std::time::Duration::from_secs(10), scan_b)
+            .await
+            .expect("pod B returns without waiting for pod A")
+            .expect("task");
+        assert!(b.expect("scan"), "pod B's request is the shared scan's");
+        assert!(
+            runner_b.runs().is_empty(),
+            "pod B never walks the library: {:?}",
+            runner_b.runs()
+        );
+
+        runner_a.release(GatedRunner::ITEMS);
+        let a = scan_a.await.expect("task").expect("scan");
+        assert!(a);
+        assert_eq!(runner_a.runs().len(), 1, "pod A walked it once");
+        until_idle(&mgr_a).await;
     }
 
     /// Builds a manager backed by real repositories over the given database.

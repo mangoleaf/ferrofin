@@ -33,6 +33,7 @@ use ferrofin_model::tasks::{
     TaskCompletionStatus, TaskInfo, TaskResult, TaskState, TaskTriggerInfo, TaskTriggerInfoType,
 };
 
+use ferrofin_db::Database;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::localization::LocalizationManager;
 use ferrofin_util::ticks::TICKS_PER_SECOND;
@@ -412,6 +413,11 @@ pub struct FerrofinTaskManager {
     /// disposed). Written and read under the `tasks` lock; the queue's drain
     /// also reads it, where `claim` refusing is the guarantee.
     shut_down: Arc<AtomicBool>,
+    /// On PostgreSQL, the shared database whose `FerrofinLeases` row makes one
+    /// run of a task exclusive across pods (HA-05); `None` runs in-process.
+    cluster: Arc<Mutex<Option<Database>>>,
+    /// This process's id, the lease owner.
+    instance: String,
 }
 
 /// Capacity of the [`TaskUpdates`] transitions broadcast; a fixed constant,
@@ -640,6 +646,46 @@ impl FerrofinTaskManager {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Makes each run take the `task:<key>` lease in `db` first (PostgreSQL): a
+    /// trigger that loses the lease on another pod is a no-op (HA-05). Without
+    /// it the registry runs in-process only.
+    #[must_use]
+    pub fn with_cluster(mut self, db: Database) -> Self {
+        self.instance = crate::ha_leases::instance_id();
+        *lock(&self.cluster) = Some(db);
+        self
+    }
+
+    /// Like [`with_cluster`](Self::with_cluster), with an explicit owner id:
+    /// two managers in one process can then act as two pods (tests).
+    #[must_use]
+    pub fn with_cluster_instance(mut self, db: Database, instance: &str) -> Self {
+        instance.clone_into(&mut self.instance);
+        *lock(&self.cluster) = Some(db);
+        self
+    }
+
+    /// The cluster database, when one is configured.
+    fn cluster_db(&self) -> Option<Database> {
+        lock(&self.cluster).clone()
+    }
+
+    /// Puts a claimed task back to idle without recording a result: its run
+    /// lost the cluster lease, so it did nothing.
+    fn abandon(&self, key: &str, run: &TaskProgress) {
+        let mut guard = lock(&self.tasks);
+        let Some(reg) = guard.get_mut(key).filter(|reg| reg.is_live(run)) else {
+            return;
+        };
+        reg.state = TaskState::Idle;
+        reg.run = None;
+        reg.started_at = None;
+        reg.run_max_ticks = None;
+        self.publish_snapshot(&guard);
+        drop(guard);
+        self.drain_busy_queue();
     }
 
     /// Points the registry at its trigger-override store, loading any
@@ -1206,6 +1252,40 @@ impl FerrofinTaskManager {
         let handle = tokio::spawn(ferrofin_util::current_culture::scope(
             ferrofin_util::current_culture::capture(),
             async move {
+                let mut lease = match this.cluster_db() {
+                    None => None,
+                    Some(db) => {
+                        match crate::ha_leases::HeldLease::acquire(
+                            &db,
+                            &format!("task:{key_owned}"),
+                            &this.instance,
+                        )
+                        .await
+                        {
+                            Ok(Some(mut lease)) => {
+                                lease.start_renewal();
+                                Some(lease)
+                            }
+                            Ok(None) => {
+                                tracing::debug!(
+                                    task = %key_owned,
+                                    "another pod holds the task lease; the trigger is a no-op"
+                                );
+                                this.abandon(&key_owned, &progress);
+                                return;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    task = %key_owned,
+                                    %err,
+                                    "task lease failed; the trigger is a no-op"
+                                );
+                                this.abandon(&key_owned, &progress);
+                                return;
+                            }
+                        }
+                    }
+                };
                 let started = std::time::Instant::now();
                 tracing::info!("scheduled task started");
                 let (outcome, panicked_at) = execute_contained(task.as_ref(), &progress).await;
@@ -1222,6 +1302,10 @@ impl FerrofinTaskManager {
                     Err(e) => {
                         tracing::error!(elapsed_ms, outcome = result, error = %e, "scheduled task failed");
                     }
+                }
+                // Released before `finish`, whose drain may start the next run.
+                if let Some(lease) = lease.as_mut() {
+                    lease.release().await;
                 }
                 this.finish(&key_owned, &task, start, &outcome, panicked_at, &progress);
             }
@@ -5313,5 +5397,114 @@ mod tests {
         let due = |now| calendar_trigger_due(&BERLIN, &trigger, now, None, boot, None);
         assert!(!due(utc(2026, 10, 25, 1, 30)));
         assert!(due(utc(2026, 10, 25, 2, 0)));
+    }
+
+    /// `HA-05`: of two pods whose triggers fire together, one wins the
+    /// `task:<key>` lease and runs; the loser is a no-op. When the holder's
+    /// lease is injected as expired, the other pod takes over with a higher
+    /// fence.
+    #[allow(clippy::too_many_lines)] // two pods, lease expiry, takeover
+    #[tokio::test]
+    async fn ha_05_scheduled_task_runs_once_per_cluster_and_fails_over() {
+        use ferrofin_db::cluster_leases;
+        use ferrofin_db::cluster_sessions;
+        use ferrofin_db::sql;
+        use ferrofin_db::test_support::postgres::TestServer;
+
+        let Some(server) = TestServer::from_env() else {
+            return;
+        };
+        let test = server.migrated().await;
+        let db_a = test.open().await;
+        let db_b = test.open().await;
+        let runs = Arc::new(AtomicU32::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let a = FerrofinTaskManager::new().with_cluster_instance(db_a.clone(), "ha-05-a");
+        let b = FerrofinTaskManager::new().with_cluster_instance(db_b.clone(), "ha-05-b");
+        a.register(Arc::new(CountedGatedTask {
+            runs: Arc::clone(&runs),
+            gate: Arc::clone(&gate),
+        }));
+        b.register(Arc::new(CountedGatedTask {
+            runs: Arc::clone(&runs),
+            gate: Arc::clone(&gate),
+        }));
+
+        // Both triggers fire at once.
+        a.queue("counted-gated").expect("queue a");
+        b.queue("counted-gated").expect("queue b");
+        wait_for_runs(&runs, 1).await;
+
+        // Exactly one pod holds a running claim; the other abandoned its own.
+        let state = |m: &FerrofinTaskManager| m.get("counted-gated").map(|info| info.state);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !matches!(
+            (state(&a), state(&b)),
+            (Some(TaskState::Running), Some(TaskState::Idle))
+                | (Some(TaskState::Idle), Some(TaskState::Running))
+        ) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "one pod runs, one idles"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // While the holder is alive, the other pod's retry wins nothing.
+        let (holder, loser) = if state(&a) == Some(TaskState::Running) {
+            (&a, &b)
+        } else {
+            (&b, &a)
+        };
+        let before = runs.load(Ordering::SeqCst);
+        loser.queue("counted-gated").expect("retry");
+        let retry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state(loser) != Some(TaskState::Idle) {
+            assert!(
+                std::time::Instant::now() < retry_deadline,
+                "the refused retry returns to idle"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            before,
+            "a second run was refused"
+        );
+
+        // Owner death: inject the lease's expiry on the database clock, then
+        // the loser takes over.
+        {
+            let mut connection = db_a.writer().acquire().await.expect("writer");
+            let now = cluster_sessions::database_now_ms(&mut connection)
+                .await
+                .expect("clock");
+            sql::query(r#"UPDATE "FerrofinLeases" SET "ExpiresAtMs" = ?1 WHERE "Name" = ?2"#)
+                .bind(now - 1)
+                .bind("task:counted-gated")
+                .execute(&mut connection)
+                .await
+                .expect("expire");
+        }
+        loser.queue("counted-gated").expect("takeover");
+        wait_for_runs(&runs, 2).await;
+
+        // The fence grew, and the old holder cannot renew it any more.
+        let mut connection = db_b.writer().acquire().await.expect("acquire");
+        let lease = cluster_leases::read(&mut connection, "task:counted-gated")
+            .await
+            .expect("read")
+            .expect("the lease");
+        assert!(lease.fencing_token >= 2, "the takeover bumped the fence");
+        drop(connection);
+
+        gate.notify_waiters();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state(&a) != Some(TaskState::Idle) || state(&b) != Some(TaskState::Idle) {
+            assert!(std::time::Instant::now() < deadline, "both runs end");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "exactly two runs");
+        let _ = holder;
     }
 }

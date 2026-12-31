@@ -84,6 +84,11 @@ const BY_HAND: &[(&str, &str, &str)] = &[
         r#"SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE' …"#,
         "each has its foreign keys in a catalog of its own, and only this statement reads them",
     ),
+    (
+        "crates/ferrofin-db/src/cluster_scan_requests.rs",
+        r#"UPDATE "FerrofinScanRequests" SET "Status" = 'running', "ClaimedBy" = ?1 …"#,
+        "PostgreSQL claims with FOR UPDATE SKIP LOCKED, which SQLite cannot run",
+    ),
 ];
 
 /// Texts that start like a statement and that the reader finds no call for, by

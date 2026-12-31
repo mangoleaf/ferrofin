@@ -1255,13 +1255,23 @@ pub async fn build_app_state(
     // built before the monitor, which fills it once it exists, below.
     let self_writes = Arc::new(ferrofin_traits::library::SelfWriteSlot::default());
     let self_writes_guard: Arc<dyn ferrofin_traits::library::SelfWriteGuard> = self_writes.clone();
+    // One claim worker for this pod: the shared scan queue and the Live TV
+    // recording/tuner ownership both claim as this instance id. On SQLite
+    // there is no cluster, so neither is attached.
+    let claim_worker = if db.backend() == ferrofin_db::sql::Backend::Postgres {
+        Some(Arc::new(ferrofin_core::ha_claims::ClaimWorker::new(
+            db.clone(),
+        )))
+    } else {
+        None
+    };
     // Live TV. Built after `users` (EnabledUsers needs the user manager) and
     // kept concrete: the DTO service the channel/programme projections need is
     // built later — it consumes the media-source manager, which consumes this
     // manager — so `set_dto` closes that cycle below once the DTO service
     // exists (the C# equivalent is its `Lazy<ILiveTvManager>`).
-    let live_tv_impl = Arc::new(
-        FerrofinLiveTvManager::new(
+    let live_tv_impl = Arc::new({
+        let manager = FerrofinLiveTvManager::new(
             db.clone(),
             Arc::new(ferrofin_livetv::ReqwestFetcher::new()),
             server_id.clone(),
@@ -1334,8 +1344,18 @@ pub async fn build_app_state(
             options_file: std::path::PathBuf::from(paths.configuration_directory_path())
                 .join("livetv.json"),
             metadata_dir: metadata_root.clone(),
-        }),
-    );
+        });
+        // On PostgreSQL one pod owns a capture and its tuner (HA-07);
+        // SQLite stays single-process.
+        match &claim_worker {
+            Some(worker) => {
+                let ownership: Arc<dyn ferrofin_traits::stubs::RecordingOwnership> =
+                    Arc::clone(worker) as _;
+                manager.with_recording_ownership(ownership)
+            }
+            None => manager,
+        }
+    });
     let live_tv: Arc<dyn ferrofin_traits::stubs::LiveTvManager> = live_tv_impl.clone();
     // What image downloads may reach beyond the public internet (gl-1096):
     // the configuration's allow-list, and the configured tuners' hosts, read
@@ -2067,8 +2087,8 @@ pub async fn build_app_state(
         )
         .with_virtual_paths(virtual_paths.clone()),
     );
-    let library_impl = Arc::new(
-        FerrofinLibraryManager::new(
+    let library_impl = Arc::new({
+        let manager = FerrofinLibraryManager::new(
             Arc::clone(&item_repository),
             Arc::clone(&item_count_service),
             Arc::clone(&item_persistence_service),
@@ -2111,8 +2131,14 @@ pub async fn build_app_state(
         // extracted data first.
         .with_item_data_cleanup(Arc::clone(&item_data_cleanup))
         // How many items' links one transaction of a batched save rewrites.
-        .with_item_values_write_chunk(config.item_values_write_chunk as usize),
-    );
+        .with_item_values_write_chunk(config.item_values_write_chunk as usize);
+        // On PostgreSQL a queued scan claims its shared row before it runs
+        // (HA-06); SQLite keeps its single-process queue.
+        match &claim_worker {
+            Some(worker) => manager.with_claim_worker(Arc::clone(worker)),
+            None => manager,
+        }
+    });
     let library: Arc<dyn ferrofin_traits::library::LibraryManager> = library_impl.clone();
     // Marking a series, season, box set or folder played marks the items
     // under it (`Folder.MarkPlayed`/`BoxSet.MarkPlayed`), listed through here.
@@ -2208,7 +2234,13 @@ pub async fn build_app_state(
     // "Scheduled Tasks" page. Trigger overrides persist across restarts; the
     // full Library/Maintenance task set is registered below once its backing
     // managers exist, and the scheduler starts after registration.
-    let task_manager = FerrofinTaskManager::new();
+    // On PostgreSQL one run of a task is exclusive across pods through its
+    // `task:<key>` lease (HA-05); SQLite stays single-process.
+    let task_manager = if db.backend() == ferrofin_db::sql::Backend::Postgres {
+        FerrofinTaskManager::new().with_cluster(db.clone())
+    } else {
+        FerrofinTaskManager::new()
+    };
     task_manager.set_trigger_store(config.config_dir.join("task_triggers.json"));
     // A task with no override there takes an adopted Jellyfin's saved
     // `{ConfigurationDirectoryPath}/ScheduledTasks/{id}.js` (read only).

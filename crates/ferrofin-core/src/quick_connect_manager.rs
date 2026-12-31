@@ -36,7 +36,8 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ferrofin_common::cryptography::constant_time_eq;
-use ferrofin_db::{Database, cluster, cluster_quick_connect};
+use ferrofin_db::cluster_leases::DEFAULT_TTL_MS;
+use ferrofin_db::{Database, cluster_quick_connect};
 use ferrofin_model::quick_connect::QuickConnectResult;
 use ferrofin_util::address_key::address_key;
 use uuid::Uuid;
@@ -46,6 +47,8 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::AuthorizationInfo;
 use ferrofin_traits::security::QuickConnect;
 use ferrofin_traits::session::{AuthenticationRequest, AuthenticationResultData, SessionManager};
+
+use crate::ha_leases::HeldLease;
 
 use std::sync::Arc;
 
@@ -142,6 +145,8 @@ pub struct FerrofinQuickConnect {
     /// When the server runs PostgreSQL, the shared request rows (HA-04);
     /// `None` keeps the maps as the only truth (SQLite, unit tests).
     cluster: Option<Database>,
+    /// This process's id, the write lease's owner.
+    origin: String,
 }
 
 impl std::fmt::Debug for FerrofinQuickConnect {
@@ -181,6 +186,7 @@ impl FerrofinQuickConnect {
             pending_per_ip: or_default(pending_per_ip, DEFAULT_PENDING_PER_IP),
             pending_total: or_default(pending_total, DEFAULT_PENDING_TOTAL),
             cluster: None,
+            origin: Uuid::new_v4().to_string(),
         }
     }
 
@@ -253,6 +259,21 @@ impl FerrofinQuickConnect {
         self.cluster.as_ref()
     }
 
+    /// Takes the cross-pod `quickconnect` write lease, waiting briefly for a
+    /// peer's operation to finish (the advisory lock's phase-3 stand-in is the
+    /// fenced row lease, section 4.7 of the HA design).
+    async fn acquire_write_lease(&self, db: &Database) -> Result<HeldLease, ServiceError> {
+        HeldLease::acquire_waiting(
+            db,
+            "quickconnect",
+            &self.origin,
+            DEFAULT_TTL_MS,
+            std::time::Duration::from_secs(60),
+        )
+        .await?
+        .ok_or_else(|| ServiceError::busy("the quick connect write lease is held", 1))
+    }
+
     /// The wire DTO of one row.
     fn result_from_record(record: &cluster_quick_connect::RequestRecord) -> QuickConnectResult {
         let created =
@@ -287,11 +308,31 @@ impl FerrofinQuickConnect {
         client: String,
         version: String,
     ) -> Result<QuickConnectResult, ServiceError> {
+        let mut lease = self.acquire_write_lease(db).await?;
+        let outcome = self
+            .try_connect_rows_locked(
+                db, remote_ip, device_id, device, client, version, &mut lease,
+            )
+            .await;
+        lease.release().await;
+        outcome
+    }
+
+    /// [`try_connect_rows`](Self::try_connect_rows) with the `quickconnect`
+    /// write lease held; the token is checked in the writing transaction (I3).
+    #[allow(clippy::too_many_arguments)]
+    async fn try_connect_rows_locked(
+        &self,
+        db: &Database,
+        remote_ip: Option<String>,
+        device_id: String,
+        device: String,
+        client: String,
+        version: String,
+        lease: &mut HeldLease,
+    ) -> Result<QuickConnectResult, ServiceError> {
         let mut transaction = db
             .begin_row_write()
-            .await
-            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
-        cluster::lock_named(&mut transaction, "quickconnect")
             .await
             .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
         cluster_quick_connect::expire(&mut transaction)
@@ -352,6 +393,17 @@ impl FerrofinQuickConnect {
         )
         .await
         .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        if !lease
+            .still_owned(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?
+        {
+            let _ = transaction.rollback().await;
+            return Err(ServiceError::busy(
+                "the quick connect write lease was lost",
+                1,
+            ));
+        }
         transaction
             .commit()
             .await
@@ -406,11 +458,26 @@ impl FerrofinQuickConnect {
         user_id: Uuid,
         code: &str,
     ) -> Result<bool, ServiceError> {
+        let mut lease = self.acquire_write_lease(db).await?;
+        let outcome = self
+            .authorize_request_rows_locked(db, user_id, code, &mut lease)
+            .await;
+        lease.release().await;
+        outcome
+    }
+
+    /// [`authorize_request_rows`](Self::authorize_request_rows) with the
+    /// `quickconnect` write lease held; the token is checked in the writing
+    /// transaction (I3).
+    async fn authorize_request_rows_locked(
+        &self,
+        db: &Database,
+        user_id: Uuid,
+        code: &str,
+        lease: &mut HeldLease,
+    ) -> Result<bool, ServiceError> {
         let mut transaction = db
             .begin_row_write()
-            .await
-            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
-        cluster::lock_named(&mut transaction, "quickconnect")
             .await
             .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
         cluster_quick_connect::expire(&mut transaction)
@@ -429,6 +496,17 @@ impl FerrofinQuickConnect {
             cluster_quick_connect::authorize(&mut transaction, code, &user_id.to_string())
                 .await
                 .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        if !lease
+            .still_owned(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?
+        {
+            let _ = transaction.rollback().await;
+            return Err(ServiceError::busy(
+                "the quick connect write lease was lost",
+                1,
+            ));
+        }
         transaction
             .commit()
             .await

@@ -195,6 +195,8 @@ pub mod external_data_manager;
 pub mod external_identity_repository;
 mod extra_owners_repository;
 pub mod file_system;
+pub mod ha_claims;
+pub mod ha_leases;
 pub mod intro_skipper_repository;
 pub mod item_count_service;
 pub mod item_data;

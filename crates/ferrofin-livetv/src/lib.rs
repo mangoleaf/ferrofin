@@ -32,6 +32,7 @@ pub mod hdhomerun;
 pub mod m3u;
 pub mod manager;
 pub mod mapping;
+mod ownership;
 pub mod projection;
 mod recording_folders;
 pub mod recording_metadata;

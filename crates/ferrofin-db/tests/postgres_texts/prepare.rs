@@ -403,7 +403,15 @@ async fn every_statement_prepares_and_reads_as_its_type() {
         let Ok(postgres) = call.on_postgres(text) else {
             continue;
         };
+        // A by-hand text that only adds a lock clause (`FOR UPDATE SKIP
+        // LOCKED`) prepares as its rendered text too, though the rendered text
+        // lacks the exclusivity the database needs.
+        let lock_clause = call
+            .by_hand
+            .as_deref()
+            .is_some_and(|hand| hand.to_ascii_uppercase().contains("FOR UPDATE SKIP LOCKED"));
         if call.by_hand.is_some()
+            && !lock_clause
             && let Ok(rendered) = call.rendered(text)
             && let Ok(None) = check(&mut connection, &row_types, &call, &rendered).await
         {
