@@ -101,6 +101,9 @@ pub struct HostState {
     /// Who the current guest call acts for, which bounds what it may read and
     /// write ([`HostState::access`]).
     pub caller: crate::access::Caller,
+    /// The access the plugin declared, or that was worked out for one built
+    /// before plugins declared it. Empty during load.
+    pub groups: crate::access::Groups,
     /// The empty WASI context (see the struct docs).
     pub wasi: wasmtime_wasi::WasiCtx,
     /// The resource table WASI's generated bindings require.
@@ -231,7 +234,7 @@ const MAX_GUEST_LOG_MESSAGE_BYTES: usize = 8 * 1024;
 
 /// `message` as the log records it: whole when it fits in
 /// [`MAX_GUEST_LOG_MESSAGE_BYTES`], else its head and how long it was.
-fn guest_log_text(message: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn guest_log_text(message: &str) -> std::borrow::Cow<'_, str> {
     if message.len() <= MAX_GUEST_LOG_MESSAGE_BYTES {
         return std::borrow::Cow::Borrowed(message);
     }

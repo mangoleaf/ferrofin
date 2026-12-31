@@ -13,7 +13,7 @@ use ferrofin_model::media_segments::MediaSegmentType;
 use ferrofin_model::users::UserPolicy;
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::media_segments::MediaSegmentManager;
-use ferrofin_wasm::access::Caller;
+use ferrofin_wasm::access::{Caller, Group};
 use ferrofin_wasm::bindings::HostState;
 use ferrofin_wasm::bindings::host::Host as _;
 use ferrofin_wasm::bindings::types::{self, HttpRequest, ItemQuery, MediaSegment};
@@ -1173,6 +1173,76 @@ enum Needs {
     Nothing,
     Permission,
     Administrator,
+}
+
+/// The host functions that name no item but reach the library.
+const LIBRARY_READS: [(&str, HostCall); 2] = [
+    ("query-items", |host, _, _, item| {
+        let query = ItemQuery {
+            ids: vec![item],
+            ..base_item_query()
+        };
+        host.query_items(query).map(drop)
+    }),
+    ("next-up", |host, _, user, _| {
+        host.next_up(user.to_owned(), 5).map(drop)
+    }),
+];
+
+/// The access group a function of the tables above needs.
+fn group_for(function: &str) -> Group {
+    match function.split(',').next().unwrap() {
+        "query-items" | "next-up" | "media-info" => Group::LibraryBackground,
+        "set-user-data" => Group::WatchStateWrite,
+        "create-collection" | "update-collection" => Group::OwnLists,
+        _ => Group::MediaContent,
+    }
+}
+
+/// A call outside what the plugin declared is refused with the name of the
+/// group it lacks, whoever it acts for, and needs no other group. Reading the
+/// library for the person asking needs none.
+#[rstest::rstest]
+#[case::background(|_: &TwoLibraries| Caller::Background)]
+#[case::administrator(|_: &TwoLibraries| Caller::Administrator)]
+#[case::user(TwoLibraries::as_user)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_needs_its_declared_group_and_no_other(#[case] of: fn(&TwoLibraries) -> Caller) {
+    let server = TwoLibraries::new().await;
+    let caller = of(&server);
+    let wrong = server
+        .acting_for(caller, move |host, ids, user| {
+            let calls = ITEM_CALLS.map(|(name, _, call)| (name, call));
+            let mut wrong = Vec::new();
+            for (name, call) in calls.into_iter().chain(LIBRARY_READS) {
+                let group = group_for(name);
+                let function = name.split(',').next().unwrap();
+                let refusal = format!(
+                    "{function} needs the access group `{}`, which this plugin does not declare",
+                    group.name()
+                );
+                let free = group == Group::LibraryBackground && caller != Caller::Background;
+                let without = if free { Ok(()) } else { Err(refusal) };
+                let others = Group::ALL.into_iter().filter(|other| *other != group);
+                let checks = [(others.collect(), without), ([group].into(), Ok(()))];
+                // A user also needs permissions, which have their own test.
+                let checks_made = if matches!(caller, Caller::User(_)) {
+                    1
+                } else {
+                    2
+                };
+                for (declared, want) in checks.into_iter().take(checks_made) {
+                    host.groups = declared;
+                    let got = call(host, ids, user, ids["Visible"].clone());
+                    if got != want {
+                        wrong.push(format!("{name} with {:?}: {got:?}", host.groups));
+                    }
+                }
+            }
+            wrong
+        })
+        .await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// While a plugin answers a user's request, an item the user may not open

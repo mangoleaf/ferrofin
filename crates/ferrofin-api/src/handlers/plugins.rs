@@ -894,10 +894,12 @@ const PLUGIN_REQUEST_BODY_MAX: usize = 1024 * 1024;
 ///
 /// Reachable WITHOUT authentication (plugin pages load assets via plain
 /// `<script src>` tags, exactly like upstream plugin controllers marked
-/// `[AllowAnonymous]`); the caller's resolved identity is forwarded so the
-/// GUEST gates sensitive paths. The guest runs sandboxed, deadline-bound and
-/// breaker-protected; unknown or disabled plugins 404, and a plugin with no
-/// room for another request answers 503 at once rather than queueing it.
+/// `[AllowAnonymous]`), except where the plugin keeps a page for signed-in
+/// users or administrators: the host answers 401 or 403 there by the caller's
+/// resolved identity, which is forwarded to the guest otherwise. The guest
+/// runs sandboxed, deadline-bound and breaker-protected; unknown or disabled
+/// plugins 404, and a plugin with no room for another request answers 503 at
+/// once rather than queueing it.
 async fn plugin_web_request(
     axum::extract::State(state): axum::extract::State<AppState>,
     method: axum::http::Method,

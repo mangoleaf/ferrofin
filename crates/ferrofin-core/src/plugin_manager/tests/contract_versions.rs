@@ -24,6 +24,7 @@ impl PluginArtifactValidator for TwoVersions {
         Ok(ValidatedArtifact {
             id: PKG_ID,
             declared_egress: Vec::new(),
+            access: Vec::new(),
         })
     }
 }

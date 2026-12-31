@@ -1206,9 +1206,14 @@ async fn a_refused_day_fails_the_station_unless_it_will_never_exist(
     } else {
         let err = programs.expect_err("the station fails");
         assert!(err.to_string().contains(&format!("code {code}")), "{err}");
+        // The day not sent is the one after the start or, west of UTC, the
+        // server's own day before it.
+        let named = [-1, 1].map(|days| start + Duration::days(days));
         assert!(
-            err.to_string()
-                .contains(&start.format("%Y-%m-").to_string())
+            named.iter().any(|day| err
+                .to_string()
+                .contains(&day.format("%Y-%m-%d").to_string())),
+            "{err}"
         );
     }
 }

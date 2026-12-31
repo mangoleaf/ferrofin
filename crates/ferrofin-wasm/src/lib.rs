@@ -25,6 +25,7 @@ pub mod access;
 pub mod bindings;
 pub mod capabilities;
 pub mod contract;
+mod page_access;
 pub mod runtime;
 
 pub use contract::{PLUGIN_ABI, SUPPORTED_ABIS};
@@ -56,6 +57,7 @@ use ferrofin_traits::plugins::{
 use ferrofin_traits::tasks::{ScanCancel, ScheduledTask, TaskProgress};
 
 use crate::bindings::HostState;
+use crate::bindings::types::PageAccess;
 use crate::contract::{Guest, GuestPre, Refused, abi_version, unsupported_reason};
 use crate::runtime::{EPOCH_TICK, InstanceSpec, RuntimeHandle};
 
@@ -375,6 +377,10 @@ pub struct LoadedPlugin {
     /// The plugin's parsed declared-egress policy — the artwork-download
     /// path re-checks it host-side (the guest only names URLs).
     egress: Arc<capabilities::EgressPolicy>,
+    /// The kinds of access the plugin has (see [`access::Group`]).
+    pub access: access::Groups,
+    /// Who may open which of the plugin's own pages.
+    page_rules: page_access::PageRules,
     /// Whether the admin granted this plugin all of the private network (the
     /// grant supersedes declared egress, exactly as in `http-fetch`).
     private_http_allowed: bool,
@@ -399,6 +405,12 @@ pub struct LoadedPlugin {
 const EVENT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl LoadedPlugin {
+    /// Whether the plugin has the access group behind `name`, a host function,
+    /// an export or a forwarded event, or `name` needs none.
+    fn may_use(&self, name: &str) -> bool {
+        access::Group::behind(name).is_none_or(|group| self.access.contains(&group))
+    }
+
     /// Drives `run-task` directly with an empty config snapshot, bypassing
     /// the enabled-flag gate — a test seam for exercising containment paths
     /// (traps, deadlines, the limiter, the breaker) that the fixture exposes
@@ -602,6 +614,7 @@ impl WasmPluginHost {
                 plugin_id = %loaded.descriptor.id,
                 version = loaded.descriptor.version,
                 abi = loaded.abi,
+                access = ?loaded.access,
                 tasks = loaded.tasks.len(),
                 path = %path.display(),
                 "loaded wasm plugin"
@@ -646,6 +659,9 @@ impl WasmPluginHost {
     ) -> Vec<Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>> {
         self.plugins
             .iter()
+            // The library options are the administrator's say over a named
+            // provider; any other is handed every item, which needs its group.
+            .filter(|plugin| plugin.provider_info.is_some() || plugin.may_use("metadata-lookup"))
             .map(|plugin| {
                 Arc::new(WasmMetadataProvider {
                     plugin: Arc::clone(plugin),
@@ -768,7 +784,7 @@ impl WasmPluginHost {
         plugin_manager: &Arc<dyn PluginManager>,
     ) {
         for event_name in FORWARDED_EVENTS {
-            for plugin in &self.plugins {
+            for plugin in self.plugins.iter().filter(|p| p.may_use(event_name)) {
                 let plugin = Arc::clone(plugin);
                 let plugin_manager = Arc::clone(plugin_manager);
                 events.subscribe(
@@ -974,6 +990,8 @@ struct Interrogated {
     scan_targets: Vec<String>,
     provider_info: Option<bindings::types::ProviderDescriptor>,
     declared_egress: Vec<String>,
+    access: access::Groups,
+    page_rules: page_access::PageRules,
 }
 
 /// Calls every identity export of a fresh instance and refuses what it says
@@ -1011,17 +1029,66 @@ fn interrogate(
     serde_json::from_str::<serde_json::Value>(&default_config).map_err(|e| {
         wasmtime::Error::msg(format!("plugin default-config is not valid JSON: {e}"))
     })?;
+    let web_transforms = guest.call_web_transforms(store)?;
+    let scan_targets = guest.call_scan_targets(store)?;
+    let provider_info = guest.call_provider_info(store)?;
+    let mut in_use = Vec::new();
+    if !web_transforms.is_empty() {
+        in_use.push("web-transforms");
+    }
+    if !scan_targets.is_empty() {
+        in_use.push("scan-targets");
+    }
+    let access = if let Some(names) = guest.call_declared_access(store)? {
+        access_declared(&names, &in_use).map_err(wasmtime::Error::msg)?
+    } else {
+        if provider_info.is_none() {
+            in_use.push("metadata-lookup");
+        }
+        access_worked_out(guest.imported_functions(), &in_use)
+    };
+    let page_rules = page_access::PageRules::new(&guest.call_web_access(store)?)
+        .map_err(wasmtime::Error::msg)?;
     Ok(Interrogated {
         id,
         wire,
         default_config,
         tasks: guest.call_tasks(store)?,
         config_pages: guest.call_config_pages(store)?,
-        web_transforms: guest.call_web_transforms(store)?,
-        scan_targets: guest.call_scan_targets(store)?,
-        provider_info: guest.call_provider_info(store)?,
+        web_transforms,
+        scan_targets,
+        provider_info,
         declared_egress: guest.call_declared_egress(store)?,
+        access,
+        page_rules,
     })
+}
+
+/// The access a plugin declares by `names`, refused when an export it has
+/// `in_use` is not covered.
+fn access_declared(names: &[String], in_use: &[&str]) -> Result<access::Groups, String> {
+    let groups = access::declared(names)?;
+    let missing = in_use
+        .iter()
+        .filter_map(|used| access::Group::behind(used).map(|group| (*used, group)))
+        .find(|(_, group)| !groups.contains(group));
+    match missing {
+        Some((used, group)) => Err(access::undeclared(used, group)),
+        None => Ok(groups),
+    }
+}
+
+/// The access of a plugin whose contract had no declaration: whatever lies
+/// behind the host functions it imports, the exports it has `in_use`, and the
+/// events, which every such plugin receives. So nothing it does is refused.
+fn access_worked_out(imports: &[String], in_use: &[&str]) -> access::Groups {
+    imports
+        .iter()
+        .map(String::as_str)
+        .chain(in_use.iter().copied())
+        .chain(FORWARDED_EVENTS)
+        .filter_map(access::Group::behind)
+        .collect()
 }
 
 /// What became of one plugin file.
@@ -1131,6 +1198,23 @@ fn load_one_guarded(
     LoadOutcome::Skipped
 }
 
+/// Tells the administrator which internet hosts a plugin may contact.
+fn log_egress(path: &Path, egress: &capabilities::EgressPolicy, declared: &[String]) {
+    if egress.allow_any {
+        warn!(
+            plugin = %path.display(),
+            "plugin declares UNRESTRICTED public egress (`*`) — it may contact \
+             any internet host; install only if you trust it"
+        );
+    } else if !declared.is_empty() {
+        info!(
+            plugin = %path.display(),
+            hosts = ?declared,
+            "plugin declared public-egress allowlist"
+        );
+    }
+}
+
 /// Compiles, instantiates and interrogates a single component file.
 fn load_one(
     engine: &Engine,
@@ -1163,6 +1247,7 @@ fn load_one(
         state_path: None, // id-derived; set below once the descriptor is read
         // Load-time calls can't fetch at all; the real policy is read below.
         egress: Arc::new(capabilities::EgressPolicy::default()),
+        groups: access::Groups::new(), // likewise
         state_total_cap: settings.state_limit_mb as usize * 1024 * 1024,
         write_content_cap: settings.write_content_mb as usize * 1024 * 1024,
         subtitle_extract_cap: settings.subtitle_extract_mb as usize * 1024 * 1024,
@@ -1179,22 +1264,12 @@ fn load_one(
         scan_targets,
         provider_info,
         declared_egress,
+        access,
+        page_rules,
     } = interrogate(&mut store, &guest, Some(path))?;
     let state_path = path.with_file_name(format!("{id}.state.json"));
     let egress = Arc::new(capabilities::EgressPolicy::parse(&declared_egress));
-    if egress.allow_any {
-        warn!(
-            plugin = %path.display(),
-            "plugin declares UNRESTRICTED public egress (`*`) — it may contact \
-             any internet host; install only if you trust it"
-        );
-    } else if !declared_egress.is_empty() {
-        info!(
-            plugin = %path.display(),
-            hosts = ?declared_egress,
-            "plugin declared public-egress allowlist"
-        );
-    }
+    log_egress(path, &egress, &declared_egress);
 
     let descriptor = PluginDescriptor {
         id,
@@ -1219,6 +1294,7 @@ fn load_one(
         private_http_allowed: settings.allows_private_http(id),
         state_path: Some(state_path.clone()),
         egress: Arc::clone(&egress),
+        groups: access.clone(),
         ..spec
     };
     // The already-made calls used the placeholder identity in HostState; fix
@@ -1229,6 +1305,7 @@ fn load_one(
     store.data_mut().http = Arc::clone(&http);
     store.data_mut().private_http_allowed = spec.private_http_allowed;
     store.data_mut().egress = Arc::clone(&egress);
+    store.data_mut().groups.clone_from(&access);
     let private_http_allowed = spec.private_http_allowed;
 
     let runtime = runtime::spawn(spec, store, guest, settings.event_queue_capacity as usize);
@@ -1245,6 +1322,8 @@ fn load_one(
         artifact: path.to_path_buf(),
         state_path,
         egress,
+        access,
+        page_rules,
         private_http_allowed,
         http,
         runtime,
@@ -1624,6 +1703,7 @@ fn validate_on_this_thread(
         private_http_allowed: false,
         state_path: None, // validation is throwaway — no persistence
         egress: Arc::new(capabilities::EgressPolicy::default()),
+        groups: access::Groups::new(),
         state_total_cap: settings.state_limit_mb as usize * 1024 * 1024,
         write_content_cap: settings.write_content_mb as usize * 1024 * 1024,
         subtitle_extract_cap: settings.subtitle_extract_mb as usize * 1024 * 1024,
@@ -1638,6 +1718,7 @@ fn validate_on_this_thread(
         id,
         declared_egress,
         provider_info,
+        access,
         ..
     } = interrogate(&mut store, &guest, None).map_err(|e| {
         ServiceError::invalid_input(format!("artifact interrogation failed: {e:#}"))
@@ -1658,6 +1739,7 @@ fn validate_on_this_thread(
     Ok(ferrofin_traits::plugins::ValidatedArtifact {
         id,
         declared_egress,
+        access: access.iter().map(|group| group.name().to_owned()).collect(),
     })
 }
 
@@ -2516,6 +2598,16 @@ impl ferrofin_traits::plugins::PluginRequestHandler for WasmRequestDispatcher {
             .is_some_and(|d| d.enabled);
         if !enabled {
             return Ok(None);
+        }
+        // Before a slot is taken and before the guest runs.
+        let required = plugin.page_rules.required(&request.path);
+        if required != PageAccess::Anonymous && !request.is_authenticated {
+            return Err(ServiceError::unauthorized("sign in to open this page"));
+        }
+        if required == PageAccess::Administrator && !request.is_admin {
+            return Err(ServiceError::Forbidden(
+                "this page is for administrators".to_owned(),
+            ));
         }
         let config = self
             .plugin_manager

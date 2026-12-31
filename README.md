@@ -354,7 +354,8 @@ two tiers, and no third:
   short, reviewable list of capabilities Ferrofin explicitly exports: logging, its own
   settings, host-mediated HTTP, library queries, media analysis, the server's events, and
   some changes: metadata and artwork, watched state, lyrics and subtitles, its own media
-  segments and collections. Memory and CPU time are capped per plugin; one that misbehaves is
+  segments and collections. It names the ones that reach your library, people or web client, and
+  is refused the rest. Memory and CPU time are capped per plugin; one that misbehaves is
   interrupted and disabled while the server keeps serving. One artifact runs on every
   platform, and plugins can be written in any language that targets the WASM component model.
 

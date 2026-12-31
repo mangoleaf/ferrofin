@@ -116,6 +116,7 @@ impl PluginArtifactValidator for CancellingValidator {
         Ok(ValidatedArtifact {
             id: PKG_ID,
             declared_egress: Vec::new(),
+            access: Vec::new(),
         })
     }
 }
