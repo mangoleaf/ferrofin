@@ -1357,6 +1357,43 @@ pub async fn download_artwork(url: &str) -> Result<ArtworkDownload, ArtworkDownl
     })
 }
 
+/// Downloads an image `url` a plugin offers, as the plugin may reach it
+/// ([`DynamicMetadataProvider::download_image`]).
+///
+/// [`DynamicMetadataProvider::download_image`]: ferrofin_traits::providers::DynamicMetadataProvider::download_image
+///
+/// # Errors
+/// [`Skip`](ArtworkDownloadFailure::Skip) for an address that gives no image,
+/// [`Stop`](ArtworkDownloadFailure::Stop) for any other failure.
+pub async fn download_plugin_artwork(
+    provider: &dyn ferrofin_traits::providers::DynamicMetadataProvider,
+    url: &str,
+) -> Result<ArtworkDownload, ArtworkDownloadFailure> {
+    let bytes = match provider.download_image(url).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(ArtworkDownloadFailure::Skip),
+        // The provider has logged why.
+        Err(_) => {
+            crate::rate_limit::note_request_failure();
+            return Err(ArtworkDownloadFailure::Stop);
+        }
+    };
+    // An undecodable file would fill the item's slot for good.
+    let Some(ext) = sniff_image_ext(&bytes) else {
+        tracing::debug!(
+            provider = provider.name(),
+            item_id = crate::rate_limit::request_item(),
+            "plugin artwork is not a recognized image format; skipping"
+        );
+        return Err(ArtworkDownloadFailure::Skip);
+    };
+    Ok(ArtworkDownload {
+        content_type: mime_types::get_mime_type(&format!("image.{ext}")).to_owned(),
+        content_length: u64::try_from(bytes.len()).ok(),
+        bytes,
+    })
+}
+
 /// What automatic acquisition does about a failed candidate. One over the
 /// limit is like a missing one: the same provider's next candidate may fit,
 /// and a failure would keep the item from being marked as refreshed, for a

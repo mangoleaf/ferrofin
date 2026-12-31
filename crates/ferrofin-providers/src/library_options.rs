@@ -1065,32 +1065,86 @@ const DYNAMIC_IMAGE_PROVIDERS: &[&str] = &[
     fetcher_names::EPUB,
 ];
 
-/// [`supported_image_types`] of a type's ordered `fetchers`: the remote ones
-/// first, then the extractors, as `GetPluginSummary` reads them.
+/// A plugin as a named metadata provider, and an image provider when it
+/// declares image types.
+#[derive(Debug, Clone, Default)]
+pub struct PluginFetcher {
+    /// The name the lists show and the library options save.
+    pub name: String,
+    /// The item kinds it serves (`Movie`, `Series`, …).
+    pub kinds: Vec<String>,
+    /// The image types it can supply for those kinds.
+    pub image_types: Vec<ImageType>,
+}
+
+impl PluginFetcher {
+    /// Whether it serves items of `kind`.
+    #[must_use]
+    pub fn serves(&self, kind: &str) -> bool {
+        self.kinds.iter().any(|k| k == kind)
+    }
+}
+
+/// The image types a type's ordered `fetchers` can supply between them
+/// ([`supported_image_types`]): the remote ones' first, a plugin's among
+/// them, then the extractors', as `GetPluginSummary` reads them.
 fn fetched_image_types(
     provs: &[Provider],
+    plugins: &[PluginFetcher],
     fetchers: &[LibraryOptionInfoDto],
     type_name: &str,
 ) -> Vec<ImageType> {
-    let mut rows: Vec<&Provider> = fetchers
-        .iter()
-        .filter_map(|fetcher| {
-            // OMDb has two rows: take the one that supplies this type's images.
-            provs.iter().find(|p| {
-                Some(p.name) == fetcher.name.as_deref()
-                    && p.caps.contains(&Cap::ImageFetcher)
-                    && p.applies_to(type_name)
-            })
-        })
-        .collect();
-    rows.sort_by_key(|p| DYNAMIC_IMAGE_PROVIDERS.contains(&p.name));
-    supported_image_types(rows, type_name)
+    let mut names: Vec<&str> = fetchers.iter().filter_map(|f| f.name.as_deref()).collect();
+    names.sort_by_key(|name| DYNAMIC_IMAGE_PROVIDERS.contains(name));
+    let mut types = Vec::new();
+    for name in names {
+        // A plugin cannot take a built-in provider's name.
+        let supplied = match plugins.iter().find(|plugin| plugin.name == name) {
+            Some(plugin) => plugin.image_types.clone(),
+            None => supported_image_types(provs.iter().filter(|p| p.name == name), type_name),
+        };
+        for image_type in supplied {
+            if !types.contains(&image_type) {
+                types.push(image_type);
+            }
+        }
+    }
+    types
+}
+
+/// A type's metadata fetchers in the order [`library_options_info`] gives them:
+/// `order`, then each provider's own, then the `plugins` before the `built_in`.
+fn ordered_metadata_fetchers(
+    plugins: Vec<LibraryOptionInfoDto>,
+    built_in: Vec<LibraryOptionInfoDto>,
+    order: &[String],
+    type_name: &str,
+) -> Vec<LibraryOptionInfoDto> {
+    let count = plugins.len();
+    // Stable, so the plugins keep their load order among themselves.
+    let mut keyed: Vec<(usize, LibraryOptionInfoDto)> =
+        plugins.into_iter().chain(built_in).enumerate().collect();
+    keyed.sort_by_key(|(position, info)| {
+        let name = info.name.as_deref().unwrap_or_default();
+        let (default_order, registration) = if *position < count {
+            (DEFAULT_ORDER, *position)
+        } else {
+            let registered = BUILT_IN_METADATA_FETCHERS
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name))
+                .unwrap_or(BUILT_IN_METADATA_FETCHERS.len());
+            (default_metadata_order(name, type_name), count + registered)
+        };
+        (configured_order(order, name), default_order, registration)
+    });
+    keyed.into_iter().map(|(_, info)| info).collect()
 }
 
 /// Assembles the [`LibraryOptionsResultDto`] for a library whose representative
 /// item types are `item_types`. `dynamic_fetchers` are runtime-registered
-/// named metadata providers (WASM plugins) as (name, supported kinds) —
-/// they appear in the fetcher lists exactly like compiled providers.
+/// named metadata providers (WASM plugins) — they appear in the fetcher lists
+/// exactly like compiled providers, and among the image fetchers when they
+/// declare image types.
 ///
 /// Each type's `MetadataFetchers` come in the order a library that saved no
 /// order runs them (`GetPluginSummary` → `AddMetadataPlugins` →
@@ -1109,7 +1163,7 @@ fn fetched_image_types(
 pub fn library_options_info(
     item_types: &[String],
     is_new_library: bool,
-    dynamic_fetchers: &[(String, Vec<String>)],
+    dynamic_fetchers: &[PluginFetcher],
     global: &[ferrofin_model::configuration::MetadataOptions],
 ) -> LibraryOptionsResultDto {
     let defaults = Defaults {
@@ -1161,47 +1215,25 @@ pub fn library_options_info(
                     .map(|p| p.info_for(cap, type_name, defaults))
                     .collect()
             };
-            let mut metadata_fetchers: Vec<LibraryOptionInfoDto> = dynamic_fetchers
-                .iter()
-                .filter(|(_, kinds)| kinds.iter().any(|k| k == type_name))
-                .map(|(name, _)| dynamic_info(name, Cap::MetadataFetcher, type_name))
-                .collect();
-            let plugins = metadata_fetchers.len();
-            metadata_fetchers.extend(per_type(Cap::MetadataFetcher));
-            let order = global_metadata_options(global, type_name)
-                .map_or(&[][..], |g| g.metadata_fetcher_order.as_slice());
-            // Stable, so the plugins keep their load order among themselves.
-            let mut keyed: Vec<(usize, LibraryOptionInfoDto)> =
-                metadata_fetchers.into_iter().enumerate().collect();
-            keyed.sort_by_key(|(position, info)| {
-                let name = info.name.as_deref().unwrap_or_default();
-                let registration = if *position < plugins {
-                    *position
-                } else {
-                    plugins
-                        + BUILT_IN_METADATA_FETCHERS
-                            .iter()
-                            .position(|n| n.eq_ignore_ascii_case(name))
-                            .unwrap_or(BUILT_IN_METADATA_FETCHERS.len())
-                };
-                let default_order = if *position < plugins {
-                    DEFAULT_ORDER
-                } else {
-                    default_metadata_order(name, type_name)
-                };
-                (configured_order(order, name), default_order, registration)
-            });
-            let metadata_fetchers: Vec<LibraryOptionInfoDto> =
-                keyed.into_iter().map(|(_, info)| info).collect();
+            let global = global_metadata_options(global, type_name);
+            let metadata_fetchers = ordered_metadata_fetchers(
+                dynamic_fetchers
+                    .iter()
+                    .filter(|plugin| plugin.serves(type_name))
+                    .map(|plugin| dynamic_info(&plugin.name, Cap::MetadataFetcher, type_name))
+                    .collect(),
+                per_type(Cap::MetadataFetcher),
+                global.map_or(&[][..], |g| g.metadata_fetcher_order.as_slice()),
+                type_name,
+            );
             let image_fetchers = ordered_image_fetchers(
                 dynamic_fetchers
                     .iter()
-                    .filter(|(_, kinds)| kinds.iter().any(|k| k == type_name))
-                    .map(|(name, _)| dynamic_info(name, Cap::ImageFetcher, type_name))
+                    .filter(|plugin| plugin.serves(type_name) && !plugin.image_types.is_empty())
+                    .map(|plugin| dynamic_info(&plugin.name, Cap::ImageFetcher, type_name))
                     .collect(),
                 per_type(Cap::ImageFetcher),
-                global_metadata_options(global, type_name)
-                    .map_or(&[][..], |g| g.image_fetcher_order.as_slice()),
+                global.map_or(&[][..], |g| g.image_fetcher_order.as_slice()),
                 type_name,
             );
             let similar_item_providers = ordered_similar_item_providers(
@@ -1211,7 +1243,12 @@ pub fn library_options_info(
             LibraryTypeOptionsDto {
                 type_: Some(type_name.clone()),
                 metadata_fetchers,
-                supported_image_types: fetched_image_types(&provs, &image_fetchers, type_name),
+                supported_image_types: fetched_image_types(
+                    &provs,
+                    dynamic_fetchers,
+                    &image_fetchers,
+                    type_name,
+                ),
                 image_fetchers,
                 similar_item_providers,
                 default_image_options: ferrofin_model::configuration::default_image_options(
@@ -1640,15 +1677,7 @@ mod tests {
             .iter()
             .map(|k| (*k).to_owned())
             .collect();
-        let plugin = (
-            "PluginDb".to_owned(),
-            vec![
-                "Movie".to_owned(),
-                "Series".to_owned(),
-                "Season".to_owned(),
-                "MusicAlbum".to_owned(),
-            ],
-        );
+        let plugin = plugin_db(&["Movie", "Series", "Season", "MusicAlbum"]);
         let builtin = library_options_info(&kinds, true, &[], &[]);
         assert_eq!(names(&builtin, "Movie"), [TMDB, OMDB]);
         assert_eq!(names(&builtin, "Series"), [TMDB, OMDB, TVDB]);
@@ -1704,10 +1733,7 @@ mod tests {
             .iter()
             .map(|k| (*k).to_owned())
             .collect();
-        let plugin = (
-            "PluginDb".to_owned(),
-            vec!["Series".to_owned(), "Season".to_owned()],
-        );
+        let plugin = plugin_db(&["Series", "Season"]);
         let ticked = |info: &ferrofin_model::configuration::LibraryOptionsResultDto,
                       kind: &str,
                       images: bool| {
@@ -1749,6 +1775,53 @@ mod tests {
             assert!(ticked(&existing, kind, false), "{kind} metadata, existing");
             assert!(ticked(&existing, kind, true), "{kind} images, existing");
         }
+    }
+
+    /// The plugin `PluginDb`, which supplies posters and logos of `kinds`.
+    fn plugin_db(kinds: &[&str]) -> super::PluginFetcher {
+        super::PluginFetcher {
+            name: "PluginDb".to_owned(),
+            kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
+            image_types: vec![ImageType::Primary, ImageType::Logo],
+        }
+    }
+
+    /// A plugin is an image fetcher only when it declares image types, and the
+    /// library can then be set up for each of them: `GetPluginSummary` lists
+    /// the providers' `GetSupportedImages` in their order, the extractors'
+    /// last.
+    #[test]
+    fn a_plugin_that_declares_image_types_is_an_image_fetcher() {
+        let info = |image_types: &[ImageType]| {
+            let plugin = super::PluginFetcher {
+                image_types: image_types.to_vec(),
+                ..plugin_db(&["MusicVideo"])
+            };
+            let mut info = library_options_info(&["MusicVideo".to_owned()], false, &[plugin], &[]);
+            info.type_options.remove(0)
+        };
+        let listed = |fetchers: &[super::LibraryOptionInfoDto]| {
+            fetchers
+                .iter()
+                .any(|fetcher| fetcher.name.as_deref() == Some("PluginDb"))
+        };
+        let without = info(&[]);
+        assert!(listed(&without.metadata_fetchers));
+        assert!(!listed(&without.image_fetchers));
+
+        let with = info(&[ImageType::Menu, ImageType::Primary]);
+        assert!(listed(&with.image_fetchers));
+        let added: Vec<_> = with
+            .supported_image_types
+            .iter()
+            .filter(|kind| !without.supported_image_types.contains(kind))
+            .collect();
+        assert_eq!(added, [&ImageType::Menu]);
+        assert_eq!(
+            with.supported_image_types.len(),
+            without.supported_image_types.len() + 1,
+            "each type once"
+        );
     }
 
     /// `GetLibraryOptionsInfo` takes the savers and the readers from the plugin
@@ -2166,7 +2239,7 @@ mod tests {
             disabled_metadata_savers: vec!["Nfo".to_owned()],
             ..MetadataOptions::default()
         }];
-        let plugin = ("PluginDb".to_owned(), vec!["Movie".to_owned()]);
+        let plugin = plugin_db(&["Movie"]);
         let ticked = |info: &ferrofin_model::configuration::LibraryOptionsResultDto,
                       images: bool,
                       name: &str| {
@@ -2525,7 +2598,10 @@ mod tests {
     #[case("MusicAlbum", &["FanArt", "TheAudioDB", "ArtworkPlugin"])]
     #[case("Video", &["ArtworkPlugin", "Embedded Image Extractor", "Screen Grabber"])]
     fn image_fetchers_come_in_the_provider_order(#[case] kind: &str, #[case] expected: &[&str]) {
-        let plugins = [("ArtworkPlugin".to_owned(), vec![kind.to_owned()])];
+        let plugins = [super::PluginFetcher {
+            name: "ArtworkPlugin".to_owned(),
+            ..plugin_db(&[kind])
+        }];
         let dto = library_options_info(&[kind.to_owned()], true, &plugins, &[]);
         let fetchers = &dto.type_options[0].image_fetchers;
         let names: Vec<&str> = fetchers

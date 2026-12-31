@@ -302,8 +302,8 @@ pub enum Command {
     },
     /// Ask the guest for remote-artwork candidates for one item.
     RemoteImages {
-        /// The item, as the shared summary projection.
-        item: crate::bindings::types::ItemSummary,
+        /// The item, and what helps find its artwork.
+        request: crate::bindings::types::MetadataRequest,
         /// Fresh configuration JSON to snapshot before the call.
         config: String,
         /// Receives the guest's candidates (or the host/trap error text).
@@ -667,12 +667,12 @@ impl RuntimeHandle {
     /// runtime thread being gone.
     pub async fn remote_images(
         &self,
-        item: crate::bindings::types::ItemSummary,
+        request: crate::bindings::types::MetadataRequest,
         config: String,
     ) -> Result<Vec<crate::bindings::types::ImageCandidate>, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let command = Command::RemoteImages {
-            item,
+            request,
             config,
             reply,
         };
@@ -877,13 +877,13 @@ fn run_loop(
                 slot,
             } => dispatch_request(spec, store, instance, request, config, reply, slot),
             Command::RemoteImages {
-                item,
+                request,
                 config,
                 reply,
             } => {
                 store.data_mut().config_json = config;
                 spec.arm_deadline(store);
-                match instance.call_remote_images(store, item) {
+                match instance.call_remote_images(store, request) {
                     Ok(outcome) => {
                         let _ = reply.send(outcome);
                         false

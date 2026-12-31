@@ -943,14 +943,6 @@ const EMBEDDED_IMAGE_STREAM_TYPE: i32 = 3;
 /// The image file extensions the art-dir helpers recognize.
 const ART_FILE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 
-/// Magic-byte sniff for the artwork formats plugins may return, returning the
-/// file extension to store the bytes under (one of [`ART_FILE_EXTENSIONS`]),
-/// or `None` for anything that is not a recognized image — enough to keep an
-/// arbitrary blob from persisting as a permanent zero-dimension image.
-fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
-    ferrofin_providers::sniff_image_ext(bytes)
-}
-
 /// Finds an existing art file `stem.<ext>` in `dir` for any recognized image
 /// extension, preferring the canonical `.jpg` first.
 /// The image types `EmbeddedImageProvider.GetSupportedImages` offers for a
@@ -15336,7 +15328,8 @@ impl LibraryScanner {
             );
             self.append_art_dir_images(entity, &mut images);
             if remote {
-                let dynamic = self.apply_dynamic_images(entity, &mut images, policy);
+                let lookup = self.plugin_image_lookup(entity, policy, art_cache);
+                let dynamic = self.apply_dynamic_images(entity, lookup, &mut images, policy);
                 cut_short |= cancel.unless_cancelled(dynamic).await.is_none();
             } else {
                 self.keep_stored_images(&mut images, stored);
@@ -15709,7 +15702,11 @@ impl LibraryScanner {
                 ..policy
             };
             match source {
-                Step::Plugin => self.apply_dynamic_images(entity, images, selected).await,
+                Step::Plugin => {
+                    let lookup = self.plugin_image_lookup(entity, policy, cache);
+                    self.apply_dynamic_images(entity, lookup, images, selected)
+                        .await;
+                }
                 Step::Remote => {
                     let types =
                         ferrofin_providers::library_options::image_types_for_fetcher(short, name);
@@ -15717,15 +15714,9 @@ impl LibraryScanner {
                         policy.options,
                         short,
                     );
+                    let held = |kind| images.iter().filter(|i| i.image_type == kind).count();
                     if types.is_empty()
-                        || (fetch != ImageFetch::All
-                            && !types.iter().any(|kind| {
-                                images
-                                    .iter()
-                                    .filter(|image| image.image_type == *kind)
-                                    .count()
-                                    < preferences.limit(*kind)
-                            }))
+                        || (fetch != ImageFetch::All && !preferences.has_room(types, held))
                     {
                         continue;
                     }
@@ -15981,79 +15972,108 @@ impl LibraryScanner {
         }
     }
 
-    /// Dynamic (Tier-1b WASM plugin) artwork pass: for the Primary/Backdrop
-    /// slots the built-in chain left empty, ask each dynamic provider for
-    /// image BYTES (the plugin host downloads candidates through the
-    /// plugin's declared egress — the scanner never sees a URL) and write
-    /// them exactly like the built-in downloads (the item's own folder, under
-    /// [`art_stem`]). First provider to fill a slot wins; art already on
-    /// disk (an earlier scan or a user upload) always wins. Best-effort per
-    /// provider — one bad plugin never fails a scan.
-    // One straight pass over the providers.
-    #[allow(clippy::too_many_lines)]
+    /// The language and country the artwork of `entity` is asked for in: what
+    /// its metadata pass resolved, or resolved now.
+    async fn artwork_locale(
+        &self,
+        entity: &BaseItemEntity,
+        policy: FetcherPolicy<'_>,
+        cache: &mut ArtworkCache,
+    ) -> (String, String) {
+        if let Some(locale) = cache.resolved_locales.get(&entity.id) {
+            return locale.clone();
+        }
+        let lookup = ResolverGuesses {
+            own_language: own_language(entity.preferred_metadata_language.as_deref()),
+            own_country: own_language(entity.preferred_metadata_country_code.as_deref()),
+            ..Default::default()
+        };
+        self.resolve_metadata_locale(entity, &lookup, policy, cache)
+            .await
+    }
+
+    /// What a plugin's image source is asked by for `entity`: what its
+    /// metadata source is told of the item. `None` for a row whose id is not a
+    /// UUID, which is never offered to a plugin.
+    async fn plugin_image_lookup(
+        &self,
+        entity: &BaseItemEntity,
+        policy: FetcherPolicy<'_>,
+        cache: &mut ArtworkCache,
+    ) -> Option<ferrofin_traits::providers::DynamicMetadataLookup> {
+        let item_id = Uuid::parse_str(&entity.id).ok()?;
+        let (language, country) = self.artwork_locale(entity, policy, cache).await;
+        let number = |n: Option<i64>| n.and_then(|n| i32::try_from(n).ok());
+        let ids = |id: &str| cache.item_provider_ids.get(id).cloned().unwrap_or_default();
+        let kind = short_type(entity);
+        let series = entity
+            .series_id
+            .as_deref()
+            .filter(|_| matches!(kind, "Season" | "Episode"));
+        Some(ferrofin_traits::providers::DynamicMetadataLookup {
+            item_id,
+            kind: kind.to_owned(),
+            name: entity.name.clone().unwrap_or_default(),
+            production_year: number(entity.production_year),
+            index_number: number(entity.index_number),
+            index_number_end: index_number_end(entity),
+            parent_index_number: number(entity.parent_index_number),
+            path: entity.path.clone(),
+            provider_ids: ids(&entity.id),
+            series_provider_ids: series.map_or_default(ids),
+            language,
+            country,
+        })
+    }
+
+    /// Plugin (Tier-1b WASM) artwork pass: each image source the library
+    /// enables, in its order, offers images for the types it can supply and
+    /// the item still has room for, and [`artwork::acquire_images`] picks and
+    /// saves them by the rules of the built-in providers'. `lookup`, what they
+    /// are asked by, is awaited only when one is. Best-effort per provider: one
+    /// bad plugin never fails a scan.
     async fn apply_dynamic_images(
         &self,
         entity: &BaseItemEntity,
+        lookup: impl Future<Output = Option<ferrofin_traits::providers::DynamicMetadataLookup>> + Send,
         images: &mut Vec<ItemImageInfo>,
         policy: FetcherPolicy<'_>,
     ) {
-        if self.dynamic_providers.is_empty() {
-            return;
-        }
         let Some(meta_root) = &self.metadata_dir else {
             return;
         };
-        let item_dir = own_art_dir_of(&meta_root.resolve(), entity);
-        let kind = entity.type_.rsplit('.').next().unwrap_or(&entity.type_);
+        let kind = short_type(entity);
         let preferences =
             ferrofin_providers::image_policy::ImageAcquisitionPolicy::new(policy.options, kind);
-        let mut wanted: Vec<ImageType> = [ImageType::Primary, ImageType::Backdrop]
-            .into_iter()
-            .filter(|kind| preferences.limit(*kind) > 0)
-            .filter(|kind| !images.iter().any(|i| i.image_type == *kind))
-            .filter(|kind| {
-                policy.replace_images
-                    || existing_art_file(&item_dir, &art_stem(entity, *kind)).is_none()
+        let has_room = |provider: &dyn ferrofin_traits::providers::DynamicMetadataProvider,
+                        images: &[ItemImageInfo]| {
+            preferences.has_room(provider.image_types(kind), |kind| {
+                images.iter().filter(|i| i.image_type == kind).count()
             })
-            .collect();
-        if wanted.is_empty() {
-            return;
-        }
-        // Same rule as the metadata pass: an unparseable row id never
-        // reaches a guest.
-        let Ok(item_id) = Uuid::parse_str(&entity.id) else {
-            return;
         };
-        let lookup = ferrofin_traits::providers::DynamicMetadataLookup {
-            item_id,
-            kind: entity
-                .type_
-                .rsplit('.')
-                .next()
-                .unwrap_or(&entity.type_)
-                .to_owned(),
-            name: entity.name.clone().unwrap_or_default(),
-            production_year: entity.production_year.and_then(|y| i32::try_from(y).ok()),
-            path: entity.path.clone(),
-            ..Default::default()
-        };
-        // Artwork is a NAMED-provider surface (the plan scopes it to plugins
-        // that declared provider-info — everything else always returns `[]`,
-        // so asking would be a wasted guest round-trip per item per scan),
-        // under the same admin control as the metadata pass: the library's
-        // image-fetcher checkboxes/order.
         let mut sources: Vec<_> = self
             .dynamic_providers
             .iter()
-            .filter(|p| p.library_gated() && policy.image_enabled(&lookup.kind, p.name()))
+            .filter(|p| {
+                p.library_gated()
+                    && policy.image_enabled(kind, p.name())
+                    && has_room(p.as_ref(), images)
+            })
             .collect();
-        sources.sort_by_key(|p| policy.image_order(&lookup.kind, p.name()));
+        if sources.is_empty() {
+            return;
+        }
+        let Some(lookup) = lookup.await else {
+            return;
+        };
+        sources.sort_by_key(|p| policy.image_order(kind, p.name()));
         for provider in sources {
-            if wanted.is_empty() {
-                return;
+            // The one before may have filled what this one supplies.
+            if !has_room(provider.as_ref(), images) {
+                continue;
             }
-            let contributed = match provider.images(&lookup, &wanted).await {
-                Ok(contributed) => contributed,
+            let candidates = match provider.images(&lookup).await {
+                Ok(candidates) => candidates,
                 Err(err) => {
                     ferrofin_providers::rate_limit::note_request_failure();
                     tracing::warn!(
@@ -16065,54 +16085,28 @@ impl LibraryScanner {
                     continue;
                 }
             };
-            for (kind, bytes) in contributed {
-                if !wanted.contains(&kind) {
-                    continue;
-                }
-                // Sniff before persisting: an undecodable blob would land as
-                // a permanent 0×0 "image" (art on disk always wins, so the
-                // slot never recovers). Store under the sniffed format's
-                // extension — a PNG as `.png`, not a mislabeled `.jpg`; the
-                // art-dir readers accept every ART_FILE_EXTENSIONS entry.
-                let Some(ext) = sniff_image_ext(&bytes) else {
-                    tracing::warn!(
-                        provider = provider.name(),
-                        item_id = %entity.id,
-                        kind = ?kind,
-                        "plugin artwork bytes are not a recognized image format; skipping"
-                    );
-                    continue;
-                };
-                let _held = match claim(policy.uploads, kind, &[], 1).await {
-                    Ok(held) => held,
-                    Err(uploaded) => {
-                        images.extend(uploaded);
-                        wanted.retain(|k| *k != kind);
-                        continue;
-                    }
-                };
-                let stem = art_stem(entity, kind);
-                let previous = existing_art_file(&item_dir, &stem);
-                let dest = item_dir.join(format!("{stem}.{ext}"));
-                if let Err(err) =
-                    off_runtime(|| ferrofin_util::file_helper::atomic_write_media(&dest, &bytes))
-                {
-                    tracing::warn!(%err, item_id = %entity.id, "failed to write plugin artwork");
-                    continue;
-                }
-                if let Some(previous) = previous.filter(|path| *path != dest) {
-                    let _ = std::fs::remove_file(previous);
-                }
-                images.push(ItemImageInfo {
-                    path: dest.to_string_lossy().into_owned(),
-                    image_type: kind,
-                    date_modified: file_date_modified(&dest),
-                    width: 0,
-                    height: 0,
-                    blur_hash: None,
-                });
-                wanted.retain(|k| *k != kind);
-            }
+            let candidates = candidates
+                .into_iter()
+                .filter_map(|image| {
+                    Some(RemoteImage {
+                        image_type: image.type_,
+                        url: image.url?,
+                        width: image.width,
+                        language: image.language,
+                    })
+                })
+                .collect();
+            let acquired = artwork::acquire_images(
+                artwork::Source::Plugin(provider.as_ref()),
+                &own_art_dir_of(&meta_root.resolve(), entity),
+                candidates,
+                preferences,
+                images,
+                policy.replace_images,
+                policy.uploads,
+            )
+            .await;
+            images.extend(acquired);
         }
     }
 
@@ -16637,17 +16631,7 @@ impl LibraryScanner {
         let (Some(tmdb), Some(meta_root)) = (&self.tmdb, &self.metadata_dir) else {
             return Vec::new();
         };
-        let locale = if let Some(locale) = cache.resolved_locales.get(&entity.id) {
-            locale.clone()
-        } else {
-            let lookup = ResolverGuesses {
-                own_language: own_language(entity.preferred_metadata_language.as_deref()),
-                own_country: own_language(entity.preferred_metadata_country_code.as_deref()),
-                ..Default::default()
-            };
-            self.resolve_metadata_locale(entity, &lookup, policy, cache)
-                .await
-        };
+        let locale = self.artwork_locale(entity, policy, cache).await;
         let policy = FetcherPolicy {
             effective_locale: Some(&locale),
             ..policy
@@ -16708,7 +16692,7 @@ impl LibraryScanner {
                 sources.push((fetcher_names::OMDB, images));
                 let images = ordered_remote_images(sources, policy, short);
                 artwork::acquire_images(
-                    tmdb,
+                    artwork::Source::BuiltIn(tmdb),
                     &item_dir,
                     images,
                     ferrofin_providers::image_policy::ImageAcquisitionPolicy::new(
@@ -16778,7 +16762,7 @@ impl LibraryScanner {
                 }
                 let images = ordered_remote_images(sources, policy, short);
                 artwork::acquire_images(
-                    tmdb,
+                    artwork::Source::BuiltIn(tmdb),
                     &item_dir,
                     images,
                     ferrofin_providers::image_policy::ImageAcquisitionPolicy::new(
@@ -17153,7 +17137,7 @@ impl LibraryScanner {
             short,
         );
         artwork::acquire_images(
-            tmdb,
+            artwork::Source::BuiltIn(tmdb),
             item_dir,
             images,
             preferences,
@@ -17220,7 +17204,7 @@ impl LibraryScanner {
             short,
         );
         artwork::acquire_images(
-            tmdb,
+            artwork::Source::BuiltIn(tmdb),
             item_dir,
             images,
             preferences,
@@ -40907,8 +40891,9 @@ mod tests {
         (scanner, cache)
     }
 
-    /// Named image provider with distinct bytes for order assertions.
-    struct OrderingArtwork;
+    /// Named image provider with distinct bytes for order assertions, whose
+    /// poster is this wide.
+    struct OrderingArtwork(Option<i32>);
     #[async_trait::async_trait]
     impl ferrofin_traits::providers::DynamicMetadataProvider for OrderingArtwork {
         fn name(&self) -> &'static str {
@@ -40926,20 +40911,28 @@ mod tests {
         > {
             Ok(None)
         }
+        fn image_types(&self, _: &str) -> &[ferrofin_model::entities::ImageType] {
+            &[ferrofin_model::entities::ImageType::Primary]
+        }
         async fn images(
             &self,
             _: &ferrofin_traits::providers::DynamicMetadataLookup,
-            wanted: &[ferrofin_model::entities::ImageType],
         ) -> Result<
-            Vec<(ferrofin_model::entities::ImageType, Vec<u8>)>,
+            Vec<ferrofin_model::providers::RemoteImageInfo>,
             ferrofin_traits::error::ServiceError,
         > {
-            use ferrofin_model::entities::ImageType;
-            Ok(wanted
-                .contains(&ImageType::Primary)
-                .then(|| (ImageType::Primary, b"\x89PNG\r\n\x1a\nplugin".to_vec()))
-                .into_iter()
-                .collect())
+            Ok(vec![ferrofin_model::providers::RemoteImageInfo {
+                type_: ferrofin_model::entities::ImageType::Primary,
+                url: Some("plugin:poster".to_owned()),
+                width: self.0,
+                ..Default::default()
+            }])
+        }
+        async fn download_image(
+            &self,
+            _: &str,
+        ) -> Result<Option<Vec<u8>>, ferrofin_traits::error::ServiceError> {
+            Ok(Some(b"\x89PNG\r\n\x1a\nplugin".to_vec()))
         }
     }
 
@@ -40957,7 +40950,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (base, _) = spawn_artwork_server(true);
         let (scanner, mut cache) = artwork_fixture(&base, tmp.path(), &[], false).await;
-        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork)]);
+        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork(None))]);
         let entity = BaseItemEntity {
             id: SERIES.to_owned(),
             type_: "MediaBrowser.Controller.Entities.TV.Series".to_owned(),
@@ -41132,14 +41125,22 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), usize::from(replace));
     }
 
+    /// The library's limit and minimum width hold for a plugin's image as for
+    /// a built-in provider's: a width the plugin does not know is not judged.
     #[rstest::rstest]
-    #[case::disabled(0)]
-    #[case::enabled(1)]
+    #[case::disabled(0, None, 0)]
+    #[case::unknown_width(1, None, 1)]
+    #[case::wide_enough(1, Some(1000), 1)]
+    #[case::too_narrow(1, Some(999), 0)]
     #[tokio::test]
-    async fn dynamic_images_obey_limits_but_not_remote_minimum_width(#[case] limit: i32) {
+    async fn plugin_images_obey_the_librarys_limit_and_minimum_width(
+        #[case] limit: i32,
+        #[case] width: Option<i32>,
+        #[case] expected: usize,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let (scanner, _) = artwork_fixture("http://127.0.0.1:1", tmp.path(), &[], false).await;
-        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork)]);
+        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork(width))]);
         let row = BaseItemEntity {
             id: SERIES.to_owned(),
             type_: "MediaBrowser.Controller.Entities.Movies.Movie".to_owned(),
@@ -41152,16 +41153,18 @@ mod tests {
                 image_options: vec![ferrofin_model::configuration::ImageOption {
                     type_: ferrofin_model::entities::ImageType::Primary,
                     limit,
-                    min_width: 99999,
+                    min_width: 1000,
                 }],
                 ..Default::default()
             }],
             ..Default::default()
         };
+        let lookup = ferrofin_traits::providers::DynamicMetadataLookup::default();
         let mut images = Vec::new();
         scanner
             .apply_dynamic_images(
                 &row,
+                std::future::ready(Some(lookup)),
                 &mut images,
                 super::FetcherPolicy {
                     options: Some(&options),
@@ -41169,7 +41172,7 @@ mod tests {
                 },
             )
             .await;
-        assert_eq!(images.len(), usize::try_from(limit).unwrap());
+        assert_eq!(images.len(), expected);
     }
 
     /// A full image replacement swaps plugin artwork in whole: a reader that
@@ -41181,7 +41184,7 @@ mod tests {
         use std::io::Read as _;
         let tmp = tempfile::tempdir().unwrap();
         let (scanner, _) = artwork_fixture("http://127.0.0.1:1", tmp.path(), &[], false).await;
-        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork)]);
+        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork(None))]);
         let row = BaseItemEntity {
             id: SERIES.to_owned(),
             type_: "MediaBrowser.Controller.Entities.Movies.Movie".to_owned(),
@@ -41200,9 +41203,14 @@ mod tests {
             replace_images,
             ..Default::default()
         };
+        let lookup = || {
+            std::future::ready(Some(
+                ferrofin_traits::providers::DynamicMetadataLookup::default(),
+            ))
+        };
         let mut images = Vec::new();
         scanner
-            .apply_dynamic_images(&row, &mut images, fetch(false))
+            .apply_dynamic_images(&row, lookup(), &mut images, fetch(false))
             .await;
         let [image] = images.as_slice() else {
             panic!("{images:?}");
@@ -41213,7 +41221,7 @@ mod tests {
 
         let mut replaced = Vec::new();
         scanner
-            .apply_dynamic_images(&row, &mut replaced, fetch(true))
+            .apply_dynamic_images(&row, lookup(), &mut replaced, fetch(true))
             .await;
 
         assert_eq!(replaced.len(), 1, "{replaced:?}");
@@ -41235,7 +41243,7 @@ mod tests {
         let (mut scanner, mut cache, _) =
             tmdb_episode_fixture("http://127.0.0.1:1", tmp.path()).await;
         scanner.media_encoder = Some(Arc::new(FakeProbe));
-        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork)]);
+        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork(None))]);
         let entity = BaseItemEntity {
             id: SERIES.to_owned(),
             type_: "MediaBrowser.Controller.Entities.Audio.Audio".to_owned(),
@@ -41296,7 +41304,7 @@ mod tests {
                 Arc::new(ferrofin_providers::TmdbClient::new().with_base_url("http://127.0.0.1:1")),
                 tmp.path().join("art"),
             )
-            .with_dynamic_providers(vec![Arc::new(OrderingArtwork)]);
+            .with_dynamic_providers(vec![Arc::new(OrderingArtwork(None))]);
         let options = LibraryOptions {
             type_options: ["MusicArtist", "MusicAlbum"]
                 .into_iter()
@@ -41365,7 +41373,7 @@ mod tests {
                 Arc::new(ferrofin_providers::TmdbClient::new().with_base_url(&base)),
                 tmp.path().join("art"),
             )
-            .with_dynamic_providers(vec![Arc::new(OrderingArtwork)]);
+            .with_dynamic_providers(vec![Arc::new(OrderingArtwork(None))]);
         let options = LibraryOptions {
             type_options: ["MusicArtist", "MusicAlbum"]
                 .into_iter()
@@ -44035,12 +44043,14 @@ mod tests {
                 self.0.lock().unwrap().push(("lookup", item.kind.clone()));
                 Ok(None)
             }
+            fn image_types(&self, _: &str) -> &[ferrofin_model::entities::ImageType] {
+                &[ferrofin_model::entities::ImageType::Primary]
+            }
             async fn images(
                 &self,
                 item: &ferrofin_traits::providers::DynamicMetadataLookup,
-                _wanted: &[ferrofin_model::entities::ImageType],
             ) -> Result<
-                Vec<(ferrofin_model::entities::ImageType, Vec<u8>)>,
+                Vec<ferrofin_model::providers::RemoteImageInfo>,
                 ferrofin_traits::error::ServiceError,
             > {
                 self.0.lock().unwrap().push(("images", item.kind.clone()));
@@ -44084,7 +44094,7 @@ mod tests {
         assert!(asked.iter().all(|(_, kind)| kind == "Movie"), "{asked:?}");
     }
 
-    // The dynamic artwork pass fills only the slots the built-in chain left
+    // The plugin artwork pass fills only the slots the built-in chain left
     // empty, writes bytes as {metadata}/{id}/{stem}.jpg + a persisted image
     // row, and never overwrites art already on disk (earlier scan or user
     // upload) — a re-scan offering different bytes must keep the original.
@@ -44120,35 +44130,37 @@ mod tests {
             > {
                 Ok(None)
             }
+            fn image_types(&self, _: &str) -> &[ImageType] {
+                &[ImageType::Primary, ImageType::Backdrop]
+            }
             async fn images(
                 &self,
                 _item: &ferrofin_traits::providers::DynamicMetadataLookup,
-                wanted: &[ImageType],
-            ) -> Result<Vec<(ImageType, Vec<u8>)>, ferrofin_traits::error::ServiceError>
-            {
-                let call = {
-                    let mut calls = self.calls.lock().unwrap();
-                    *calls += 1;
-                    *calls
-                };
-                assert!(
-                    wanted.contains(&ImageType::Primary) || call > 1,
-                    "first pass must ask for the missing Primary"
-                );
-                // Different bytes per call: a re-download would be visible.
-                // The Backdrop is garbage (no image magic) — the sniff must
-                // drop it instead of persisting a permanent 0×0 row.
-                Ok(vec![
-                    (
-                        ImageType::Primary,
-                        if call == 1 {
-                            PNG_FIRST.to_vec()
-                        } else {
-                            PNG_SECOND.to_vec()
-                        },
-                    ),
-                    (ImageType::Backdrop, b"not an image".to_vec()),
-                ])
+            ) -> Result<
+                Vec<ferrofin_model::providers::RemoteImageInfo>,
+                ferrofin_traits::error::ServiceError,
+            > {
+                *self.calls.lock().unwrap() += 1;
+                Ok([ImageType::Primary, ImageType::Backdrop]
+                    .map(|type_| ferrofin_model::providers::RemoteImageInfo {
+                        type_,
+                        url: Some(format!("plugin:{type_:?}")),
+                        ..Default::default()
+                    })
+                    .into())
+            }
+            // Different bytes per call: a re-download would be visible.
+            // The Backdrop is garbage (no image magic) — the sniff must
+            // drop it instead of persisting a permanent 0×0 row.
+            async fn download_image(
+                &self,
+                url: &str,
+            ) -> Result<Option<Vec<u8>>, ferrofin_traits::error::ServiceError> {
+                Ok(Some(match (url, *self.calls.lock().unwrap()) {
+                    ("plugin:Primary", 1) => PNG_FIRST.to_vec(),
+                    ("plugin:Primary", _) => PNG_SECOND.to_vec(),
+                    _ => b"not an image".to_vec(),
+                }))
             }
         }
 

@@ -843,13 +843,29 @@ does (`wit_bindgen::generate!` then needs `generate_all`).
   searches, and asks its plugins then too. Here a plugin answers as in the background, for no user,
   so what it says is not held to what that user may see.
 
-Artwork rides the `remote-images` export: for items still missing a Primary/Backdrop
-after the built-in chain, the host asks each **named** plugin (only those declaring
-`provider-info`) for **image candidates (URLs)** and downloads the winner itself through
-that plugin's declared egress (`FERROFIN_WASM_IMAGE_DOWNLOAD_MB` cap, default 20;
-`FERROFIN_WASM_IMAGE_TIMEOUT_SECS` timeout, default 30; redirects off, private addresses
-refused) — raw image bytes never enter guest memory, an undeclared image host is refused
-before DNS, and bytes that are not a recognizable image are dropped rather than persisted.
+<a id="plugin-artwork"></a>
+**Artwork** rides the `remote-images` export of a **named** plugin (one with `provider-info`). The
+plugin offers image addresses, never bytes; the server picks and downloads them.
+
+- `image-types` in `provider-info` says what it can supply for its `supported-kinds`, by Jellyfin's
+  names: `Primary`, `Backdrop`, `Logo`, `Thumb`, `Banner`, `Art`, `Disc`, `Box`, `BoxRear`, `Menu`
+  (contract 0.6.0). A library's *Image fetchers* list a plugin only when it declares some, and the
+  library's settings then offer each of those types. A plugin that declares none is never asked. One
+  built for 0.5.0 counts as declaring `Primary` and `Backdrop`, all it was ever asked for.
+- A library scan and a refresh ask it at its place in the library's image fetcher order, and only
+  when the item can still take an image of a type it declares: a type turned off in the library's
+  settings, or one the item has, is no reason to ask. It is told what `metadata-lookup` is told: the
+  item with its numbers and external ids, its series' ids, and the library's language and country.
+- It answers with the best image of each type first, at most 50 of a type. One in the library's
+  language still goes before an English one, then one without a language, then the rest. The library's
+  limits decide as for the built-in providers: one image of each type, backdrops up to the set number, none
+  narrower than the set minimum width (an image whose width the plugin does not give is not judged).
+- The server downloads the first that fits, through that plugin's declared egress
+  (`FERROFIN_WASM_IMAGE_DOWNLOAD_MB` cap, default 20; `FERROFIN_WASM_IMAGE_TIMEOUT_SECS` timeout,
+  default 30; redirects off, private addresses refused). An undeclared image host is refused before
+  DNS. When an address gives no image (a 404 or a 403, a redirect, a file that is not a recognizable
+  image, one over the cap) the next is tried; when the server fails (a timeout, any other error) the
+  type is left for the next refresh.
 
 > **Upgrade note (0.5):** per-library fetcher enforcement is new, and this release also
 > advertises five fetcher names that older Ferrofin builds did not (TheTVDB, FanArt,
@@ -944,7 +960,7 @@ within that it reads the library without a group: for an administrator, all of i
   to guess that an account is a child's.
 - **Changes to your data.** Any user's watched state, favorites and resume position
   (`watch-state-write`); an item's metadata (its title, dates, cast and parental rating among it),
-  its artwork, and the photo and external ids of the people in its cast, when a refresh asks the
+  its [artwork](#plugin-artwork) of any type, and the photo and external ids of the people in its cast, when a refresh asks the
   plugin for them (a named provider is asked in the libraries whose settings enable it; one that
   names no provider is asked for the metadata of every item, which needs `library-background`);
   the ids of an item whose [Identify](#identify) result from the plugin you pick;
@@ -952,8 +968,8 @@ within that it reads the library without a group: for an administrator, all of i
   if the library says so, and its own media segments (`media-content`); its own collections
   (`own-lists`).
 - **Ways to pass it on.** These need no group. `http-fetch` sends a request on the plugin's behalf (destination
-  logged, body bounded), and the server fetches the cast photos a plugin names, by addresses the
-  plugin chose. The poster of an [Identify](#identify) result is loaded by your browser, from a host
+  logged, body bounded), and the server fetches the cast photos and the artwork a plugin names, by
+  addresses the plugin chose. The poster of an [Identify](#identify) result is loaded by your browser, from a host
   the plugin may contact: that host sees your address. The server rewrites the poster's address so
   that it cannot put anything else into the page. And the plugin answers its own URLs, `/Plugins/{id}/web/…`, which need
   no sign-in unless the plugin asks for one (`web-access`): it can hand anything above to whoever

@@ -17,6 +17,7 @@ use wasmtime::{Engine, Store};
 mod common;
 use common::{
     FIXTURE_OVERVIEW, LookupAnswer, armed, built_for, host_state, metadata_provider_fixture,
+    offering,
 };
 
 const OLD: &str = "11111111-1111-1111-1111-111111111111";
@@ -128,7 +129,12 @@ fn guest(version: &str) -> (Store<HostState>, Guest) {
     let mut linker = Linker::new(&engine);
     Plugin::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |s| s).unwrap();
     v0_5::Plugin::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |s| s).unwrap();
-    let fixture = metadata_provider_fixture(OLD, "WatDb", "Movie", LookupAnswer::Metadata);
+    let fixture = offering(
+        &metadata_provider_fixture(OLD, "WatDb", "Movie", LookupAnswer::Metadata),
+        // What a plugin built for 0.5.0 counts as declaring.
+        &["Primary", "Backdrop"],
+        &[],
+    );
     let component = Component::new(&engine, built_for(version, &fixture)).unwrap();
     let pre = GuestPre::new(&engine, &linker, &component).expect("a supported version");
     assert_eq!(pre.abi(), format!("ferrofin:plugin@{version}"));
@@ -212,7 +218,7 @@ fn every_export(version: &str) -> Vec<String> {
         format!("{:?}", guest.call_on_event(s, "Test", "{}").unwrap()),
         format!("{:?}", guest.call_run_task(s, "count").unwrap()),
         format!("{:?}", guest.call_handle_request(s, request).unwrap()),
-        format!("{:?}", guest.call_remote_images(s, item()).unwrap()),
+        format!("{:?}", guest.call_remote_images(s, lookup.clone()).unwrap()),
         format!("{:?}", guest.call_scan_media(s, item()).unwrap()),
         format!("{:?}", guest.call_metadata_lookup(s, lookup).unwrap()),
     ]

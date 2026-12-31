@@ -111,9 +111,24 @@ records! {
     types => now ConfigPage { name, content, enable_in_main_menu }
     types => now WebTransform { path_pattern, search, replace }
     types => now PluginResponse { status, headers, body }
-    types => now ProviderDescriptor { name, supported_kinds }
     types => now ImageCandidate { kind, url, width, height, language }
     types => now TaskDescriptor { id, name, description, category }
+}
+
+impl Convert for types::ProviderDescriptor {
+    type To = now::ProviderDescriptor;
+    fn convert(self) -> now::ProviderDescriptor {
+        let Self {
+            name,
+            supported_kinds,
+        } = self;
+        now::ProviderDescriptor {
+            name,
+            supported_kinds,
+            // What it was asked for, whatever it offered.
+            image_types: ["Primary", "Backdrop"].map(str::to_owned).to_vec(),
+        }
+    }
 }
 
 impl Convert for types::MetadataResult {

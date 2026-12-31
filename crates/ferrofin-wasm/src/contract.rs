@@ -333,12 +333,12 @@ impl Guest {
     pub fn call_remote_images(
         &self,
         store: &mut Store<HostState>,
-        item: types::ItemSummary,
+        request: types::MetadataRequest,
     ) -> wasmtime::Result<Result<Vec<types::ImageCandidate>, String>> {
         match &self.exports {
-            Exports::V0_6(plugin) => plugin.call_remote_images(store, &item),
+            Exports::V0_6(plugin) => plugin.call_remote_images(store, &request),
             Exports::V0_5(plugin) => plugin
-                .call_remote_images(store, &item.convert())
+                .call_remote_images(store, &request.item.convert())
                 .map(v0_5::Convert::convert),
         }
     }

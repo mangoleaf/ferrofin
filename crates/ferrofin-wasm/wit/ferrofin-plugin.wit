@@ -263,15 +263,18 @@ interface types {
     /// (a provider plugin declares its API and image-CDN hosts) — raw
     /// image bytes never cross the guest boundary.
     record image-candidate {
-        /// The image slot (`Primary`, `Backdrop`, `Logo`, `Thumb`, …).
+        /// The image type, one of the plugin's
+        /// `provider-descriptor.image-types`.
         kind: string,
         /// The image URL (must sit inside the plugin's declared egress).
         url: string,
-        /// Pixel width, when known.
+        /// Pixel width, when known. A candidate narrower than the library's
+        /// minimum for its type is passed over; one of unknown width is not.
         width: option<u32>,
         /// Pixel height, when known.
         height: option<u32>,
-        /// BCP-47 language of any embedded text, when known.
+        /// BCP-47 language of any embedded text, when known. A backdrop
+        /// without one is preferred.
         language: option<string>,
     }
 
@@ -280,8 +283,15 @@ interface types {
     record provider-descriptor {
         /// The provider's display name (e.g. `HelloDb`, `Douban`).
         name: string,
-        /// The item kinds it offers metadata for (`Movie`, `Series`, …).
+        /// The item kinds it offers metadata and images for (`Movie`,
+        /// `Series`, …).
         supported-kinds: list<string>,
+        /// The image types it can supply (`remote-images`), by Jellyfin's
+        /// names: `Primary`, `Backdrop`, `Logo`, `Thumb`, `Banner`, `Art`,
+        /// `Disc`, `Box`, `BoxRear`, `Menu`. Empty for a plugin that offers no
+        /// images: it is in no library's image fetcher list and is never asked
+        /// for one. Another name is left out with a warning.
+        image-types: list<string>,
     }
 
     /// A background task the plugin offers to the scheduled-task registry.
@@ -657,15 +667,15 @@ interface types {
         end-ticks: s64,
     }
 
-    /// What `metadata-lookup` is asked: one item, and what a metadata source
-    /// needs to find it.
+    /// What `metadata-lookup` and `remote-images` are asked: one item, and what
+    /// a metadata source needs to find it.
     record metadata-request {
         /// The item as the refresh knows it: its id, name, kind, path and
         /// year, its numbers (`index-number` of a season; that,
         /// `index-number-end` and `parent-index-number` of an episode), and in
-        /// `provider-ids` its own external ids plus every id a provider ranked
-        /// above this one answered with in the same pass. Every other field is
-        /// empty.
+        /// `provider-ids` its own external ids plus, for `metadata-lookup`,
+        /// every id a provider ranked above this one answered with in the same
+        /// pass. Every other field is empty.
         item: item-summary,
         /// The language to answer in: the item's own setting, else its
         /// library's, else the server's. A language code in lower case, as
@@ -1126,11 +1136,18 @@ world plugin {
     /// ranked like a provider the admin left out of the order.
     export provider-info: func() -> option<provider-descriptor>;
 
-    /// Remote-artwork candidates for one item (empty for non-providers).
-    /// Called during the scan for items still missing artwork after the
-    /// built-in providers ran; the host downloads the first suitable
-    /// candidate per missing slot through the plugin's declared egress.
-    export remote-images: func(item: item-summary) -> result<list<image-candidate>, string>;
+    /// Remote-artwork candidates for one item, the best of each type first
+    /// (empty for non-providers). One in the library's language still goes
+    /// before an English one, then one without a language, then the rest.
+    /// Called when a scan or a refresh reaches this plugin in the library's
+    /// image fetcher order and the item can still take an image of a type in
+    /// `provider-descriptor.image-types`. For each such type the host downloads
+    /// the first candidate that fits the library's settings, through the
+    /// plugin's declared egress: a backdrop until the library's limit, one
+    /// image of any other type. It goes on to the next candidate when an
+    /// address gives no image (a 403, a 404, a redirect), and gives the type up
+    /// for this time when the server fails. At most 50 candidates of a type are read.
+    export remote-images: func(request: metadata-request) -> result<list<image-candidate>, string>;
 
     /// The item kinds this plugin ANALYZES (`Movie`, `Episode`, `Audio`,
     /// …). Empty — the common case — means the plugin is not an analyzer

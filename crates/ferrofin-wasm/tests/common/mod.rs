@@ -1199,9 +1199,11 @@ pub const FIXTURE_ROLE: &str = "Lead";
 /// The TMDB id of [`FIXTURE_ACTOR`].
 pub const FIXTURE_ACTOR_ID: &str = "77";
 
-/// The bytes of the fixture's memory from [`ANSWER_AT`] to 4096, where its
-/// bump allocator starts: a `metadata-lookup` answer, then what it points to.
+/// A stretch of the fixture's memory, below 4096, where its bump allocator
+/// starts: an export's answer, then what it points to.
 struct AnswerMemory {
+    /// Its address.
+    base: usize,
     bytes: Vec<u8>,
     /// Where the next string or list goes.
     free: usize,
@@ -1223,7 +1225,7 @@ impl AnswerMemory {
     fn list(&mut self, at: usize, len: usize, count: usize) -> usize {
         let start = self.free;
         self.free = (start + len).next_multiple_of(4);
-        self.word(at, ANSWER_AT + start);
+        self.word(at, self.base + start);
         self.word(at + 4, count);
         start
     }
@@ -1244,6 +1246,14 @@ impl AnswerMemory {
         self.text(pair, provider);
         self.text(pair + 8, id);
     }
+
+    /// The bytes as the text of a WAT data segment.
+    fn wat(&self) -> String {
+        self.bytes.iter().fold(String::new(), |mut text, b| {
+            write!(text, "\\{b:02x}").unwrap();
+            text
+        })
+    }
 }
 
 /// A NAMED metadata provider built from the shared WAT fixture: its
@@ -1262,6 +1272,7 @@ pub fn metadata_provider_fixture(
 ) -> String {
     assert_eq!(id.len(), 36, "must byte-replace the 36-char fixture id");
     let mut memory = AnswerMemory {
+        base: ANSWER_AT,
         bytes: vec![0; 4096 - ANSWER_AT],
         free: 200, // past the record's 184 bytes
     };
@@ -1317,10 +1328,7 @@ pub fn metadata_provider_fixture(
             }
         }
     }
-    let answer = memory.bytes.iter().fold(String::new(), |mut text, b| {
-        write!(text, "\\{b:02x}").unwrap();
-        text
-    });
+    let answer = memory.wat();
     let data = format!(
         "(data (i32.const 488) \"Movie\")\n    \
          (data (i32.const 1280) \"{provider_name}\")\n    \
@@ -1359,6 +1367,67 @@ pub fn metadata_provider_fixture(
         .replace("(data (i32.const 488) \"Movie\")", &data)
         .replace(original_info, &provider_info)
         .replace(original_lookup, &lookup)
+}
+
+/// `fixture`, a [`metadata_provider_fixture`], declaring the image `types` and
+/// offering `images` (type, address, width) for every item. Its `remote-images`
+/// tells back the language it was asked in as each image's.
+pub fn offering(fixture: &str, types: &[&str], images: &[(&str, &str, Option<u32>)]) -> String {
+    /// Free in the fixture, up to `searching`'s memory.
+    const AT: usize = 1536;
+    /// The size of an `image-candidate`.
+    const IMAGE: usize = 44;
+    let mut memory = AnswerMemory {
+        base: AT,
+        bytes: vec![0; 512],
+        free: 20,
+    };
+    // The declared types' list at 0, the answer at 8: its tag, then its list.
+    let list = memory.list(0, types.len() * 8, types.len());
+    for (n, name) in types.iter().enumerate() {
+        memory.text(list + n * 8, name);
+    }
+    let list = memory.list(12, images.len() * IMAGE, images.len());
+    let mut told_back = String::new();
+    for (n, (kind, url, width)) in images.iter().enumerate() {
+        let image = list + n * IMAGE;
+        memory.text(image, kind);
+        memory.text(image + 8, url);
+        if let Some(width) = width {
+            memory.word(image + 16, 1);
+            memory.word(image + 20, usize::try_from(*width).unwrap());
+        }
+        // language: the request's, after its item.
+        memory.word(image + 32, 1);
+        for (to, from) in [(36, 400), (40, 404)] {
+            write!(
+                told_back,
+                "(i32.store (i32.const {}) (i32.load (i32.add (local.get 0) (i32.const {from}))))",
+                AT + image + to
+            )
+            .unwrap();
+        }
+    }
+    let declared: String = memory.wat().chars().take(8 * 3).collect();
+    let data = format!(
+        "(data (i32.const {AT}) \"{}\")\n    (data (i32.const 1204) \"{declared}\")\n    ",
+        memory.wat()
+    );
+    let start = fixture
+        .find("    (func (export \"remote-images\")")
+        .expect("the export");
+    let last_line = "\n      i32.const 1216)";
+    let end = start + fixture[start..].find(last_line).expect("its end") + last_line.len();
+    let mut out = fixture.to_owned();
+    out.replace_range(
+        start..end,
+        &format!(
+            "    {data}(func (export \"remote-images\") (param i32) (result i32)\n      \
+             {told_back}i32.const {})",
+            AT + 8
+        ),
+    );
+    out
 }
 
 /// `fixture` with the `identify` world: its `remote-search` tells back what it
@@ -1555,7 +1624,8 @@ pub fn base_item_query() -> ferrofin_wasm::bindings::types::ItemQuery {
 
 /// `fixture` with the types of the 0.5.0 contract: its `item-summary` ends at
 /// the watch position and its `metadata-result` at the end date, and
-/// `metadata-lookup` takes the item and its external ids.
+/// `metadata-lookup` takes the item and its external ids; its
+/// `provider-descriptor` has no image types, and `remote-images` takes the item.
 pub fn with_0_5_types(fixture: &str) -> String {
     let mut out = fixture.to_owned();
     // What stands between each pair is not in 0.5.0.
@@ -1572,11 +1642,18 @@ pub fn with_0_5_types(fixture: &str) -> String {
             "(field \"end-date\" (option string))",
             "))\n  (export $meta \"metadata-result\"",
         ),
+        (
+            "(field \"name\" string) (field \"supported-kinds\" (list string))",
+            "))\n  (export $pd \"provider-descriptor\"",
+        ),
     ] {
         let start = out.find(after).expect("the last field of 0.5.0") + after.len();
         let end = out.find(until).expect("the type's end");
         out.replace_range(start..end, "");
     }
+    let images = "(func $remote-images (param \"request\" $mreq)";
+    assert!(out.contains(images), "the image offer's parameter");
+    let out = out.replace(images, "(func $remote-images (param \"item\" $item)");
     let request = "(param \"request\" $mreq)";
     assert!(out.contains(request), "the lookup's parameter");
     out.replace(
