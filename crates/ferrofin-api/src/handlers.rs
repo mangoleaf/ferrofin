@@ -4579,7 +4579,8 @@ const PLUGINS_HEAD: &str = "HEAD is answered as GET is, where the [HttpGet]-only
 /// The plugins a `PluginsController` row cannot address that upstream lists.
 const PLUGINS_UNLISTED_ENTRIES: &str = "A plugin installed or updated since the boot, or one \
      that failed to load, is a 404, where upstream addresses its own Restart, Malfunctioned or \
-     NotSupported entry. Fix path: gl-729.";
+     NotSupported entry (a WASM file built for a plugin contract version this build does not \
+     speak is addressed, as NotSupported). Fix path: gl-729.";
 
 /// What the two configuration rows answer for a plugin disabled before the boot.
 const PLUGINS_CONFIGURATION_DISABLED_AT_BOOT: &str = "A plugin disabled before the boot \
@@ -10972,19 +10973,25 @@ pub const VERIFIED: &[Verified] = &[
              rest as for a plugin outside the server's directory, ConfigurationFileName, \
              BasePlugin<T>'s and the in-tree providers' overrides such as \
              Jellyfin.Plugin.Tmdb.xml, HasImage, a WASM plugin's stored repository image, and \
-             Status: Restart while restart_required, RestartRequired, else Active or Disabled)"
+             Status: Restart while restart_required, RestartRequired, else saved_status, \
+             Manifest.Status: Disabled, NotSupported for a WASM file built for a plugin contract \
+             version this build does not speak, or Active)"
         ),
-        date: "2026-12-12",
+        date: "2026-12-30",
         divergences: &[
-            "Status is Active, Disabled, or Restart after an enable that turned the plugin on \
-             since the boot, and only the plugins loaded at the boot are listed. Upstream also \
+            "Status is Active, Disabled, NotSupported for a WASM file built for another plugin \
+             contract version, or Restart after an enable that turned the plugin on since the \
+             boot, and only the plugins found at the boot are listed. Upstream also \
              lists a plugin installed or updated since the boot as an entry of its own reported \
-             Restart (RestartRequired), a plugin that failed to load as Malfunctioned or \
-             NotSupported and a replaced version as Superseded, and reports Restart after every \
-             toggle (ProcessAlternative), a disable included. It also persists \
+             Restart (RestartRequired), a plugin that failed to load for any other reason as \
+             Malfunctioned or NotSupported and a replaced version as Superseded, and reports \
+             Restart after every toggle (ProcessAlternative), a disable included. It also persists \
              Malfunctioned and NotSupported, so a plugin that failed once stays unloaded until \
              it is enabled again, where Ferrofin tries the file at every boot and lists it \
              Active once it loads. Fix path: gl-729.",
+            "A NotSupported WASM file is listed under its file name and as version 0.0.0.0, with \
+             the reason as its description, where upstream reads the plugin's meta.json: a \
+             component's name and version are inside code that is never started.",
             "The in-tree providers report HasImage false, where the ImageResourceName of their \
              IHasEmbeddedImage makes it true upstream. Fix path: gl-487.",
             "The compiled-in plugins that are repository plugins on Jellyfin (Intro Skipper, \
@@ -11018,7 +11025,8 @@ pub const VERIFIED: &[Verified] = &[
             "; pluginId through DotnetGuid, Guid.Parse's spellings) → ferrofin-core \
              plugin_manager.rs get_plugin_configuration (GetPlugin(pluginId) and its \
              IHasPluginConfiguration test: the registered plugin, a 404 when there is none or \
-             it was uninstalled since the boot; the stored {config}/plugins/{id}/config.json \
+             it was uninstalled since the boot, or when it has no Instance, a NotSupported WASM \
+             file (find_instance); the stored {config}/plugins/{id}/config.json \
              overlaid on the plugin's default document by merge_config at every depth outside \
              a list, a nested default of {} taken as stored, as LoadConfiguration's typed read \
              keeps a member the file lacks at its default, else the default document; for a \
@@ -11026,7 +11034,7 @@ pub const VERIFIED: &[Verified] = &[
              round_stored_fractions) → without_nulls (JsonDefaults' WhenWritingNull leaves out \
              a null property at every depth and keeps array elements) as application/json"
         ),
-        date: "2026-12-18",
+        date: "2026-12-30",
         divergences: &[
             "A fraction stored in a compiled-in plugin's int setting (an integer default), \
              which v1.6.0 and v1.6.1 saved (Intro Skipper's page steps its offsets by 0.5) and a \
@@ -11055,7 +11063,8 @@ pub const VERIFIED: &[Verified] = &[
              whatever its Content-Type, as Request.Body, up to Kestrel's default \
              MaxRequestBodySize of 30,000,000 bytes (upload_body_limit; past it a 413), which \
              upstream never lowers here) \
-             → ferrofin-core plugin_manager.rs set_plugin_configuration (the same 404; a JSON \
+             → ferrofin-core plugin_manager.rs set_plugin_configuration (the same 404, and one for \
+             a plugin with no Instance, a NotSupported WASM file; a JSON \
              null is the action's null-configuration no-op, still a 204; an object goes to \
              project_config, which binds it onto the plugin's default document as \
              JsonSerializer.DeserializeAsync(Request.Body, ConfigurationType, \
@@ -11076,7 +11085,7 @@ pub const VERIFIED: &[Verified] = &[
              config.json written whole (UpdateConfiguration's SaveConfiguration) → \
              PLUGIN_CONFIGURATION_CHANGED announced (ConfigurationChanged) → 204"
         ),
-        date: "2026-12-17",
+        date: "2026-12-30",
         divergences: &[
             "A body that does not bind (not JSON, empty, an array or a scalar, a member of \
              the wrong kind, or a fraction for an int) is a 400. Upstream's JsonException \
@@ -11131,10 +11140,13 @@ pub const VERIFIED: &[Verified] = &[
              save; restart_required set when it turned the plugin on, ProcessAlternative's \
              memory-only RestartRequired; a 404 for a plugin uninstalled since the boot) → 204"
         ),
-        date: "2026-12-12",
+        date: "2026-12-30",
         divergences: &[
             PLUGINS_TOGGLE_AT_ONCE,
             PLUGINS_TOGGLE_IN_TREE,
+            "A NotSupported plugin that is enabled already stays NotSupported. Upstream writes \
+             Active to its manifest and reports Restart, until the next boot finds it \
+             NotSupported again: a restart that changes nothing.",
             PLUGINS_UNLISTED_ENTRIES,
         ],
         refs: &[],
@@ -11154,7 +11166,7 @@ pub const VERIFIED: &[Verified] = &[
              save; restart_required cleared; a 404 for a plugin uninstalled since the boot) → \
              204"
         ),
-        date: "2026-12-12",
+        date: "2026-12-30",
         divergences: &[
             PLUGINS_TOGGLE_AT_ONCE,
             PLUGINS_TOGGLE_IN_TREE,
@@ -11187,12 +11199,13 @@ pub const VERIFIED: &[Verified] = &[
              provider, is logged at warn and answered 204, the \"Attempt to delete non \
              removable plugin\" return; no plugin is a 404)"
         ),
-        date: "2026-12-24",
+        date: "2026-12-30",
         divergences: &[
             PLUGINS_UNINSTALL_COMPILED_IN,
             "With an update staged since the boot, the running version and the staged one are \
              removed together; upstream removes the entry with no Instance, the staged one, \
-             first and keeps the running version. A plugin whose file failed to load is removed \
+             first and keeps the running version. A plugin whose file failed to load, other than one \
+             listed as NotSupported, is removed \
              when that file is the {id}.wasm an install staged and is a 404 under any other \
              name, where upstream removes its Malfunctioned or NotSupported entry. Fix path: \
              gl-729.",
@@ -11220,15 +11233,16 @@ pub const VERIFIED: &[Verified] = &[
              → remove_plugin, as on DELETE /Plugins/{pluginId} \
              (InstallationManager.UninstallPlugin)"
         ),
-        date: "2026-12-24",
+        date: "2026-12-30",
         divergences: &[
             PLUGINS_UNINSTALL_COMPILED_IN,
             "A WASM plugin installed since the boot is removed whatever version is sent, one \
              that is no Version included, where upstream matches its staged entry's own \
              version. With an update staged since the boot, the running version's number \
              removes the staged one too, where upstream removes only the running entry, and the \
-             staged update's own number is a 404, where upstream removes that entry. A plugin \
-             whose file failed to load is removed by any version when that file is the \
+             staged update's own number is a 404, where upstream removes that entry. A \
+             NotSupported WASM file is removed as version 0.0.0.0, the one it is listed with. \
+             Another plugin whose file failed to load is removed by any version when that file is the \
              {id}.wasm an install staged and is a 404 under any other name, where upstream \
              removes its Malfunctioned or NotSupported entry. Fix path: gl-729.",
             PLUGINS_UNINSTALL_CONFIGURATION,
@@ -11287,11 +11301,11 @@ pub const VERIFIED: &[Verified] = &[
              the registered plugin, a 404 when there is none or it was uninstalled since the \
              boot) → ferrofin-model plugins.rs PluginManifest::manifestless, the camelCase \
              PluginManifest (guid for Id) of the record CreatePluginInstance makes for an \
-             in-tree provider: guid, name, version and status (Manifest.Status, Active or \
-             Disabled, never Restart), the strings empty, timestamp DateTime.MinValue, \
-             autoUpdate true, no imagePath and an empty assemblies list"
+             in-tree provider: guid, name, version and status (saved_status, Manifest.Status: \
+             Active, Disabled or NotSupported, never Restart), the strings empty, timestamp \
+             DateTime.MinValue, autoUpdate true, no imagePath and an empty assemblies list"
         ),
-        date: "2026-11-27",
+        date: "2026-12-30",
         divergences: &[
             "A WASM plugin and a compiled-in extension answer that record too. Upstream answers \
              a repository plugin's meta.json as PopulateManifest writes it, the package's \
@@ -11300,8 +11314,9 @@ pub const VERIFIED: &[Verified] = &[
              LoadManifest makes (autoUpdate false, targetAbi the server's version) with the \
              instance's description. Fix path: gl-2023.",
             "A plugin installed since the boot, or one that failed to load, is a 404, where \
-             upstream answers the manifest of its staged, Malfunctioned or NotSupported entry \
-             (a plugin with an update staged answers the running version's here, as upstream \
+             upstream answers the manifest of its staged, Malfunctioned or NotSupported entry; a \
+             WASM file built for another plugin contract version answers, as NotSupported (a \
+             plugin with an update staged answers the running version's here, as upstream \
              prefers the entry with an Instance). Fix path: gl-729.",
         ],
         refs: &[],

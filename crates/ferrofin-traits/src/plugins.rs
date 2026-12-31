@@ -30,8 +30,10 @@ use crate::error::ServiceError;
 ///
 /// Stands in for the un-ported `LocalPlugin`/`PluginManifest` domain types. The
 /// `ferrofin-api` layer projects this into the `PluginInfo` wire DTO (deriving the
-/// `PluginStatus` from [`enabled`](Self::enabled)).
+/// `PluginStatus` from [`enabled`](Self::enabled) and
+/// [`not_supported`](Self::not_supported)).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools)] // independent facts of the wire entry
 pub struct PluginDescriptor {
     /// The plugin's stable id.
     pub id: Uuid,
@@ -53,6 +55,11 @@ pub struct PluginDescriptor {
     /// Reported verbatim on `GET /Plugins`; `None` omits the field, which is
     /// what upstream does for a plugin that has no configuration.
     pub configuration_file_name: Option<String>,
+    /// Whether the plugin is a file this server cannot run because it was
+    /// built for a plugin contract version it does not speak (upstream's
+    /// `PluginStatus.NotSupported`). It is listed and can be uninstalled or
+    /// updated, but nothing of it is running.
+    pub not_supported: bool,
 }
 
 /// An installed plugin with a newer, installable version in the catalog.
@@ -488,11 +495,11 @@ fn _assert_object_safe_plugin_manager(_: &dyn PluginManager) {}
 /// dependency arrow points the other way).
 #[async_trait]
 pub trait PluginArtifactValidator: Send + Sync {
-    /// The plugin ABI this server supports (e.g. `ferrofin:plugin@0.2.0`),
-    /// used for the manifest `targetAbi` gate and error messages.
-    fn supported_abi(&self) -> &str;
+    /// The plugin ABIs this server supports (e.g. `ferrofin:plugin@0.6.0`),
+    /// newest first: a manifest version's `targetAbi` must be one of them.
+    fn supported_abis(&self) -> &[&str];
 
-    /// Checks that `bytes` is a loadable component of the supported world
+    /// Checks that `bytes` is a loadable component of a supported world
     /// and returns its self-reported identity + declared egress. Runs in a
     /// throwaway sandbox with the standard limits and no capabilities armed
     /// — the artifact cannot reach the network or the library during

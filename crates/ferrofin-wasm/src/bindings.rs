@@ -1,5 +1,7 @@
-//! Generated component-model bindings for the `ferrofin:plugin` world, plus
-//! the host-side state each plugin [`Store`](wasmtime::Store) carries.
+//! Generated component-model bindings for the newest `ferrofin:plugin` world,
+//! plus the host-side state each plugin [`Store`](wasmtime::Store) carries.
+//! Plugins built for an older supported version go through its adapter
+//! ([`v0_5`]).
 //!
 //! The [`bindgen!`](wasmtime::component::bindgen) macro turns
 //! `wit/ferrofin-plugin.wit` into typed Rust: the [`Plugin`] world struct
@@ -25,9 +27,11 @@ mod generated {
     });
 }
 
-pub use generated::Plugin;
+pub mod v0_5;
+
 pub use generated::ferrofin::plugin::host;
 pub use generated::ferrofin::plugin::types;
+pub use generated::{Plugin, PluginPre};
 
 /// The per-plugin data behind each `Store<HostState>`: the identity used to
 /// tag log lines, the latest configuration snapshot, the resource limits

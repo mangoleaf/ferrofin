@@ -1192,6 +1192,7 @@ impl Extension for LdapAuthExtension {
             // Upstream's `BasePlugin<T>.ConfigurationFileName`: the assembly
             // name with `.xml`.
             configuration_file_name: Some(adoption::CONFIGURATION_FILE_NAME.to_owned()),
+            not_supported: false,
         }
     }
 

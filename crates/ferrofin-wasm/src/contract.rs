@@ -1,0 +1,329 @@
+//! Which versions of the `ferrofin:plugin` contract this host speaks, and how
+//! it tells them apart.
+//!
+//! The host is written against the newest version only. A plugin built for an
+//! older supported one runs through that version's adapter
+//! ([`v0_5`](crate::bindings::v0_5)), so the same checks and limits apply to
+//! it. The support rule: the newest contract version and the two before it,
+//! each for at least two feature releases (docs/EXTENSIONS.md).
+
+use wasmtime::component::{
+    Component, ComponentNamedList, Instance, Lift, Linker, Lower, TypedFunc,
+};
+use wasmtime::{Engine, Store};
+
+use crate::bindings::v0_5::{self, Convert as _};
+use crate::bindings::{HostState, Plugin, PluginPre, types};
+
+/// The newest plugin contract: the `ferrofin:plugin` world version of
+/// `wit/ferrofin-plugin.wit` (a test guards against drift).
+pub const PLUGIN_ABI: &str = "ferrofin:plugin@0.6.0";
+
+/// The contract [`v0_5`] adapts.
+const ABI_0_5: &str = "ferrofin:plugin@0.5.0";
+
+/// Every contract version this build loads, newest first. A repository
+/// manifest's `targetAbi` must be one of them.
+pub const SUPPORTED_ABIS: [&str; 2] = [PLUGIN_ABI, ABI_0_5];
+
+/// The version alone, as an administrator reads it: `0.5.0` for
+/// `ferrofin:plugin@0.5.0`.
+pub(crate) fn abi_version(abi: &str) -> &str {
+    abi.rsplit('@').next().unwrap_or(abi)
+}
+
+/// Why a component built for `abi`, which this build does not speak, is not
+/// started, and what to do about it.
+pub(crate) fn unsupported_reason(abi: &str) -> String {
+    let numbers = |abi| {
+        abi_version(abi)
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect::<Vec<u64>>()
+    };
+    let remedy = if numbers(abi) > numbers(PLUGIN_ABI) {
+        "Needs a newer Ferrofin"
+    } else {
+        "Needs an update"
+    };
+    format!(
+        "{remedy}: built for plugin interface {}, and this server supports {}",
+        abi_version(abi),
+        SUPPORTED_ABIS.map(abi_version).join(" and ")
+    )
+}
+
+/// Why a component cannot run on this host.
+#[derive(Debug)]
+pub enum Refused {
+    /// It was built for this contract version, which the build does not speak.
+    Unsupported(String),
+    /// It is no `ferrofin:plugin` component, breaks the contract it names, or
+    /// failed one of its loading calls.
+    Broken(wasmtime::Error),
+}
+
+impl From<wasmtime::Error> for Refused {
+    fn from(err: wasmtime::Error) -> Self {
+        Self::Broken(err)
+    }
+}
+
+/// The contract version a component names. Guest toolchains import the `host`
+/// and `types` interfaces of the version they were given. `None` for a
+/// component that imports neither.
+///
+/// The name decides, not a type check: two versions can agree on every type,
+/// and wasmtime links a types-only import of a version it was never given.
+fn declared_abi(engine: &Engine, component: &Component) -> Option<String> {
+    component
+        .component_type()
+        .imports(engine)
+        .find_map(|(name, _)| {
+            let (_, version) = name.strip_prefix("ferrofin:plugin/")?.split_once('@')?;
+            Some(format!("ferrofin:plugin@{version}"))
+        })
+}
+
+/// A component checked against the contract it was built for, ready to
+/// instantiate as often as needed. No guest code has run yet.
+pub enum GuestPre {
+    /// Built for the newest contract.
+    V0_6(PluginPre<HostState>),
+    /// Built for 0.5.0.
+    V0_5(v0_5::PluginPre<HostState>),
+}
+
+impl GuestPre {
+    /// Finds the contract `component` was built for (the newest when it names
+    /// none) and checks it against that version's imports and exports.
+    ///
+    /// # Errors
+    /// [`Refused::Unsupported`] for a version this build does not speak,
+    /// [`Refused::Broken`] when an import or export does not match.
+    pub fn new(
+        engine: &Engine,
+        linker: &Linker<HostState>,
+        component: &Component,
+    ) -> Result<Self, Refused> {
+        let abi = declared_abi(engine, component);
+        match abi.as_deref().unwrap_or(PLUGIN_ABI) {
+            PLUGIN_ABI => Ok(Self::V0_6(PluginPre::new(
+                linker.instantiate_pre(component)?,
+            )?)),
+            ABI_0_5 => Ok(Self::V0_5(v0_5::PluginPre::new(
+                linker.instantiate_pre(component)?,
+            )?)),
+            other => Err(Refused::Unsupported(other.to_owned())),
+        }
+    }
+
+    /// The contract version the component was built for, one of
+    /// [`SUPPORTED_ABIS`].
+    #[must_use]
+    pub fn abi(&self) -> &'static str {
+        match self {
+            Self::V0_6(_) => PLUGIN_ABI,
+            Self::V0_5(_) => ABI_0_5,
+        }
+    }
+
+    /// Instantiates the component in `store`, which runs its start code.
+    ///
+    /// # Errors
+    /// A trap or a limit hit while instantiating.
+    pub fn instantiate(&self, store: &mut Store<HostState>) -> wasmtime::Result<Guest> {
+        let pre = match self {
+            Self::V0_6(pre) => pre.instance_pre(),
+            Self::V0_5(pre) => pre.instance_pre(),
+        };
+        let instance = pre.instantiate(&mut *store)?;
+        let exports = match self {
+            Self::V0_6(_) => Exports::V0_6(Plugin::new(&mut *store, &instance)?),
+            Self::V0_5(_) => Exports::V0_5(v0_5::Plugin::new(&mut *store, &instance)?),
+        };
+        Ok(Guest { instance, exports })
+    }
+}
+
+/// A running plugin. Its calls speak the newest contract whatever version it
+/// was built for, so no caller needs to know which one that is.
+pub struct Guest {
+    instance: Instance,
+    exports: Exports,
+}
+
+/// The world's exports, as the contract the plugin was built for types them.
+enum Exports {
+    V0_6(Plugin),
+    V0_5(v0_5::Plugin),
+}
+
+/// Calls the world export `$call` with arguments every version passes as they
+/// are, converting an older version's answer.
+macro_rules! call {
+    ($guest:ident, $call:ident($($arg:expr),*)) => {
+        match &$guest.exports {
+            Exports::V0_6(plugin) => plugin.$call($($arg),*),
+            Exports::V0_5(plugin) => plugin.$call($($arg),*).map(v0_5::Convert::convert),
+        }
+    };
+}
+
+/// One method per world export, documented in the contract
+/// (`wit/ferrofin-plugin.wit`). Each fails only when the guest traps or
+/// overruns a limit; a guest's own error is in the answer.
+#[allow(clippy::missing_errors_doc)] // said once, above
+impl Guest {
+    /// The plugin's identity, asked before anything else.
+    pub fn call_descriptor(
+        &self,
+        store: &mut Store<HostState>,
+    ) -> wasmtime::Result<types::PluginDescriptor> {
+        call!(self, call_descriptor(store))
+    }
+
+    /// The configuration a plugin starts with, as JSON.
+    pub fn call_default_config(&self, store: &mut Store<HostState>) -> wasmtime::Result<String> {
+        call!(self, call_default_config(store))
+    }
+
+    /// The background tasks the plugin contributes.
+    pub fn call_tasks(
+        &self,
+        store: &mut Store<HostState>,
+    ) -> wasmtime::Result<Vec<types::TaskDescriptor>> {
+        call!(self, call_tasks(store))
+    }
+
+    /// The settings pages the plugin ships.
+    pub fn call_config_pages(
+        &self,
+        store: &mut Store<HostState>,
+    ) -> wasmtime::Result<Vec<types::ConfigPage>> {
+        call!(self, call_config_pages(store))
+    }
+
+    /// The changes the plugin declares to served `/web` files.
+    pub fn call_web_transforms(
+        &self,
+        store: &mut Store<HostState>,
+    ) -> wasmtime::Result<Vec<types::WebTransform>> {
+        call!(self, call_web_transforms(store))
+    }
+
+    /// The item kinds the plugin analyzes.
+    pub fn call_scan_targets(&self, store: &mut Store<HostState>) -> wasmtime::Result<Vec<String>> {
+        call!(self, call_scan_targets(store))
+    }
+
+    /// The metadata provider the plugin is, if it is one.
+    pub fn call_provider_info(
+        &self,
+        store: &mut Store<HostState>,
+    ) -> wasmtime::Result<Option<types::ProviderDescriptor>> {
+        call!(self, call_provider_info(store))
+    }
+
+    /// The public hosts the plugin may fetch from.
+    pub fn call_declared_egress(
+        &self,
+        store: &mut Store<HostState>,
+    ) -> wasmtime::Result<Vec<String>> {
+        call!(self, call_declared_egress(store))
+    }
+
+    /// Runs one of the plugin's tasks.
+    pub fn call_run_task(
+        &self,
+        store: &mut Store<HostState>,
+        task_id: &str,
+    ) -> wasmtime::Result<Result<(), String>> {
+        call!(self, call_run_task(store, task_id))
+    }
+
+    /// Hands the plugin one server event.
+    pub fn call_on_event(
+        &self,
+        store: &mut Store<HostState>,
+        name: &str,
+        json: &str,
+    ) -> wasmtime::Result<()> {
+        call!(self, call_on_event(store, name, json))
+    }
+
+    /// Answers one request to the plugin's own URL space.
+    pub fn call_handle_request(
+        &self,
+        store: &mut Store<HostState>,
+        request: types::PluginRequest,
+    ) -> wasmtime::Result<types::PluginResponse> {
+        match &self.exports {
+            Exports::V0_6(plugin) => plugin.call_handle_request(store, &request),
+            Exports::V0_5(plugin) => plugin
+                .call_handle_request(store, &request.convert())
+                .map(v0_5::Convert::convert),
+        }
+    }
+
+    /// The artwork the plugin offers for an item.
+    pub fn call_remote_images(
+        &self,
+        store: &mut Store<HostState>,
+        item: types::ItemSummary,
+    ) -> wasmtime::Result<Result<Vec<types::ImageCandidate>, String>> {
+        match &self.exports {
+            Exports::V0_6(plugin) => plugin.call_remote_images(store, &item),
+            Exports::V0_5(plugin) => plugin
+                .call_remote_images(store, &item.convert())
+                .map(v0_5::Convert::convert),
+        }
+    }
+
+    /// Has the plugin analyze one item.
+    pub fn call_scan_media(
+        &self,
+        store: &mut Store<HostState>,
+        item: types::ItemSummary,
+    ) -> wasmtime::Result<Result<(), String>> {
+        match &self.exports {
+            Exports::V0_6(plugin) => plugin.call_scan_media(store, &item),
+            Exports::V0_5(plugin) => plugin.call_scan_media(store, &item.convert()),
+        }
+    }
+
+    /// The metadata the plugin has for an item.
+    pub fn call_metadata_lookup(
+        &self,
+        store: &mut Store<HostState>,
+        item: types::ItemSummary,
+        provider_ids: &[(String, String)],
+    ) -> wasmtime::Result<Result<Option<types::MetadataResult>, String>> {
+        match &self.exports {
+            Exports::V0_6(plugin) => plugin.call_metadata_lookup(store, &item, provider_ids),
+            Exports::V0_5(plugin) => plugin
+                .call_metadata_lookup(store, &item.convert(), provider_ids)
+                .map(v0_5::Convert::convert),
+        }
+    }
+
+    /// Looks up an export the contract gained after a release, which a plugin
+    /// built earlier does not have: `None` when it is absent.
+    ///
+    /// # Errors
+    /// The export exists with other parameter or result types.
+    pub fn optional_export<P, R>(
+        &self,
+        store: &mut Store<HostState>,
+        name: &str,
+    ) -> wasmtime::Result<Option<TypedFunc<P, R>>>
+    where
+        P: ComponentNamedList + Lower,
+        R: ComponentNamedList + Lift,
+    {
+        self.instance
+            .get_func(&mut *store, name)
+            .map(|func| func.typed(&*store))
+            .transpose()
+    }
+}

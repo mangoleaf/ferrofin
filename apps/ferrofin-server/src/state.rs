@@ -2307,6 +2307,7 @@ pub async fn build_app_state(
                 configuration_file_name: Some(
                     ferrofin_providers::opensubtitles::CONFIGURATION_FILE_NAME.to_owned(),
                 ),
+                not_supported: false,
             },
             None,
         )
@@ -2340,6 +2341,7 @@ pub async fn build_app_state(
                 has_image: false,
                 can_uninstall: false,
                 configuration_file_name: Some(p.configuration_file_name.to_owned()),
+                not_supported: false,
             },
             None,
         )

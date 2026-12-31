@@ -4,7 +4,8 @@
 //! downloaded artifact is committed to the plugins directory.
 
 use ferrofin_traits::plugins::PluginArtifactValidator as _;
-use ferrofin_wasm::{PLUGIN_ABI, WasmArtifactValidator, WasmSettings};
+use ferrofin_wasm::{PLUGIN_ABI, SUPPORTED_ABIS, WasmArtifactValidator, WasmSettings};
+use rstest::rstest;
 
 mod common;
 use common::named_provider_fixture;
@@ -20,10 +21,30 @@ fn plugin_abi_matches_the_wit_world() {
     );
 }
 
+/// Plugins already built bind the released files, so those never change: a
+/// contract change goes into `wit/ferrofin-plugin.wit` under a new version.
+/// Tagging a release that ships a new version copies that file to
+/// `wit/<version>/` and adds it here.
+#[rstest]
+#[case::v0_5_0(
+    "ferrofin:plugin@0.5.0",
+    include_str!("../wit/0.5.0/ferrofin-plugin.wit"),
+    "f7d16f3f6a9d174cbf3d939ed9a5f809"
+)]
+fn released_contracts_are_frozen(#[case] abi: &str, #[case] wit: &str, #[case] md5: &str) {
+    assert!(SUPPORTED_ABIS.contains(&abi), "{abi} is not supported");
+    assert!(wit.contains(&format!("package {abi};")), "{abi}");
+    assert_eq!(
+        ferrofin_common::extensions::md5_hex(wit.as_bytes()),
+        md5,
+        "the released {abi} contract file changed"
+    );
+}
+
 #[tokio::test]
 async fn accepts_the_fixture_component_and_reports_its_id() {
     let validator = WasmArtifactValidator::new(&WasmSettings::default());
-    assert_eq!(validator.supported_abi(), PLUGIN_ABI);
+    assert_eq!(validator.supported_abis(), SUPPORTED_ABIS);
 
     let component = wat::parse_str(ferrofin_wasm::TEST_FIXTURE_WAT).unwrap();
     let id = validator

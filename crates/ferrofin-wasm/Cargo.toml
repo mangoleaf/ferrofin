@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 ferrofin-traits.workspace = true
+ferrofin-common.workspace = true
 ferrofin-db.workspace = true
 ferrofin-providers.workspace = true
 ferrofin-util.workspace = true

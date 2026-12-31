@@ -2,8 +2,9 @@
 //! **inline WAT fixtures** compiled at test time via the `wat` crate — no
 //! `.wasm` binaries in the repo (artifact policy, docs/EXTENSIONS.md).
 //!
-//! The fixture component implements the `ferrofin:plugin@0.5.0` world by
-//! hand at the canonical-ABI level. Its `run-task` export dispatches on the
+//! The fixture component implements the plugin world by hand at the
+//! canonical-ABI level, and names no contract version, so it runs as the
+//! newest. Its `run-task` export dispatches on the
 //! task id so one component covers every containment path:
 //! `ok` succeeds · `boom` returns an orderly guest error · `trap` hits
 //! `unreachable` · `loop` spins forever (epoch deadline) · `grow` asks for
