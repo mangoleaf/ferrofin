@@ -483,8 +483,11 @@ licenses. Every artifact carries their notices in `THIRD-PARTY-NOTICES.txt`, gen
 `Cargo.lock` and the hand-kept notices in `about.hbs` by
 [`scripts/third-party-notices.sh`](scripts/third-party-notices.sh), beside
 [`contrib/debian/copyright`](contrib/debian/copyright): in `/usr/share/doc/ferrofin/` in the
-image and the `.deb`, and at the top of a release archive. The binary links libjpeg-turbo, so
-this software is based in part on the work of the Independent JPEG Group.
+image, the `.deb` and the AppImage, and at the top of a release archive. The AppImage adds the
+notices of the runtime that mounts it
+([`contrib/appimage/RUNTIME-NOTICES.txt`](contrib/appimage/RUNTIME-NOTICES.txt)), whose source is
+attached to the same release. The binary links libjpeg-turbo, so this software is based in part on
+the work of the Independent JPEG Group.
 
 ## Star history
 
