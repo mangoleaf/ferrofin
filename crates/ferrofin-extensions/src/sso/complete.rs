@@ -276,8 +276,9 @@ impl SsoService {
     }
 
     /// Writes the `AuthenticationFailed` activity entry a refused password
-    /// sign-in writes, for a sign-in as `name` from `remote_endpoint`: no
-    /// claim set, code or token goes in it (B15).
+    /// sign-in writes, for a sign-in as `name` from `remote_endpoint`, and
+    /// announces it as one is: no claim set, code or token goes in either
+    /// (B15).
     pub(super) async fn failed_sign_in(&self, name: &str, remote_endpoint: &str) {
         let entry = ActivityLogCreate {
             name: self
@@ -295,6 +296,9 @@ impl SsoService {
         // sign-in.
         if let Err(error) = self.activity.create_entry(entry).await {
             tracing::warn!(%error, activity_type = "AuthenticationFailed", "could not write the activity entry");
+        }
+        if let Some(events) = &self.events {
+            ferrofin_traits::events::announce_failed_sign_in(events.as_ref(), name).await;
         }
     }
 }

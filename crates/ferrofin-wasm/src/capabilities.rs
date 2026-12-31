@@ -1902,8 +1902,15 @@ pub fn set_user_data(
         playback_position_ticks: update.playback_position_ticks,
         ..Default::default()
     };
+    // `Import`, as upstream's sync plugins save.
+    let save = cx.user_data.save_user_data_with_reason(
+        uid,
+        iid,
+        &dto,
+        ferrofin_model::entities::UserDataSaveReason::Import,
+    );
     cx.handle
-        .block_on(cx.user_data.save_user_data(uid, iid, &dto))
+        .block_on(save)
         .map_err(|e| format!("user-data write failed: {e}"))
 }
 

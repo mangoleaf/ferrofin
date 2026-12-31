@@ -173,7 +173,8 @@ impl UserDataChangedSink for SessionUserDataSink {
 pub struct FerrofinUserDataManager {
     db: Database,
     config: Arc<dyn ServerConfigurationManager>,
-    save_listener: Arc<OnceLock<Weak<dyn UserDataSaveListener>>>,
+    /// The consumers of every save ([`Self::add_save_listener`]).
+    save_listeners: Arc<std::sync::RwLock<Vec<Weak<dyn UserDataSaveListener>>>>,
     /// Where saves are announced, set by the composition root once the
     /// session manager exists ([`Self::set_user_data_changed_sink`]). Unset
     /// (unit tests), they are announced nowhere.
@@ -210,7 +211,7 @@ impl FerrofinUserDataManager {
         Self {
             db,
             config,
-            save_listener: Arc::new(OnceLock::new()),
+            save_listeners: Arc::default(),
             changed: Arc::new(std::sync::OnceLock::new()),
             pending: Arc::new(Mutex::new(PendingChanges::default())),
             members: Arc::new(OnceLock::new()),
@@ -240,30 +241,62 @@ impl FerrofinUserDataManager {
         let _ = self.changed.set(sink);
     }
 
-    /// Attaches the NFO consumer without retaining a strong reference cycle.
+    /// Adds a consumer of every save (upstream's `UserDataSaved` handlers).
+    /// Held weakly, so one may hold this manager.
     ///
-    /// # Errors
-    /// Returns an error if startup tries to attach a second listener.
-    pub fn set_save_listener(
-        &self,
-        listener: Weak<dyn UserDataSaveListener>,
-    ) -> Result<(), ServiceError> {
-        self.save_listener
-            .set(listener)
-            .map_err(|_| ServiceError::backend("user-data save listener already attached"))
+    /// # Panics
+    /// If a holder of the list's lock panicked, which none does.
+    pub fn add_save_listener(&self, listener: Weak<dyn UserDataSaveListener>) {
+        self.save_listeners
+            .write()
+            .expect("save listeners lock poisoned")
+            .push(listener);
     }
 
     async fn notify_saved(&self, user_id: Uuid, item_id: Uuid, reason: UserDataSaveReason) {
+        let in_progress = reason == UserDataSaveReason::PlaybackProgress;
+        self.notify_listeners(user_id, item_id, reason, in_progress)
+            .await;
+    }
+
+    /// `in_progress`: a player's progress report made the save, whatever its
+    /// reason ([`UserDataSaveListener::hears_progress`]).
+    async fn notify_listeners(
+        &self,
+        user_id: Uuid,
+        item_id: Uuid,
+        reason: UserDataSaveReason,
+        in_progress: bool,
+    ) {
         self.record_change(user_id, item_id, reason);
-        let Some(listener) = self.save_listener.get().and_then(Weak::upgrade) else {
-            return;
+        let listeners: Vec<_> = {
+            let listeners = self
+                .save_listeners
+                .read()
+                .expect("save listeners lock poisoned");
+            listeners
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|listener| !in_progress || listener.hears_progress())
+                .collect()
         };
+        for listener in listeners {
+            Self::notify_listener(listener, user_id, item_id, reason).await;
+        }
+    }
+
+    async fn notify_listener(
+        listener: Arc<dyn UserDataSaveListener>,
+        user_id: Uuid,
+        item_id: Uuid,
+        reason: UserDataSaveReason,
+    ) {
         let mut notification = Box::pin(ferrofin_util::current_culture::scope(
             ferrofin_util::current_culture::capture(),
             async move {
                 if let Err(error) = listener.user_data_saved(user_id, item_id, reason).await {
                     // Source NfoUserDataSaver catches export errors after commit.
-                    tracing::warn!(%user_id, %item_id, %error, "user-data NFO saver failed");
+                    tracing::warn!(%user_id, %item_id, %error, "a consumer of saved user data failed");
                 }
             },
         ));
@@ -825,7 +858,8 @@ impl FerrofinUserDataManager {
         // after the progress and the stop save (`SessionManager.cs:
         // 1001-1006,1206-1211`).
         if row.played {
-            self.propagate_played_state(user_id, item_id, true, true)
+            let in_progress = reason == UserDataSaveReason::PlaybackProgress;
+            self.propagate_played_state(user_id, item_id, true, true, in_progress)
                 .await?;
         }
 
@@ -858,11 +892,12 @@ impl FerrofinUserDataManager {
         item_id: Uuid,
         played: bool,
         reset_position: bool,
+        in_progress: bool,
     ) -> Result<(), ServiceError> {
         if self.with_versions(&[item_id]).await?.is_empty() {
             return Ok(());
         }
-        self.propagate_to_versions(user_id, item_id, played, reset_position)
+        self.propagate_to_versions(user_id, item_id, played, reset_position, in_progress)
             .await
     }
 
@@ -891,6 +926,7 @@ impl FerrofinUserDataManager {
         item_id: Uuid,
         played: bool,
         reset_position: bool,
+        in_progress: bool,
     ) -> Result<(), ServiceError> {
         use crate::video_versions::{DbVersionReader, VersionRowReader as _, VersionRows};
         let reader = DbVersionReader(&self.db);
@@ -923,7 +959,8 @@ impl FerrofinUserDataManager {
             // Each version's save is a `TogglePlayed` `SaveUserData`
             // (`Video.PropagatePlayedState`), which the NFO saver and the
             // user's sessions hear too.
-            self.notify_saved(user_id, version, UserDataSaveReason::TogglePlayed)
+            let reason = UserDataSaveReason::TogglePlayed;
+            self.notify_listeners(user_id, version, reason, in_progress)
                 .await;
         }
         Ok(())
@@ -1037,7 +1074,7 @@ impl FerrofinUserDataManager {
                 // for every saved member: the first failure is answered.
                 if versioned.contains(&leaf) {
                     propagated = propagated.and(
-                        self.propagate_to_versions(user_id, leaf, played, true)
+                        self.propagate_to_versions(user_id, leaf, played, true, false)
                             .await,
                     );
                 }
@@ -1407,7 +1444,7 @@ impl FerrofinUserDataManager {
         self.notify_saved(user_id, item_id, UserDataSaveReason::TogglePlayed)
             .await;
         // `Video.MarkPlayed` → `PropagatePlayedState(user, true, resetPosition)`.
-        self.propagate_played_state(user_id, item_id, true, true)
+        self.propagate_played_state(user_id, item_id, true, true, false)
             .await?;
         // Read after the propagation, as `UpdatePlayedStatus` reads it.
         self.read_dto(item_id, user_id).await
@@ -1424,7 +1461,7 @@ impl FerrofinUserDataManager {
         self.notify_saved(user_id, item_id, UserDataSaveReason::TogglePlayed)
             .await;
         // `Video.MarkUnplayed` → `PropagatePlayedState(user, false, true)`.
-        self.propagate_played_state(user_id, item_id, false, true)
+        self.propagate_played_state(user_id, item_id, false, true, false)
             .await?;
         self.read_dto(item_id, user_id).await
     }
@@ -4684,8 +4721,7 @@ mod tests {
         });
         let listener: Arc<dyn UserDataSaveListener> = observer.clone();
         let weak = Arc::downgrade(&listener);
-        manager.set_save_listener(weak.clone()).unwrap();
-        assert!(manager.set_save_listener(weak.clone()).is_err());
+        manager.add_save_listener(weak.clone());
         manager
             .save_user_data(user, item, &favorite_dto())
             .await
@@ -4778,9 +4814,16 @@ mod tests {
             changed: tokio::sync::Notify::new(),
         });
         let listener: Arc<dyn UserDataSaveListener> = observer.clone();
-        manager
-            .set_save_listener(Arc::downgrade(&listener))
-            .unwrap();
+        manager.add_save_listener(Arc::downgrade(&listener));
+        // Another consumer hears of the save although the first one fails.
+        let second = Arc::new(NfoSaveObserver {
+            manager: Arc::clone(&manager),
+            seen: std::sync::Mutex::new(Vec::new()),
+            fail: false,
+            changed: tokio::sync::Notify::new(),
+        });
+        let second_listener: Arc<dyn UserDataSaveListener> = second.clone();
+        manager.add_save_listener(Arc::downgrade(&second_listener));
         manager
             .save_user_data_with_reason(
                 user,
@@ -4791,6 +4834,7 @@ mod tests {
             .await
             .unwrap();
         observer.wait_seen(1).await;
+        second.wait_seen(1).await;
         assert!(
             manager
                 .get_user_data_dto(item, user)
@@ -5013,7 +5057,7 @@ mod tests {
         });
         let listener: Arc<dyn UserDataSaveListener> = observer.clone();
         let weak = Arc::downgrade(&listener);
-        manager.set_save_listener(weak.clone()).unwrap();
+        manager.add_save_listener(weak.clone());
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             manager.save_user_data_with_reason(
@@ -5582,9 +5626,7 @@ mod tests {
             finished: tokio::sync::Notify::new(),
         });
         let listener: Arc<dyn UserDataSaveListener> = observer.clone();
-        manager
-            .set_save_listener(Arc::downgrade(&listener))
-            .unwrap();
+        manager.add_save_listener(Arc::downgrade(&listener));
         let previous = ferrofin_util::current_culture::capture();
         ferrofin_util::current_culture::scope(
             "sv".into(),
@@ -5759,7 +5801,7 @@ mod tests {
         let mgr = FerrofinUserDataManager::new(db, config());
         resume_at(&mgr, alt1, user, 1000).await;
 
-        mgr.propagate_played_state(user, primary, true, false)
+        mgr.propagate_played_state(user, primary, true, false, false)
             .await
             .unwrap();
 
@@ -6165,6 +6207,76 @@ mod tests {
         let sent = close_window(&mgr, &sink).await;
         assert_eq!(sent.len(), 2);
         assert_eq!(listed(&sent[1].1), [solo.simple().to_string()]);
+    }
+
+    /// The saves a listener is told of.
+    struct SaveLog {
+        progress: bool,
+        heard: std::sync::Mutex<Vec<(Uuid, UserDataSaveReason)>>,
+    }
+
+    #[async_trait]
+    impl UserDataSaveListener for SaveLog {
+        async fn user_data_saved(
+            &self,
+            _user: Uuid,
+            item: Uuid,
+            reason: UserDataSaveReason,
+        ) -> Result<(), ServiceError> {
+            self.heard.lock().unwrap().push((item, reason));
+            Ok(())
+        }
+        fn hears_progress(&self) -> bool {
+            self.progress
+        }
+    }
+
+    /// A watched video that plays again marks its other versions with every
+    /// progress report. Only a listener that hears those reports is told; each
+    /// is told when the playback ends.
+    #[tokio::test]
+    async fn what_a_progress_report_saves_reaches_only_listeners_that_hear_it() {
+        let db = test_db().await;
+        let user = Uuid::from_u128(1);
+        seed_user(&db, user).await;
+        let (primary, alt1, alt2) = version_group(&db).await;
+        let mgr = FerrofinUserDataManager::new(db, config());
+        mgr.mark_played(user, primary, None).await.unwrap();
+        let logs = [true, false].map(|progress| {
+            Arc::new(SaveLog {
+                progress,
+                heard: std::sync::Mutex::default(),
+            })
+        });
+        let listeners = logs
+            .each_ref()
+            .map(|log| Arc::clone(log) as Arc<dyn UserDataSaveListener>);
+        for listener in &listeners {
+            mgr.add_save_listener(Arc::downgrade(listener));
+        }
+        let heard = |log: usize| {
+            let mut heard = std::mem::take(&mut *logs[log].heard.lock().unwrap());
+            heard.sort_by_key(|(item, _)| *item);
+            heard
+        };
+        let versions = |reason| {
+            let toggled = UserDataSaveReason::TogglePlayed;
+            let mut saved = vec![(primary, reason), (alt1, toggled), (alt2, toggled)];
+            saved.sort_by_key(|(item, _)| *item);
+            saved
+        };
+
+        for reason in [
+            UserDataSaveReason::PlaybackProgress,
+            UserDataSaveReason::PlaybackFinished,
+        ] {
+            mgr.update_play_state_with_reason(user, primary, Some(10), reason)
+                .await
+                .unwrap();
+            assert_eq!(heard(0), versions(reason));
+            let finished = reason == UserDataSaveReason::PlaybackFinished;
+            assert_eq!(heard(1), if finished { versions(reason) } else { vec![] });
+        }
     }
 
     #[tokio::test]

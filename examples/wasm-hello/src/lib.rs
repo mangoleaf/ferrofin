@@ -300,9 +300,17 @@ impl Guest for HelloPlugin {
         }
     }
 
-    fn on_event(event_name: String, _event_json: String) {
+    fn on_event(event_name: String, event_json: String) {
         EVENTS_SEEN.fetch_add(1, Ordering::Relaxed);
         host::log(LogLevel::Debug, &format!("saw event {event_name}"));
+        // What a user did, for the end-to-end test to read back. A real sync
+        // plugin would send it to its service, and catch up in a task on what
+        // it missed.
+        if event_name == "UserDataSaved" {
+            if let Err(err) = host::set_state("last-user-data", Some(event_json.as_bytes())) {
+                host::log(LogLevel::Warn, &format!("set-state failed: {err}"));
+            }
+        }
         // What `get-config` answers inside an event, which the end-to-end
         // test reads back.
         if let Err(err) = host::set_state("event-config", Some(host::get_config().as_bytes())) {

@@ -33,7 +33,9 @@ use uuid::Uuid;
 
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::events::PLUGIN_INSTALLATION_CANCELLED;
+use ferrofin_traits::events::{
+    PLUGIN_INSTALLATION_CANCELLED, PLUGIN_INSTALLED, PLUGIN_UNINSTALLED, PLUGIN_UPDATED,
+};
 use ferrofin_traits::plugins::{
     PluginArtifactValidator, PluginDescriptor, PluginFilesHold, PluginImage, PluginImageSource,
     PluginManager, PluginUpdateInfo, ValidatedArtifact,
@@ -1156,6 +1158,64 @@ impl FerrofinPluginManager {
         }
     }
 
+    /// Writes the downloaded plugin `id` where the next start loads it from,
+    /// and answers which event announces that. Upgrades are the same filename
+    /// → overwrite. Known v1 edge: a manually-copied duplicate under another
+    /// filename would win or lose the boot-time duplicate-id skip
+    /// alphabetically.
+    fn stage_artifact(
+        &self,
+        id: Uuid,
+        wasm_dir: &Path,
+        bytes: &[u8],
+    ) -> Result<&'static str, ServiceError> {
+        std::fs::create_dir_all(wasm_dir)
+            .map_err(|e| ServiceError::backend(format!("create {}: {e}", wasm_dir.display())))?;
+        let file = format!("{id}.wasm");
+        let path = wasm_dir.join(&file);
+        let event = if self.find(id).is_some() || path.exists() {
+            PLUGIN_UPDATED
+        } else {
+            PLUGIN_INSTALLED
+        };
+        Self::atomic_write(&path, bytes)?;
+        // Live again, as `PopulateManifest` writes the new status over `Deleted`.
+        self.unmark_deleted_on_startup(file.as_ref())?;
+        Ok(event)
+    }
+
+    /// What the plugin `id` is called and its version: as this run installed
+    /// it, waiting for the restart, or else as loaded.
+    fn name_and_version(&self, id: Uuid) -> (Option<String>, Option<String>) {
+        let completed = self
+            .completed
+            .lock()
+            .expect("completed installations lock poisoned");
+        if let Some(installed) = completed.iter().rev().find(|package| package.id == id) {
+            return (installed.name.clone(), installed.version.clone());
+        }
+        let loaded = self.find(id).map(|plugin| &plugin.descriptor);
+        (
+            loaded.map(|plugin| plugin.name.clone()),
+            loaded.map(|plugin| plugin.version.clone()),
+        )
+    }
+
+    /// Publishes `event`, one of the plugin events of
+    /// [`ferrofin_traits::events`], for the plugin `id`.
+    async fn announce_plugin(
+        &self,
+        event: &str,
+        id: Uuid,
+        name: Option<&str>,
+        version: Option<&str>,
+    ) {
+        if let Some(events) = &self.events {
+            let payload = serde_json::json!({ "PluginId": id, "Name": name, "Version": version });
+            let _ = events.publish(event, &payload.to_string()).await;
+        }
+    }
+
     /// Records an installed plugin's declared egress (best-effort persist).
     fn record_installed_egress(&self, guid: Uuid, declared: Vec<String>) {
         let mut state = self.state.lock().expect("plugin state lock poisoned");
@@ -1581,6 +1641,7 @@ impl PluginManager for FerrofinPluginManager {
             let loaded = self.find(id).and_then(|plugin| plugin.artifact.clone());
             let staged = Some(wasm_dir.join(format!("{id}.wasm"))).filter(|path| path.exists());
             if loaded.is_some() || staged.is_some() {
+                let (name, version) = self.name_and_version(id);
                 let mut undeletable = Vec::new();
                 // A repository install, once loaded, is both: one attempt
                 // and one warning for it.
@@ -1664,6 +1725,8 @@ impl PluginManager for FerrofinPluginManager {
                     lifecycle.mark_restart_required();
                 }
                 tracing::info!(plugin = %id, "wasm plugin uninstalled; restart required");
+                self.announce_plugin(PLUGIN_UNINSTALLED, id, name.as_deref(), version.as_deref())
+                    .await;
                 return Ok(());
             }
         }
@@ -1905,14 +1968,7 @@ impl PluginManager for FerrofinPluginManager {
         self.warn_on_egress_growth(package.id, &chosen.version, &artifact.declared_egress);
 
         // 6. Commit: atomic write into the WASM host's load directory.
-        //    Upgrades are the same filename → overwrite. Known v1 edge: a
-        //    manually-copied duplicate under another filename would win or
-        //    lose the boot-time duplicate-id skip alphabetically.
-        std::fs::create_dir_all(wasm_dir)
-            .map_err(|e| ServiceError::backend(format!("create {}: {e}", wasm_dir.display())))?;
-        Self::atomic_write(&wasm_dir.join(format!("{}.wasm", package.id)), &bytes)?;
-        // Live again, as `PopulateManifest` writes the new status over `Deleted`.
-        self.unmark_deleted_on_startup(format!("{}.wasm", package.id).as_ref())?;
+        let event = self.stage_artifact(package.id, wasm_dir, &bytes)?;
 
         // Record the installed digest (see step 4b) + declared egress.
         self.record_installed_digest(package.id, &chosen.version, digest);
@@ -1934,7 +1990,9 @@ impl PluginManager for FerrofinPluginManager {
         );
 
         // After the restart is flagged: stopping the Update Plugins task can
-        // drop the install at this download, with the plugin already staged.
+        // drop the install here, with the plugin already staged.
+        self.announce_plugin(event, package.id, Some(name), Some(&chosen.version))
+            .await;
         self.replace_image(package).await;
         Ok(())
     }
@@ -2748,6 +2806,7 @@ mod tests {
     };
     use ferrofin_model::updates::RepositoryInfo;
     use ferrofin_traits::error::ServiceError;
+    use ferrofin_traits::events::{PLUGIN_INSTALLED, PLUGIN_UNINSTALLED, PLUGIN_UPDATED};
     use ferrofin_traits::plugins::{
         PluginDescriptor, PluginImage, PluginImageSource, PluginManager,
     };
@@ -4333,6 +4392,7 @@ mod tests {
 
     struct InstallRig {
         mgr: FerrofinPluginManager,
+        events: Arc<Published>,
         lifecycle: Arc<FlagLifecycle>,
         wasm_dir: std::path::PathBuf,
         _dirs: (tempfile::TempDir, tempfile::TempDir),
@@ -4354,6 +4414,7 @@ mod tests {
             artifact.to_vec(),
         );
         let lifecycle = Arc::new(FlagLifecycle(AtomicBool::new(false)));
+        let events = Arc::new(Published::default());
         let mgr = FerrofinPluginManager::new(Vec::new(), state_dir.path().to_path_buf())
             .with_installer(
                 wasm_dir.clone(),
@@ -4362,7 +4423,8 @@ mod tests {
                     abi: TEST_ABI,
                 }),
                 lifecycle.clone(),
-            );
+            )
+            .with_events(Arc::clone(&events) as Arc<dyn ferrofin_traits::events::EventManager>);
         mgr.set_repositories(vec![RepositoryInfo {
             name: Some("test".to_owned()),
             url: Some(format!("{base}/manifest.json")),
@@ -4372,11 +4434,50 @@ mod tests {
         .unwrap();
         InstallRig {
             mgr,
+            events,
             lifecycle,
             wasm_dir,
             _dirs: (state_dir, wasm_root),
             _stop: stop2,
         }
+    }
+
+    /// An install, one over it and the uninstall are announced (upstream's
+    /// `PluginInstalledEventArgs`, `PluginUpdatedEventArgs` and
+    /// `PluginUninstalledEventArgs`); a refused install is not.
+    #[tokio::test]
+    async fn what_becomes_of_a_plugin_is_announced() {
+        let artifact = b"pretend-wasm-bytes".to_vec();
+        let md5 = ferrofin_common::extensions::md5_hex(&artifact);
+        let rig = install_rig(&artifact, None, &md5, TEST_ABI, Ok(PKG_ID)).await;
+        for (name, version) in [
+            ("HelloPkg", Some("0.9.0")),
+            ("NoSuchPkg", None),
+            ("HelloPkg", None),
+        ] {
+            let installed = rig.mgr.install_package(name, None, version, None).await;
+            assert_eq!(installed.is_ok(), name == "HelloPkg");
+        }
+        rig.mgr.remove_plugin(PKG_ID).await.expect("uninstall");
+
+        let seen = rig.events.0.lock().unwrap();
+        let seen: Vec<(&str, serde_json::Value)> = seen
+            .iter()
+            .map(|(event, payload)| (event.as_str(), serde_json::from_str(payload).unwrap()))
+            .collect();
+        let plugin = |version: &str| {
+            serde_json::json!({
+                "PluginId": PKG_ID, "Name": "HelloPkg", "Version": version,
+            })
+        };
+        assert_eq!(
+            seen,
+            [
+                (PLUGIN_INSTALLED, plugin("0.9.0")),
+                (PLUGIN_UPDATED, plugin("0.10.0")),
+                (PLUGIN_UNINSTALLED, plugin("0.10.0")),
+            ]
+        );
     }
 
     #[tokio::test]

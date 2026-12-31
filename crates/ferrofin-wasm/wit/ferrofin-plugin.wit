@@ -1270,15 +1270,19 @@ world plugin {
     /// an export that is in use without its group, make the plugin invalid.
     ///
     /// - `library-background`: read the whole library, and any user's view of
-    ///   it, while no user is asking: `query-items`, `next-up`,
-    ///   `item-details`, `media-info`, `item-segments`, `item-lyrics`,
-    ///   `item-containers`, `container-items`, `similar-items` and `libraries`
-    ///   in a task, an event, a scan or a metadata lookup. Also to analyze items (`scan-targets`), and to be
-    ///   asked for the metadata of every item without being a named provider
-    ///   (`provider-info`). In a web request those functions need no group:
-    ///   they reach what the user asking may open.
+    ///   it, while no user is asking: `query-items`, `next-up`, `item-details`,
+    ///   `media-info`, `item-segments`, `item-lyrics`, `item-containers`,
+    ///   `container-items`, `similar-items` and `libraries` in a task, an
+    ///   event, a scan or a metadata lookup. Also to analyze items
+    ///   (`scan-targets`), and to be asked for the metadata of every item
+    ///   without being a named provider (`provider-info`). In a web request
+    ///   those functions need no group: they reach what the user asking may
+    ///   open. And to receive `LibraryChanged`, which names every item that
+    ///   changed.
     /// - `users`: list the users (`users`), and receive
-    ///   `AuthenticationSucceeded` and `UserUpdated`.
+    ///   `AuthenticationSucceeded`, `AuthenticationFailed`, `UserCreated`,
+    ///   `UserUpdated`, `UserPasswordChanged`, `UserLockedOut`, `UserDeleted`
+    ///   and `UserDataSaved`.
     /// - `now-playing`: list what is playing (`now-playing`), and receive
     ///   `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`,
     ///   `SessionStarted` and `SessionEnded`.
@@ -1372,17 +1376,40 @@ world plugin {
     /// Delivers one domain event. `event-name` is the server's stable event
     /// type name (`LibraryChanged`, `PlaybackStart`, …); `event-json` is its
     /// serialized payload. Called only while the plugin is enabled; a slow
-    /// consumer loses oldest events rather than slowing the server.
+    /// consumer loses events rather than slowing the server.
+    ///
     /// `LibraryChanged` is each batch of library changes the server
     /// announces, unfiltered by user, `LibraryUpdateDuration` seconds after
-    /// the batch's first change. `PlaybackProgress` is each report of a
+    /// the batch's first change: the ids in `ItemsAdded`, `ItemsUpdated` and
+    /// `ItemsRemoved`, without dashes. `PlaybackProgress` is each report of a
     /// client, and one a second in between while a session plays, with
-    /// `IsAutomated` true and an estimated position. `UserUpdated` follows a
-    /// change of a user's name, permissions, library access or parental
-    /// limits, and is that user's id alone, as a JSON string: read what they
-    /// may open again with `query-items`. None is sent when an LDAP sign-in
-    /// makes a user an administrator, or no longer one, or when too many
-    /// failed sign-ins lock an account.
+    /// `IsAutomated` true and an estimated position; `IsPaused` tells a pause.
+    ///
+    /// `UserUpdated` follows a change of a user's name, permissions, library
+    /// access or parental limits, and is that user's id alone, as a JSON
+    /// string: read what they may open again with `query-items`. None is sent
+    /// when an LDAP sign-in makes a user an administrator, or no longer one,
+    /// nor when an account is locked (`UserLockedOut`).
+    ///
+    /// `UserDataSaved` follows a change of what a user watched, liked or marked
+    /// as favorite: `UserId`, `ItemId`, the `Reason` (`PlaybackStart`,
+    /// `PlaybackFinished`, `TogglePlayed` (also each other version of a video
+    /// when one is marked or finished), `UpdateUserRating`, `UpdateUserData`,
+    /// or `Import` for a plugin's write) and what is stored now: `Played`,
+    /// `PlayCount`, `PlaybackPositionTicks`, `LastPlayedDate`, `IsFavorite`,
+    /// `Likes`. None follows a player's progress reports, nor `set-user-data`
+    /// in the plugin that called it. Do not answer an `Import` with a write:
+    /// another plugin may answer that one.
+    ///
+    /// `UserCreated`, `UserPasswordChanged`, `UserLockedOut` and `UserDeleted`
+    /// carry `UserId` and `UserName`; `AuthenticationFailed` the `UserName`
+    /// tried, at most 256 characters of what anybody may type (or the name of
+    /// the single sign-on provider, when it failed before it named anyone).
+    /// `PluginInstalled`, `PluginUpdated` and `PluginUninstalled` carry
+    /// `PluginId`, `Name` and `Version`, and take effect when the server
+    /// restarts. `PendingRestart` says that it needs to, and carries nothing.
+    ///
+    /// Events can be lost, so catch up in a task on what must not be missed.
     export on-event: func(event-name: string, event-json: string);
 
     /// Offers metadata for one library item when the library scanner

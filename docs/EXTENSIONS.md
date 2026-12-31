@@ -563,14 +563,14 @@ session.
 and the server refuses everything else: the call returns an error that names the missing
 group, and an event outside them is never delivered. Without any group a plugin can still log,
 keep its own state, fetch from its declared hosts, run its tasks, answer its own pages, read the
-limits of whoever asks for a page (`caller-limits`), hear that library items changed or a task
-ended, and be a [named metadata provider](#named-providers), which is asked for metadata and
+limits of whoever asks for a page (`caller-limits`), hear that a task ended, a plugin was
+installed or the server needs a restart, and be a [named metadata provider](#named-providers), which is asked for metadata and
 artwork wherever the library's settings enable it.
 
 | Group | What it opens |
 |---|---|
-| `library-background` | Reading the whole library, and any user's view of it, while no user is asking: `query-items`, `next-up`, `item-details`, `media-info`, `item-segments`, `item-lyrics`, `item-containers`, `container-items`, `similar-items` and `libraries` in a task, an event, a scan or a metadata lookup. Analyzing items (`scan-targets`). Being asked for the metadata of every item without being a named provider (`provider-info`). |
-| `users` | The names and ids of the server's users (`users`). The `AuthenticationSucceeded` event: who signed in, on which device, from where. The `UserUpdated` event: the id of a user whose name or permissions were changed. |
+| `library-background` | Reading the whole library, and any user's view of it, while no user is asking: `query-items`, `next-up`, `item-details`, `media-info`, `item-segments`, `item-lyrics`, `item-containers`, `container-items`, `similar-items` and `libraries` in a task, an event, a scan or a metadata lookup. Analyzing items (`scan-targets`). Being asked for the metadata of every item without being a named provider (`provider-info`). The `LibraryChanged` event: the ids of the items added, updated and removed. |
+| `users` | The names and ids of the server's users (`users`). The `AuthenticationSucceeded` event: who signed in, on which device, from where. The `AuthenticationFailed` event: the name a refused sign-in tried. The `UserUpdated` event: the id of a user whose name or permissions were changed. The events `UserCreated`, `UserPasswordChanged`, `UserLockedOut` and `UserDeleted`: that user's id and name. The `UserDataSaved` event: what any user marks as watched, a favorite or liked, and starts or finishes watching. |
 | `now-playing` | What is playing and who plays it (`now-playing`). The events `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`, `SessionStarted` and `SessionEnded`. |
 | `watch-state-write` | `set-user-data`: marking an item watched, a favorite, or partly watched. |
 | `messages` | Nothing yet. |
@@ -1029,7 +1029,10 @@ within that it reads the library without a group: for an administrator, all of i
   `PlaybackStart`, `PlaybackProgress` and `PlaybackStopped` name the
   user, the device, the client, the item and the position. `SessionStarted`, `SessionEnded`
   and `AuthenticationSucceeded` carry the session: the user, the device's name and id, the
-  client, and the address it connects from. `UserUpdated` carries a user's id and nothing else.
+  client, and the address it connects from. `AuthenticationFailed` carries the name tried, which
+  can be a password typed into the wrong field. `UserUpdated` carries a user's id and nothing else;
+  the events of an account created, locked, deleted or given a new password carry its id and name.
+  `UserDataSaved` tells, as it happens, what every user watches, likes and marks as favorite.
   `users` lists every account by name, with who administers the server, and `now-playing` who
   plays what in which app, without a device or an address.
   `query-items` and `next-up` also tell it,
@@ -1126,15 +1129,33 @@ Plugins receive server events (`LibraryChanged`, `PlaybackStart`, task completio
 ones about people only with [their group](#declared-access)) through the `on-event` export via a bounded per-plugin queue
 (`FERROFIN_WASM_EVENT_QUEUE_CAPACITY`, default 256) — a slow guest loses events rather
 than slowing the server; the database, not the event stream, is the source of truth.
-`LibraryChanged` carries each batch of library changes the server announces (scans, metadata
-edits, deletions, playlists and collections), unfiltered by user, `LibraryUpdateDuration`
-seconds after the batch's first change, as Jellyfin's `LibraryChangedNotifier` sends its
-batches; a batch holds at most 2000 items. `PlaybackProgress` comes with each report of a
-client, and once a second in between for every session that plays, with `IsAutomated` true
-and an estimated position: a plugin that counts or records reports skips those. `UserUpdated`
-follows a change of a user's name, permissions, library access or parental limits, so a plugin
-that keeps what a user may see reads it again; none is sent when an LDAP sign-in makes a user
-an administrator, or no longer one, or when too many failed sign-ins lock an account.
+The server log says how many a plugin lost (`wasm plugin event queue full; events dropped`): at
+the first one, then at most once a minute, with the next event it is sent. An event that happens
+while the server restarts reaches nobody: a plugin that must not miss a change also catches up in a
+task.
+
+| Event | When | Payload |
+|---|---|---|
+| `LibraryChanged` | Each batch of library changes the server announces (scans, metadata edits, deletions, playlists and collections), unfiltered by user, `LibraryUpdateDuration` seconds after its first change, as Jellyfin's `LibraryChangedNotifier` sends them; at most 2000 items | `ItemsAdded`, `ItemsUpdated`, `ItemsRemoved`; the folders they are in, `FoldersAddedTo`, `FoldersRemovedFrom` and `CollectionFolders`; `IsEmpty`. The ids are without dashes |
+| `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped` | Each report of a client. A playing session also has a `PlaybackProgress` once a second in between, with `IsAutomated` true and an estimated position: a plugin that counts or records reports skips those | The session, the item, the position, `IsPaused` |
+| `SessionStarted`, `SessionEnded`, `AuthenticationSucceeded` | A device connects, leaves or signs in | The session |
+| `UserDataSaved` | What a user watched, liked or marked as favorite is stored. Not for a player's progress reports, and not to the plugin whose `set-user-data` stored it | `UserId`, `ItemId`, `Reason` (below) and what is stored now: `Played`, `PlayCount`, `PlaybackPositionTicks`, `LastPlayedDate`, `IsFavorite`, `Likes` |
+| `UserUpdated` | A user's name, permissions, library access or parental limits change, so a plugin that keeps what a user may see reads it again. Not when an LDAP sign-in makes a user an administrator, or no longer one, nor when an account is locked, which is a `UserLockedOut` | The user's id alone, as a JSON string |
+| `UserCreated`, `UserPasswordChanged`, `UserLockedOut`, `UserDeleted` | An account is created, gets a new password, is locked by too many failed sign-ins, or is deleted | `UserId`, `UserName` |
+| `AuthenticationFailed` | A sign-in is refused | `UserName`: the first 256 characters of the name tried, which anybody may type; the provider's name when a single sign-on fails before it names anyone |
+| `PluginInstalled`, `PluginUpdated`, `PluginUninstalled` | An administrator installs a plugin, installs it over an earlier one, or uninstalls it. It takes effect at the next restart | `PluginId`, `Name`, `Version` |
+| `PendingRestart` | The first change since the server started that needs a restart | None |
+| `TaskCompleted`, `RefreshProgress` | A scheduled task ends; a library refresh moves on | The task's result; the library and its percentage |
+
+The `Reason` of a `UserDataSaved` is `PlaybackStart`, `PlaybackFinished`, `TogglePlayed` (watched
+or unwatched by hand, and each other version of a video when one is marked or finished),
+`UpdateUserRating` (a favorite or a like), `UpdateUserData` (a client's own edit) or `Import` (a
+plugin's write). A plugin that syncs with another service can tell what a
+person did from what another plugin copied. It should not answer an `Import` with a write: another
+plugin may answer that one, and neither would stop.
+
+A plugin built for 0.5.0 is sent the events there were then: `LibraryChanged`, the playback and
+session events, `AuthenticationSucceeded`, `UserUpdated`, `TaskCompleted` and `RefreshProgress`.
 
 Authoring: any language that targets the WASM component model. **Start from the
 template**: [`ferrofin-plugin-template`](https://github.com/mangoleaf/ferrofin-plugin-template)

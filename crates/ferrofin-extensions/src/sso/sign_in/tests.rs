@@ -234,7 +234,8 @@ impl Harness {
             Arc::clone(&activity) as Arc<dyn ActivityManager>,
             Arc::new(ferrofin_core::LocalizationManager::default()),
             published_url.map(str::to_owned),
-        );
+        )
+        .with_events(Arc::clone(&events) as Arc<dyn ferrofin_traits::events::EventManager>);
         sso.save_oidc_provider("fake", fake_provider(&fake, edit))
             .await
             .expect("the provider saves");

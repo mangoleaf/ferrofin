@@ -128,8 +128,18 @@ impl Group {
             // is asked about every scanned item.
             "query-items" | "next-up" | "item-details" | "media-info" | "item-segments"
             | "item-lyrics" | "item-containers" | "container-items" | "similar-items"
-            | "libraries" | "scan-targets" | "metadata-lookup" => Self::LibraryBackground,
-            "users" | "AuthenticationSucceeded" | "UserUpdated" => Self::Users,
+            | "libraries" | "scan-targets" | "metadata-lookup" | "LibraryChanged" => {
+                Self::LibraryBackground
+            }
+            "users"
+            | "AuthenticationSucceeded"
+            | "AuthenticationFailed"
+            | "UserCreated"
+            | "UserUpdated"
+            | "UserDeleted"
+            | "UserPasswordChanged"
+            | "UserLockedOut"
+            | "UserDataSaved" => Self::Users,
             "now-playing" | "PlaybackStart" | "PlaybackProgress" | "PlaybackStopped"
             | "SessionStarted" | "SessionEnded" => Self::NowPlaying,
             "set-user-data" => Self::WatchStateWrite,

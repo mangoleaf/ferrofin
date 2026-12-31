@@ -21,7 +21,7 @@ use crate::bindings::{HostState, Plugin, PluginPre, types};
 pub const PLUGIN_ABI: &str = "ferrofin:plugin@0.6.0";
 
 /// The contract [`v0_5`] adapts.
-const ABI_0_5: &str = "ferrofin:plugin@0.5.0";
+pub(crate) const ABI_0_5: &str = "ferrofin:plugin@0.5.0";
 
 /// Every contract version this build loads, newest first. A repository
 /// manifest's `targetAbi` must be one of them.

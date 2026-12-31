@@ -252,3 +252,55 @@ async fn a_reports_own_item_is_the_events_media_info() {
         serde_json::json!({ "Id": song, "ExtraType": "ThemeSong" })
     );
 }
+
+/// Every report says whether the playback is paused (C#
+/// `PlaybackProgressEventArgs.IsPaused`); a stop is not a pause.
+#[tokio::test]
+async fn pausing_and_resuming_shows_in_the_events() {
+    let db = test_db().await;
+    let (mgr, events) = manager_with_events(&db);
+    let started = record_event(&events, "PlaybackStart");
+    let progressed = record_event(&events, "PlaybackProgress");
+    let stopped = record_event(&events, "PlaybackStopped");
+    let user = seed_named_user(&db, Uuid::new_v4(), "viewer").await;
+    let session_id = mgr
+        .log_session_activity("Web", "1.0", "dev-pause", "TV", "e", Some(&user))
+        .await
+        .unwrap()
+        .id;
+    let item = Uuid::new_v4();
+    crate::test_support::seed_named_item(&db, item, BaseItemKind::Movie, "Film").await;
+    mgr.on_playback_start(&PlaybackStartInfo {
+        session_id: session_id.clone(),
+        item_id: item,
+        ..PlaybackStartInfo::default()
+    })
+    .await
+    .unwrap();
+    for is_paused in [false, true, false, true] {
+        let report = PlaybackProgressInfo {
+            session_id: session_id.clone(),
+            item_id: item,
+            position_ticks: Some(10),
+            is_paused,
+            ..PlaybackProgressInfo::default()
+        };
+        mgr.on_playback_progress(&report, false).await.unwrap();
+    }
+    mgr.on_playback_stopped(&PlaybackStopInfo {
+        session_id,
+        item_id: item,
+        position_ticks: Some(10),
+        ..PlaybackStopInfo::default()
+    })
+    .await
+    .unwrap();
+
+    let paused = |seen: &std::sync::Mutex<Vec<serde_json::Value>>| -> Vec<serde_json::Value> {
+        let seen = seen.lock().unwrap();
+        seen.iter().map(|event| event["IsPaused"].clone()).collect()
+    };
+    assert_eq!(paused(&started), [false]);
+    assert_eq!(paused(&progressed), [false, true, false, true]);
+    assert_eq!(paused(&stopped), [false]);
+}

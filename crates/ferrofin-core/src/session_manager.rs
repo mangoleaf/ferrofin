@@ -96,7 +96,7 @@ use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::devices::{DeviceManager, DeviceQuery};
 use ferrofin_traits::dto::DtoService;
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::events::EventManager;
+use ferrofin_traits::events::{EventManager, announce_failed_sign_in};
 use ferrofin_traits::library::{
     LibraryManager, MediaSourceManager, MusicManager, UserDataManager, UserManager,
 };
@@ -491,6 +491,18 @@ struct PlaybackSession {
     application_version: Option<String>,
     /// The item the session shows as playing, shared with the session.
     now_playing_item: Option<Arc<NowPlayingItem>>,
+}
+
+/// What a playback event says of the playback itself
+/// ([`playback_event_payload`]).
+struct PlaybackMoment<'a> {
+    position_ticks: Option<i64>,
+    /// `PlaybackProgressEventArgs.IsPaused`. A stop is not a pause.
+    is_paused: bool,
+    play_session_id: Option<&'a str>,
+    /// Whether the server estimated the position instead of a client
+    /// reporting it.
+    is_automated: bool,
 }
 
 impl PlaybackSession {
@@ -1110,14 +1122,17 @@ impl FerrofinSessionManager {
                 payloads.push(playback_event_payload(
                     &PlaybackSession::of(s),
                     progress.item_id,
-                    s.play_state.position_ticks,
                     playing.and_then(NowPlayingItem::media_info).as_ref(),
                     playing
                         .and_then(|item| item.row.as_ref())
                         .map(playback_library_item)
                         .as_ref(),
-                    progress.play_session_id.as_deref(),
-                    true,
+                    &PlaybackMoment {
+                        position_ticks: s.play_state.position_ticks,
+                        is_paused: s.play_state.is_paused,
+                        play_session_id: progress.play_session_id.as_deref(),
+                        is_automated: true,
+                    },
                 ));
                 if s.play_state.play_method != Some(PlayMethod::Transcode) {
                     not_transcoding.push(s.device_id.clone());
@@ -2288,11 +2303,14 @@ impl SessionManager for FerrofinSessionManager {
         let payload = playback_event_payload(
             &session,
             info.item_id,
-            info.position_ticks,
             media_info.as_ref(),
             library_item.as_ref(),
-            info.play_session_id.as_deref(),
-            false,
+            &PlaybackMoment {
+                position_ticks: info.position_ticks,
+                is_paused: info.is_paused,
+                play_session_id: info.play_session_id.as_deref(),
+                is_automated: false,
+            },
         );
         let _ = self.event_manager.publish("PlaybackStart", &payload).await;
         self.raise(SessionEvent::PlaybackStart);
@@ -2382,11 +2400,14 @@ impl SessionManager for FerrofinSessionManager {
         let payload = playback_event_payload(
             &session,
             info.item_id,
-            info.position_ticks,
             media_info.as_ref(),
             library_item.as_ref(),
-            info.play_session_id.as_deref(),
-            is_automated,
+            &PlaybackMoment {
+                position_ticks: info.position_ticks,
+                is_paused: info.is_paused,
+                play_session_id: info.play_session_id.as_deref(),
+                is_automated,
+            },
         );
         let _ = self
             .event_manager
@@ -2501,11 +2522,14 @@ impl SessionManager for FerrofinSessionManager {
         let payload = playback_event_payload(
             &session,
             info.item_id,
-            info.position_ticks,
             media_info.as_ref(),
             library_item.as_ref(),
-            info.play_session_id.as_deref(),
-            false,
+            &PlaybackMoment {
+                position_ticks: info.position_ticks,
+                is_paused: false,
+                play_session_id: info.play_session_id.as_deref(),
+                is_automated: false,
+            },
         );
         let _ = self
             .event_manager
@@ -2842,7 +2866,14 @@ impl SessionManager for FerrofinSessionManager {
         &self,
         request: &AuthenticationRequest,
     ) -> Result<AuthenticationResultData, ServiceError> {
-        self.authenticate_internal(request, true).await
+        let result = self.authenticate_internal(request, true).await;
+        // Whatever refused it, as the dashboard's entry (`UserController`'s
+        // handler writes that one).
+        if result.is_err() {
+            let name = request.username.as_deref().unwrap_or_default();
+            announce_failed_sign_in(self.event_manager.as_ref(), name).await;
+        }
+        result
     }
 
     async fn authenticate_direct(
@@ -3604,11 +3635,9 @@ fn envelope_text(message_type: SessionMessageType, data: &str) -> Result<String,
 fn playback_event_payload(
     session: &PlaybackSession,
     item_id: Uuid,
-    position_ticks: Option<i64>,
     media_info: Option<&serde_json::Value>,
     library_item: Option<&serde_json::Value>,
-    play_session_id: Option<&str>,
-    is_automated: bool,
+    moment: &PlaybackMoment<'_>,
 ) -> String {
     serde_json::json!({
         "SessionId": session.id,
@@ -3617,11 +3646,12 @@ fn playback_event_payload(
         "DeviceName": session.device_name,
         "ClientName": session.client,
         "ItemId": item_id,
-        "PositionTicks": position_ticks,
+        "PositionTicks": moment.position_ticks,
+        "IsPaused": moment.is_paused,
         "MediaInfo": media_info,
         "Item": library_item,
-        "PlaySessionId": play_session_id,
-        "IsAutomated": is_automated,
+        "PlaySessionId": moment.play_session_id,
+        "IsAutomated": moment.is_automated,
     })
     .to_string()
 }

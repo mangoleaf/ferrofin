@@ -1676,6 +1676,14 @@ pub fn built_for(version: &str, fixture: &str) -> Vec<u8> {
     wat::parse_str(fixture.replacen("(component", &imports, 1)).expect("fixture WAT must compile")
 }
 
+/// `fixture` analyzing no item, which needs `library-background` whatever else
+/// a plugin does.
+pub fn analyzing_nothing(fixture: &str) -> String {
+    let one = "(i32.store (i32.const 1156) (i32.const 1))";
+    assert!(fixture.contains(one));
+    fixture.replace(one, "(i32.store (i32.const 1156) (i32.const 0))")
+}
+
 /// `fixture`, which declares every access group, declaring `groups` instead.
 pub fn declaring(fixture: &str, groups: &[&str]) -> String {
     let word = |n: usize| {
@@ -2039,5 +2047,137 @@ pub fn armed(handle: tokio::runtime::Handle) -> Collaborators {
         }),
         media_segments: Arc::new(RecordingSegments::default()),
         plugins: Arc::new(EnabledStub(b"{}".to_vec())),
+    }
+}
+
+/// A `run-task` branch for the fixture: 'c'fg answers err(the string `on-event`
+/// kept at 2240, as ptr and len).
+pub const KEPT_STRING_TASK: &str = r";; 'c'fg
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 99))
+        (then
+          (i32.store (i32.const 768) (i32.const 1))
+          (i32.store (i32.const 772) (i32.load (i32.const 2240)))
+          (i32.store (i32.const 776) (i32.load (i32.const 2244)))
+          (return (i32.const 768))))
+      ;; len-4 ids dispatch on the first byte";
+
+/// `fixture` keeping the payload of the last event, which [`kept_event`] reads.
+pub fn keeping_event(fixture: &str) -> String {
+    fixture
+        .replace(
+            "(global.set $events (i32.add (global.get $events) (i32.const 1))))",
+            "(i32.store (i32.const 2240) (local.get $pp))
+             (i32.store (i32.const 2244) (local.get $pl)))",
+        )
+        .replace(";; len-4 ids dispatch on the first byte", KEPT_STRING_TASK)
+}
+
+/// The payload of the last event `plugin`, [`keeping_event`], was sent: empty
+/// for none. Asked after what was sent before, which the queue keeps in order.
+pub async fn kept_event(plugin: &ferrofin_wasm::LoadedPlugin) -> String {
+    plugin
+        .run_task_for_test("cfg".to_owned())
+        .await
+        .unwrap_err()
+}
+
+/// Has the same data for every user and item, counts the reads of it, and tells
+/// `listener` of each save as the server's manager does.
+#[derive(Default)]
+pub struct AnnouncingUserData {
+    pub listener: std::sync::OnceLock<Arc<dyn ferrofin_traits::library::UserDataSaveListener>>,
+    favorite: std::sync::atomic::AtomicBool,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl AnnouncingUserData {
+    pub fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[async_trait::async_trait]
+impl ferrofin_traits::library::UserDataManager for AnnouncingUserData {
+    async fn save_user_data(
+        &self,
+        _user_id: Uuid,
+        _item_id: Uuid,
+        _user_data: &UpdateUserItemDataDto,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("saved with a reason")
+    }
+    async fn save_user_data_with_reason(
+        &self,
+        user_id: Uuid,
+        item_id: Uuid,
+        user_data: &UpdateUserItemDataDto,
+        reason: ferrofin_model::entities::UserDataSaveReason,
+    ) -> Result<(), ServiceError> {
+        if let Some(favorite) = user_data.is_favorite {
+            self.favorite
+                .store(favorite, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(listener) = self.listener.get() {
+            listener.user_data_saved(user_id, item_id, reason).await?;
+        }
+        Ok(())
+    }
+    async fn get_user_data_dto(
+        &self,
+        _item_id: Uuid,
+        _user_id: Uuid,
+    ) -> Result<Option<UserItemDataDto>, ServiceError> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(UserItemDataDto {
+            rating: None,
+            played_percentage: None,
+            unplayed_item_count: None,
+            playback_position_ticks: 70,
+            play_count: 2,
+            is_favorite: self.favorite.load(std::sync::atomic::Ordering::Relaxed),
+            likes: Some(false),
+            last_played_date: Some("2026-12-31T20:15:00Z".parse().unwrap()),
+            played: true,
+            key: String::new(),
+            item_id: Uuid::nil(),
+        }))
+    }
+    async fn get_user_data_batch(
+        &self,
+        _item_ids: &[Uuid],
+        _user_id: Uuid,
+    ) -> Result<std::collections::HashMap<Uuid, UserItemDataDto>, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn update_play_state(
+        &self,
+        _user_id: Uuid,
+        _item_id: Uuid,
+        _reported_position_ticks: Option<i64>,
+    ) -> Result<bool, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn mark_played(
+        &self,
+        _user_id: Uuid,
+        _item_id: Uuid,
+        _date_played: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<UserItemDataDto, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn mark_unplayed(
+        &self,
+        _user_id: Uuid,
+        _item_id: Uuid,
+    ) -> Result<UserItemDataDto, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn reset_playback_stream_selections(
+        &self,
+        _user_id: Uuid,
+        _item_id: Uuid,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
     }
 }

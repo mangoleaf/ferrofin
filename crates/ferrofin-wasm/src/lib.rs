@@ -31,6 +31,7 @@ mod page_access;
 mod people;
 pub mod runtime;
 mod surroundings;
+mod watch_state;
 
 pub use contract::{PLUGIN_ABI, SUPPORTED_ABIS};
 
@@ -57,7 +58,11 @@ use ferrofin_model::entities::ImageType;
 use ferrofin_model::extensions::order_by_language_descending;
 use ferrofin_providers::destination::PrivateAllowList;
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::events::{EventSubscriber, ITEMS_CHANGED, consumer_done};
+use ferrofin_traits::events::{
+    AUTHENTICATION_FAILED, EventSubscriber, ITEMS_CHANGED, PENDING_RESTART, PLUGIN_INSTALLED,
+    PLUGIN_UNINSTALLED, PLUGIN_UPDATED, USER_CREATED, USER_DELETED, USER_LOCKED_OUT,
+    USER_PASSWORD_CHANGED, consumer_done,
+};
 use ferrofin_traits::page_rules::PageRules;
 use ferrofin_traits::plugins::{
     PluginConfigPage, PluginDescriptor, PluginManager, PluginOfferedItemStore, RegisteredPlugin,
@@ -69,9 +74,8 @@ use crate::bindings::types::PageAccess;
 use crate::contract::{Guest, GuestPre, Refused, abi_version, unsupported_reason};
 use crate::runtime::{EPOCH_TICK, InstanceSpec, RuntimeHandle};
 
-/// The domain events forwarded to every enabled plugin's `on-event` export —
-/// exactly the set the server's event manager publishes today. Extend this list
-/// as new publish sites land (plan §3).
+/// The domain events forwarded to every enabled plugin's `on-event` export,
+/// whatever contract it was built for. A new event goes to [`NEWER_EVENTS`].
 pub const FORWARDED_EVENTS: [&str; 10] = [
     "LibraryChanged",
     "RefreshProgress",
@@ -84,6 +88,25 @@ pub const FORWARDED_EVENTS: [&str; 10] = [
     "UserUpdated",
     "TaskCompleted",
 ];
+
+/// The events a plugin built for 0.6.0 or later receives as well. An older
+/// one goes on receiving what it was built for.
+pub const NEWER_EVENTS: [&str; 9] = [
+    USER_CREATED,
+    USER_DELETED,
+    USER_PASSWORD_CHANGED,
+    USER_LOCKED_OUT,
+    AUTHENTICATION_FAILED,
+    PLUGIN_INSTALLED,
+    PLUGIN_UPDATED,
+    PLUGIN_UNINSTALLED,
+    PENDING_RESTART,
+];
+
+/// The event for a saved play state, favorite or like, also for plugins built
+/// for 0.6.0 or later. It never crosses the bus: it is built only while a
+/// plugin that may have it is enabled ([`WasmPluginHost::watch_state_listener`]).
+pub const USER_DATA_SAVED: &str = "UserDataSaved";
 
 /// The bus event a [`FORWARDED_EVENTS`] name is delivered from. A plugin's
 /// `LibraryChanged` is every batch of library changes, unfiltered — the
@@ -424,6 +447,37 @@ impl LoadedPlugin {
     /// an export or a forwarded event, or `name` needs none.
     fn may_use(&self, name: &str) -> bool {
         access::Group::behind(name).is_none_or(|group| self.access.contains(&group))
+    }
+
+    /// Whether the event `name` goes to the plugin.
+    fn receives(&self, name: &str) -> bool {
+        self.may_use(name) && (FORWARDED_EVENTS.contains(&name) || self.abi != contract::ABI_0_5)
+    }
+
+    /// Whether the plugin is enabled, and its configuration, read again once
+    /// they are older than [`EVENT_CACHE_TTL`].
+    async fn event_state(&self, plugin_manager: &dyn PluginManager) -> (bool, Arc<str>) {
+        if let Some(state) = self.cached_event_state() {
+            return state;
+        }
+        let id = self.descriptor.id;
+        let enabled = matches!(
+            plugin_manager.get_plugin(id).await,
+            Ok(Some(descriptor)) if descriptor.enabled
+        );
+        let config: Arc<str> = if enabled {
+            plugin_manager
+                .get_plugin_configuration(id)
+                .await
+                .map_or_else(
+                    |_| Arc::from("{}"),
+                    |bytes| String::from_utf8_lossy(&bytes).into(),
+                )
+        } else {
+            Arc::from("{}")
+        };
+        self.store_event_state(enabled, Arc::clone(&config));
+        (enabled, config)
     }
 
     /// Drives `run-task` directly with an empty config snapshot, bypassing
@@ -879,8 +933,9 @@ impl WasmPluginHost {
         out
     }
 
-    /// Subscribes every loaded plugin to the [`FORWARDED_EVENTS`] on the
-    /// event manager (`LibraryChanged` from the notifier's batches, see
+    /// Subscribes every loaded plugin to the [`FORWARDED_EVENTS`] and, built
+    /// for a newer contract than 0.5.0, to the [`NEWER_EVENTS`] on the event
+    /// manager (`LibraryChanged` from the notifier's batches, see
     /// `bus_event`). Delivery follows the composition root's established
     /// non-blocking pattern: the consumer spawns, checks the enabled flag,
     /// and `try_send`s into the plugin's bounded queue — publication never
@@ -890,8 +945,8 @@ impl WasmPluginHost {
         events: &dyn EventSubscriber,
         plugin_manager: &Arc<dyn PluginManager>,
     ) {
-        for event_name in FORWARDED_EVENTS {
-            for plugin in self.plugins.iter().filter(|p| p.may_use(event_name)) {
+        for event_name in FORWARDED_EVENTS.into_iter().chain(NEWER_EVENTS) {
+            for plugin in self.plugins.iter().filter(|p| p.receives(event_name)) {
                 let plugin = Arc::clone(plugin);
                 let plugin_manager = Arc::clone(plugin_manager);
                 events.subscribe(
@@ -910,29 +965,15 @@ impl WasmPluginHost {
                             return consumer_done();
                         }
                         // Slow path (once per TTL): refresh the snapshot
-                        // off-thread (the manager calls are async), cache it,
-                        // then deliver.
+                        // off-thread (the manager calls are async), then
+                        // deliver.
                         let plugin = Arc::clone(&plugin);
                         let plugin_manager = Arc::clone(&plugin_manager);
                         let payload = payload.to_owned();
                         tokio::spawn(async move {
-                            let enabled = matches!(
-                                plugin_manager.get_plugin(plugin.descriptor.id).await,
-                                Ok(Some(descriptor)) if descriptor.enabled
-                            );
-                            let config: Arc<str> = if enabled {
-                                plugin_manager
-                                    .get_plugin_configuration(plugin.descriptor.id)
-                                    .await
-                                    .map_or_else(
-                                        |_| Arc::from("{}"),
-                                        |bytes| String::from_utf8_lossy(&bytes).into(),
-                                    )
-                            } else {
-                                Arc::from("{}")
-                            };
-                            plugin.store_event_state(enabled, Arc::clone(&config));
-                            if enabled {
+                            if let (true, config) =
+                                plugin.event_state(plugin_manager.as_ref()).await
+                            {
                                 plugin.runtime.deliver_event(event_name, &payload, config);
                             }
                         });
@@ -943,6 +984,27 @@ impl WasmPluginHost {
                 );
             }
         }
+    }
+
+    /// Sends [`USER_DATA_SAVED`] to the plugins that may have it, for each
+    /// save the user-data manager reports to the answer.
+    #[must_use]
+    pub fn watch_state_listener(
+        &self,
+        plugin_manager: &Arc<dyn PluginManager>,
+        user_data: &Arc<dyn ferrofin_traits::library::UserDataManager>,
+    ) -> Arc<dyn ferrofin_traits::library::UserDataSaveListener> {
+        Arc::new(watch_state::WatchStateListener {
+            plugins: self
+                .plugins
+                .iter()
+                .filter(|plugin| plugin.receives(USER_DATA_SAVED))
+                .cloned()
+                .collect(),
+            plugin_manager: Arc::clone(plugin_manager),
+            user_data: Arc::clone(user_data),
+            turn: tokio::sync::Mutex::default(),
+        })
     }
 }
 
