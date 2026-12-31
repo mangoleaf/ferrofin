@@ -1127,6 +1127,7 @@ async fn a_host_wait_cut_at_the_deadline_fails_the_call_as_an_overrun() {
         }),
         media_segments: Arc::new(common::RecordingSegments::default()),
         plugins: manager(),
+        ..common::armed(tokio::runtime::Handle::current())
     });
     let plugin = &host.plugins()[0];
 
@@ -1412,6 +1413,7 @@ async fn metadata_lookup_flows_through_the_adapter_and_caches_the_gate() {
         }),
         media_segments: std::sync::Arc::new(common::RecordingSegments::default()),
         plugins: manager(),
+        ..common::armed(tokio::runtime::Handle::current())
     });
     assert!(providers[0].is_enabled().await);
     assert!(providers[0].lookup(&lookup).await.unwrap().is_none());
@@ -2134,6 +2136,7 @@ async fn a_library_disabled_analyzer_item_is_offered_once_its_library_allows_it(
         user_data: Arc::new(common::StubUserData),
         dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
+        ..common::armed(tokio::runtime::Handle::current())
     });
     let task = host.analysis_task(&plugins, offered).unwrap();
     let progress = ferrofin_core::TaskProgress::default();
@@ -2223,6 +2226,7 @@ fn analysis_collaborators(
         user_data: Arc::new(common::StubUserData),
         dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
+        ..common::armed(tokio::runtime::Handle::current())
     }
 }
 
@@ -2989,6 +2993,7 @@ async fn analyzer_retains_a_host_skipped_write_even_when_library_is_reenabled_be
         user_data: Arc::new(common::StubUserData),
         dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
+        ..common::armed(tokio::runtime::Handle::current())
     });
     let task = host.analysis_task(&plugins, offered).unwrap();
     let progress = ferrofin_core::TaskProgress::default();
@@ -3126,6 +3131,7 @@ async fn state_only_analyzer_is_not_advertised_or_blocked_as_a_segment_producer(
         user_data: Arc::new(common::StubUserData),
         dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
+        ..common::armed(tokio::runtime::Handle::current())
     });
     let task = host
         .analysis_task(&plugins, offered_store(&records))

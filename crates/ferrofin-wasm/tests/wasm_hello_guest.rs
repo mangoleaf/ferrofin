@@ -242,6 +242,7 @@ async fn real_guest_loads_runs_and_reports_rss() {
         library: library.clone(),
         media_segments: segment_store.clone(),
         plugins: Arc::new(EnabledStub(b"{}".to_vec())),
+        ..common::armed(tokio::runtime::Handle::current())
     });
     let (report_url, report_server) = one_shot_http("200 OK", b"ok");
     let manager_with_report: Arc<dyn PluginManager> = Arc::new(EnabledStub(
@@ -505,6 +506,7 @@ async fn a_real_guest_reads_every_field_of_an_item() {
     // What the summary says of each, then what every item's details hold.
     let details = [
         r#"people: [ ItemPerson { name: "Kristen Wiig", role: None, kind: "Actor", }, ]"#,
+        r#"chapters: [ ItemChapter { name: Some( "The heist", ), start-ticks: 600000000, image-tag: Some( "c1", ), }, ]"#,
         r#"image-tags: [ ( "Backdrop", "b2", ), ( "Backdrop", "b1", ), ( "Primary", "p1", ), ]"#,
         r#"ItemVersion { container: Some( "mkv", ), size: Some( 7000000000, ), bitrate: Some( 9000000, )"#,
         r#"ItemStream { kind: "Video", codec: Some( "hevc", ), language: Some( "eng", ), width: Some( 3840, ), height: Some( 2160, ), video-range: Some( "HDR10", ), channels: None, audio-profile: None, }"#,
@@ -564,6 +566,167 @@ async fn a_real_guest_reads_every_field_of_an_item() {
     }
     let (status, _) = page(uuid::Uuid::from_u128(0xdead), user).await;
     assert_eq!(status, 404);
+}
+
+/// A page of the reference plugin shows what surrounds a film: its segments,
+/// lyrics and poster, the collection and playlist it is in, what is similar and
+/// the libraries. A film above the user's limit is missing from each list and
+/// its total, a stranger's playlist is in none, and an administrator's key finds
+/// the film but not the playlist.
+#[tokio::test(flavor = "multi_thread")]
+// One film with everything around it: splitting it would build it twice.
+#[allow(clippy::too_many_lines)]
+async fn a_real_guest_reads_what_surrounds_an_item() {
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_traits::library::UserManager as _;
+    use ferrofin_traits::persistence::{ItemPersistenceService as _, LinkedChildrenService as _};
+    let Some(host) = loaded_guest().await else {
+        return;
+    };
+
+    let [
+        root,
+        folders,
+        shelf,
+        heat,
+        ronin,
+        casino,
+        crime,
+        evening,
+        private,
+    ] = [11, 12, 13, 14, 15, 16, 17, 18, 19].map(uuid::Uuid::from_u128);
+    let db = ferrofin_db::test_support::test_db().await;
+    let id = |id: uuid::Uuid| Some(ferrofin_db::store::guid_to_db(id));
+    let folder = |own: uuid::Uuid, name: &str, kind, parent| BaseItemEntity {
+        is_folder: true,
+        parent_id: parent,
+        ..common::item_row(own, name, kind)
+    };
+    let movie = |own: uuid::Uuid, name: &str, rating| BaseItemEntity {
+        parent_id: id(shelf),
+        top_parent_id: id(shelf),
+        inherited_parental_rating_value: Some(rating),
+        official_rating: Some(if rating > 0 { "R" } else { "G" }.to_owned()),
+        ..common::item_row(own, name, BaseItemKind::Movie)
+    };
+    let playlist = |own: uuid::Uuid, name: &str, open: bool| BaseItemEntity {
+        path: Some(format!("/data/playlists/{name}")),
+        data: Some(format!(
+            r#"{{"OwnerUserId":"{}","OpenAccess":{open}}}"#,
+            uuid::Uuid::from_u128(0x57a9)
+        )),
+        ..folder(own, name, BaseItemKind::Playlist, id(folders))
+    };
+    let rows = [
+        folder(root, "root", BaseItemKind::AggregateFolder, None),
+        folder(folders, "Media", BaseItemKind::UserRootFolder, None),
+        folder(shelf, "Films", BaseItemKind::CollectionFolder, id(folders)),
+        movie(heat, "Heat", 0),
+        movie(ronin, "Ronin", 0),
+        movie(casino, "Casino", 17),
+        // Sorted by another name than it shows.
+        BaseItemEntity {
+            sort_name: Some("films of crime".to_owned()),
+            ..folder(crime, "Crime", BaseItemKind::BoxSet, id(folders))
+        },
+        playlist(evening, "Evening", true),
+        playlist(private, "Private", false),
+    ];
+    let roots = ferrofin_core::RootFolderIds {
+        user_root: folders,
+        aggregate: root,
+    };
+    let library = common::persisted_library(&db, &rows, Some(roots)).await;
+    let items = ferrofin_core::FerrofinItemPersistenceService::new(db.clone());
+    for film in [heat, ronin, casino] {
+        items.set_ancestors(film, &[shelf, root]).await.unwrap();
+        let genre = (
+            i32::from(ferrofin_db::enums::ItemValueType::Genre),
+            "Crime".to_owned(),
+        );
+        items.save_item_values(film, &[genre]).await.unwrap();
+    }
+    let pictures = tempfile::tempdir().unwrap();
+    let poster = pictures.path().join("poster.png");
+    image::RgbImage::new(600, 900).save(&poster).unwrap();
+    let poster = ferrofin_traits::options::ItemImageInfo {
+        path: poster.to_string_lossy().into_owned(),
+        image_type: ferrofin_model::entities::ImageType::Primary,
+        date_modified: chrono::DateTime::UNIX_EPOCH,
+        width: 600,
+        height: 900,
+        blur_hash: None,
+    };
+    items.save_item_images(heat, &[poster]).await.unwrap();
+    let links = ferrofin_core::FerrofinLinkedChildrenService::new(db.clone());
+    for (container, member) in [
+        (crime, casino),
+        (crime, heat),
+        (evening, ronin),
+        (evening, heat),
+        (evening, casino),
+        (private, heat),
+    ] {
+        links
+            .upsert_linked_child(container, member, 0)
+            .await
+            .unwrap();
+    }
+    let users = Arc::new(ferrofin_core::FerrofinUserManager::new(db.clone()));
+    let mut user = users.create_user("viewer").await.unwrap();
+    user.max_parental_rating_score = Some(10);
+    users.update_user(&user).await.unwrap();
+    let lyrics = common::StubLyrics::default();
+    *lyrics.stored.lock().unwrap() = Some(ferrofin_model::lyrics::LyricDto {
+        lyrics: vec![ferrofin_model::lyrics::LyricLine {
+            text: "New dawn".to_owned(),
+            start: Some(10_000_000),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let repository = ferrofin_core::FerrofinItemRepository::new(
+        db.clone(),
+        Arc::new(ferrofin_core::ItemTypeLookup::new()),
+    );
+    host.set_runtime_collaborators(Collaborators {
+        library,
+        users,
+        lyrics: Arc::new(lyrics),
+        linked_children: Arc::new(links),
+        similar_items: Arc::new(ferrofin_core::FerrofinSimilarItemsManager::new(
+            db,
+            Arc::new(repository.with_root_ids(roots)),
+        )),
+        images: common::image_processor(&pictures.path().join("cache")),
+        ..common::armed(tokio::runtime::Handle::current())
+    });
+
+    let page = async |item: uuid::Uuid, user_id: Option<uuid::Uuid>| {
+        get(&host, "/around", &format!("id={item}"), user_id).await
+    };
+    let own = |lists: &str| {
+        format!(
+            "Intro 50000000-900000000\nSome(10000000) New dawn\nin Some(2)\n{lists}\n\
+             library Films Some(\"movies\")\nposter [ff, d8, ff]\n"
+        )
+    };
+    let user = user.id.parse().ok();
+    let (status, text) = page(heat, user).await;
+    assert_eq!(status, 200, "{text}");
+    let lists = "Evening Some(2): Ronin, Heat\nCrime Some(1): Heat\nsimilar: Ronin";
+    assert_eq!(text, own(lists));
+    assert_eq!(page(casino, user).await.0, 404, "above their limit");
+    assert_eq!(page(private, user).await.0, 404, "a stranger's playlist");
+
+    // An administrator's key.
+    let (_, text) = page(heat, None).await;
+    assert!(
+        text.contains("in Some(2)\nEvening Some(3): Ronin, Heat, Casino\n")
+            && text.contains("Crime Some(2): Casino, Heat\nsimilar: ")
+            && !text.contains("Private"),
+        "{text}"
+    );
 }
 
 /// A page of the reference plugin lists a series' episodes by season and

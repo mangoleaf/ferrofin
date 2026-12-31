@@ -27,6 +27,7 @@ pub mod capabilities;
 pub mod contract;
 mod page_access;
 pub mod runtime;
+mod surroundings;
 
 pub use contract::{PLUGIN_ABI, SUPPORTED_ABIS};
 

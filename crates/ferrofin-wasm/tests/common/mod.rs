@@ -343,6 +343,8 @@ impl LibraryManager for OneMovieLibrary {
 /// Segment stub: records deletes and creates.
 #[derive(Default)]
 pub struct RecordingSegments {
+    /// How many more segments than one every item has.
+    pub more: Mutex<usize>,
     pub deleted: Mutex<Vec<(Uuid, String)>>,
     pub created: Mutex<Vec<(MediaSegmentDto, String)>>,
     /// A plugin uninstalled just before a producer's output is kept, which is
@@ -407,11 +409,20 @@ impl MediaSegmentManager for RecordingSegments {
     }
     async fn get_segments(
         &self,
-        _item_id: Uuid,
-        _type_filter: Option<&[MediaSegmentType]>,
-        _filter_by_provider: bool,
+        item_id: Uuid,
+        type_filter: Option<&[MediaSegmentType]>,
+        filter_by_provider: bool,
     ) -> Result<Vec<MediaSegmentDto>, ServiceError> {
-        Ok(Vec::new())
+        // Every type, of the providers the library uses.
+        assert_eq!((type_filter, filter_by_provider), (None, true));
+        let intro = MediaSegmentDto {
+            id: Uuid::nil(),
+            item_id,
+            type_: MediaSegmentType::Intro,
+            start_ticks: 50_000_000,
+            end_ticks: 900_000_000,
+        };
+        Ok(vec![intro; 1 + *self.more.lock().unwrap()])
     }
     async fn has_segments(&self, _item_id: Uuid) -> Result<bool, ServiceError> {
         Ok(false)
@@ -669,10 +680,19 @@ impl ferrofin_traits::dto::DtoService for StubDto {
             .iter()
             .map(|item| BaseItemDto {
                 id: Uuid::parse_str(&item.id).unwrap(),
+                name: item.name.clone(),
                 people: Some(vec![credit.clone()]),
                 image_tags: Some([(ImageType::Primary, "p1".to_owned())].into()),
                 backdrop_image_tags: Some(vec!["b2".to_owned(), "b1".to_owned()]),
                 media_sources: Some(versions.clone()),
+                chapters: Some(vec![ferrofin_model::entities_media::ChapterInfo {
+                    start_position_ticks: 600_000_000,
+                    name: Some("The heist".to_owned()),
+                    image_path: Some("/cache/chapter.jpg".to_owned()),
+                    image_tag: Some("c1".to_owned()),
+                    ..Default::default()
+                }]),
+                collection_type: Some(ferrofin_model::data::CollectionType::movies),
                 user_data: user
                     .filter(|_| options.enable_user_data)
                     .map(|_| UserItemDataDto {
@@ -923,6 +943,8 @@ use ferrofin_traits::subtitles::{SubtitleResponse, SubtitleSearchRequest};
 /// Recording/panic stub for the G2 write capabilities.
 #[derive(Default)]
 pub struct StubLyrics {
+    /// The lyrics every item has.
+    pub stored: Mutex<Option<LyricDto>>,
     /// The recorded write calls (method, item-id, detail).
     pub writes: Mutex<Vec<(String, String, String)>>,
 }
@@ -931,7 +953,7 @@ pub struct StubLyrics {
 #[allow(clippy::unimplemented)]
 impl ferrofin_traits::stubs::LyricManager for StubLyrics {
     async fn get_lyrics(&self, _item_id: Uuid) -> Result<Option<LyricDto>, ServiceError> {
-        unimplemented!("stub")
+        Ok(self.stored.lock().unwrap().clone())
     }
     async fn search_lyrics(&self, _item_id: Uuid) -> Result<Vec<RemoteLyricInfoDto>, ServiceError> {
         unimplemented!("stub")
@@ -1311,7 +1333,10 @@ pub async fn persisted_library(
             persistence,
             Arc::new(ferrofin_core::FerrofinPeopleRepository::new(db.clone())),
         )
-        .with_visibility(Arc::new(visibility)),
+        .with_visibility(Arc::new(visibility))
+        .with_chapters(Arc::new(ferrofin_core::FerrofinChapterRepository::new(
+            db.clone(),
+        ))),
     )
 }
 
@@ -1430,12 +1455,97 @@ pub fn host_state(collaborators: Arc<std::sync::OnceLock<Collaborators>>) -> Hos
     }
 }
 
+/// Collections and playlists that all hold `members`. The rest panics: it runs
+/// against the real managers.
+#[derive(Default)]
+pub struct StubRelations {
+    pub members: Vec<Uuid>,
+}
+
+#[async_trait::async_trait]
+#[allow(clippy::unimplemented)]
+impl ferrofin_traits::persistence::LinkedChildrenService for StubRelations {
+    async fn get_linked_children_ids(
+        &self,
+        _parent_id: Uuid,
+        _child_type: Option<i32>,
+    ) -> Result<Vec<Uuid>, ServiceError> {
+        Ok(self.members.clone())
+    }
+    async fn find_artists(
+        &self,
+        _artist_names: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<BaseItemEntity>>, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn get_manual_linked_parent_ids(
+        &self,
+        _child_id: Uuid,
+        _parent_type: Option<BaseItemKind>,
+    ) -> Result<Vec<Uuid>, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn reroute_linked_children(
+        &self,
+        _from_child_id: Uuid,
+        _to_child_id: Uuid,
+    ) -> Result<Vec<Uuid>, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn upsert_linked_child(
+        &self,
+        _parent_id: Uuid,
+        _child_id: Uuid,
+        _child_type: i32,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+}
+
+#[async_trait::async_trait]
+#[allow(clippy::unimplemented)]
+impl ferrofin_traits::library::SimilarItemsManager for StubRelations {
+    async fn get_similar_items(
+        &self,
+        _item_id: Uuid,
+        _exclude_artist_ids: &[Uuid],
+        _user_id: Option<Uuid>,
+        _dto_options: &DtoOptions,
+        _limit: Option<i32>,
+    ) -> Result<Option<Vec<BaseItemEntity>>, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn get_movie_recommendations(
+        &self,
+        _user_id: Option<Uuid>,
+        _parent_id: Uuid,
+        _category_limit: i32,
+        _item_limit: i32,
+        _dto_options: &DtoOptions,
+    ) -> Result<Vec<ferrofin_traits::library::SimilarItemsRecommendation>, ServiceError> {
+        unimplemented!("stub")
+    }
+}
+
+/// The server's own image processor, keeping what it makes in `cache`.
+pub fn image_processor(
+    cache: &std::path::Path,
+) -> Arc<dyn ferrofin_traits::drawing::ImageProcessor> {
+    Arc::new(ferrofin_drawing::ImageProcessor::new(
+        Arc::new(ferrofin_drawing::ImageCrateEncoder::new()),
+        cache.to_string_lossy().into_owned(),
+    ))
+}
+
 /// Collaborators of stubs, on `handle`.
 pub fn armed(handle: tokio::runtime::Handle) -> Collaborators {
     Collaborators {
         lyrics: std::sync::Arc::new(StubLyrics::default()),
         subtitles: std::sync::Arc::new(StubSubtitles::default()),
         collections: std::sync::Arc::new(StubCollections::default()),
+        linked_children: Arc::new(StubRelations::default()),
+        similar_items: Arc::new(StubRelations::default()),
+        images: image_processor(std::path::Path::new("/nonexistent")),
 
         media_streams: std::sync::Arc::new(StubStreams),
         extractor: std::sync::Arc::new(StubExtractor::default()),

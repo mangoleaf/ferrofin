@@ -106,8 +106,9 @@ impl Guest for HelloPlugin {
 
     fn declared_access() -> Vec<String> {
         // All the host lets this plugin do beyond what every plugin may: the
-        // analyze task reads the library and writes a segment. The
-        // `/movies` page needs neither, as it reads for whoever asks.
+        // analyze task reads the library and writes a segment, and the
+        // `/around` page reads a poster. The pages need no group for the rest,
+        // as they read for whoever asks.
         vec!["library-background".to_owned(), "media-content".to_owned()]
     }
 
@@ -197,10 +198,21 @@ impl Guest for HelloPlugin {
                 }
             }
             // Everything the host tells about one item (`?id=…`), as text: its
-            // summary, then its cast, images and file versions.
+            // summary, then its cast, images, chapters and file versions.
             ("GET", "/item") => {
                 let id = request.query.trim_start_matches("id=").to_owned();
                 match describe_item(id) {
+                    Ok(text) => text_response(text),
+                    Err(refusal) => {
+                        host::log(LogLevel::Debug, &format!("item refused: {refusal}"));
+                        json_response(404, "{\"error\":\"no such item\"}")
+                    }
+                }
+            }
+            // What surrounds one item (`?id=…`), as text.
+            ("GET", "/around") => {
+                let id = request.query.trim_start_matches("id=").to_owned();
+                match describe_surroundings(&id) {
                     Ok(text) => text_response(text),
                     Err(refusal) => {
                         host::log(LogLevel::Debug, &format!("item refused: {refusal}"));
@@ -397,6 +409,44 @@ fn describe_item(id: String) -> Result<String, String> {
     })?
     .items;
     Ok(format!("{summaries:#?}\n{details:#?}"))
+}
+
+/// An item's segments and lyrics, the collections and playlists it is in with
+/// what they hold, what is similar to it, its poster's size and the libraries:
+/// all as whoever asks may see them.
+fn describe_surroundings(id: &str) -> Result<String, String> {
+    let names = |items: &[ItemSummary]| {
+        let names: Vec<_> = items.iter().map(|item| item.name.as_str()).collect();
+        names.join(", ")
+    };
+    let everyone = ItemScope::Server;
+    let mut text = String::new();
+    for segment in host::item_segments(id)? {
+        let (from, to) = (segment.start_ticks, segment.end_ticks);
+        text.push_str(&format!("{} {from}-{to}\n", segment.segment_type));
+    }
+    for line in host::item_lyrics(id)? {
+        text.push_str(&format!("{:?} {}\n", line.start_ticks, line.text));
+    }
+    let containers = host::item_containers(id, &everyone, 0, 100)?;
+    text.push_str(&format!("in {:?}\n", containers.total));
+    for container in containers.items {
+        let held = host::container_items(&container.id, &everyone, 0, 100)?;
+        let total = held.total;
+        let held = names(&held.items);
+        text.push_str(&format!("{} {total:?}: {held}\n", container.name));
+    }
+    let similar = host::similar_items(id, &everyone, 10)?;
+    text.push_str(&format!("similar: {}\n", names(&similar)));
+    for library in host::libraries(&everyone)? {
+        let kind = library.collection_type;
+        text.push_str(&format!("library {} {kind:?}\n", library.name));
+    }
+    match host::item_image(id, "Primary", 0, 300) {
+        Ok(jpeg) => text.push_str(&format!("poster {:02x?}\n", &jpeg[..3])),
+        Err(missing) => text.push_str(&format!("{missing}\n")),
+    }
+    Ok(text)
 }
 
 /// A series' episodes, read page by page. The host answers and counts only
