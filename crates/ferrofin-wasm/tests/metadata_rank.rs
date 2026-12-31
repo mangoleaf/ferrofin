@@ -146,6 +146,7 @@ async fn load_host(plugins: &Path) -> WasmPluginHost {
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
         handle: tokio::runtime::Handle::current(),
         library: Arc::new(common::OneMovieLibrary {

@@ -135,6 +135,7 @@ fn collaborators(
         plugins: Arc::new(EnabledStub(b"{}".to_vec())),
         users: std::sync::Arc::new(common::StubUsers),
         user_data: std::sync::Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: std::sync::Arc::new(common::StubTv),
     }
 }
@@ -794,6 +795,7 @@ fn recorded_query_rig() -> (Collaborators, std::sync::Arc<common::OneMovieLibrar
 
             users: std::sync::Arc::new(common::StubUsers),
             user_data: std::sync::Arc::new(common::StubUserData),
+            dto: std::sync::Arc::new(common::StubDto::default()),
             tv: std::sync::Arc::new(common::StubTv),
             handle: tokio::runtime::Handle::current(),
             library: library.clone(),
@@ -870,9 +872,7 @@ impl TwoLibraries {
         use ferrofin_db::store::guid_to_db;
         use ferrofin_model::data::BaseItemKind;
         use ferrofin_traits::library::UserManager;
-        use ferrofin_traits::persistence::{
-            ItemPersistenceService, ItemRepository, LinkedChildrenService,
-        };
+        use ferrofin_traits::persistence::{ItemPersistenceService, LinkedChildrenService};
 
         let db = ferrofin_db::test_support::test_db().await;
         let names = [
@@ -931,41 +931,40 @@ impl TwoLibraries {
             data: Some(format!(r#"{{"OwnerUserId":"{owner}"}}"#)),
             ..row(name, BaseItemKind::Playlist, Some("Media Folders"))
         };
-        let persistence = Arc::new(ferrofin_core::FerrofinItemPersistenceService::new(
-            db.clone(),
-        ));
-        persistence
-            .save_items(&vec![
-                row("root", BaseItemKind::AggregateFolder, None),
-                row("Media Folders", BaseItemKind::UserRootFolder, None),
-                row(
-                    "Shown",
-                    BaseItemKind::CollectionFolder,
-                    Some("Media Folders"),
-                ),
-                row(
-                    "Hidden",
-                    BaseItemKind::CollectionFolder,
-                    Some("Media Folders"),
-                ),
-                movie("A hidden movie", "Hidden"),
-                movie("B hidden movie", "Hidden"),
-                movie("Restricted", "Shown"),
-                movie("Visible", "Shown"),
-                movie("Hidden twin", "Hidden"),
-                movie("Shown twin", "Shown"),
-                row("Mixed", BaseItemKind::BoxSet, Some("Media Folders")),
-                row("Secret", BaseItemKind::BoxSet, Some("Media Folders")),
-                playlist("Own", &user.id),
-                playlist("Private", &Uuid::new_v4().to_string()),
-            ])
-            .await
-            .unwrap();
-        persistence
+        let rows = vec![
+            row("root", BaseItemKind::AggregateFolder, None),
+            row("Media Folders", BaseItemKind::UserRootFolder, None),
+            row(
+                "Shown",
+                BaseItemKind::CollectionFolder,
+                Some("Media Folders"),
+            ),
+            row(
+                "Hidden",
+                BaseItemKind::CollectionFolder,
+                Some("Media Folders"),
+            ),
+            movie("A hidden movie", "Hidden"),
+            movie("B hidden movie", "Hidden"),
+            movie("Restricted", "Shown"),
+            movie("Visible", "Shown"),
+            movie("Hidden twin", "Hidden"),
+            movie("Shown twin", "Shown"),
+            row("Mixed", BaseItemKind::BoxSet, Some("Media Folders")),
+            row("Secret", BaseItemKind::BoxSet, Some("Media Folders")),
+            playlist("Own", &user.id),
+            playlist("Private", &Uuid::new_v4().to_string()),
+        ];
+        let roots = ferrofin_core::RootFolderIds {
+            user_root: ids["Media Folders"],
+            aggregate: ids["root"],
+        };
+        let library = common::persisted_library(&db, &rows, Some(roots)).await;
+        ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
             .set_primary_version_id(ids["Shown twin"], Some(ids["Hidden twin"]))
             .await
             .unwrap();
-        let links = ferrofin_core::FerrofinLinkedChildrenService::new(db.clone());
+        let links = ferrofin_core::FerrofinLinkedChildrenService::new(db);
         for (container, member) in [
             ("Mixed", "A hidden movie"),
             ("Mixed", "B hidden movie"),
@@ -982,30 +981,7 @@ impl TwoLibraries {
                 .unwrap();
         }
 
-        let items: Arc<dyn ItemRepository> = Arc::new(
-            ferrofin_core::FerrofinItemRepository::new(
-                db.clone(),
-                Arc::new(ferrofin_core::ItemTypeLookup::new()),
-            )
-            .with_root_ids(ferrofin_core::RootFolderIds {
-                user_root: ids["Media Folders"],
-                aggregate: ids["root"],
-            }),
-        );
-        let visibility = Arc::new(ferrofin_core::item_visibility::ItemVisibility::new(
-            db.clone(),
-            items.clone(),
-            Arc::new(ferrofin_core::LocalizationManager::new("US")),
-            "/data".to_owned(),
-        ));
-        let library = ferrofin_core::FerrofinLibraryManager::new(
-            items,
-            Arc::new(ferrofin_core::FerrofinItemCountService::new(db.clone())),
-            persistence,
-            Arc::new(ferrofin_core::FerrofinPeopleRepository::new(db)),
-        )
-        .with_visibility(visibility);
-        let mut cx = collaborators(Arc::new(library), Arc::new(RecordingSegments::default()));
+        let mut cx = collaborators(library, Arc::new(RecordingSegments::default()));
         cx.users = users;
         Self {
             cx: Arc::new(std::sync::OnceLock::from(cx)),
@@ -1094,7 +1070,10 @@ type HostCall = fn(&mut HostState, &ItemIds, &str, String) -> Result<(), String>
 
 /// Every host function that names an item, and what a user needs for it over
 /// the HTTP API beyond a sign-in.
-const ITEM_CALLS: [(&str, Needs, HostCall); 12] = [
+const ITEM_CALLS: [(&str, Needs, HostCall); 13] = [
+    ("item-details", Needs::Nothing, |host, _, _, item| {
+        host.item_details(vec![item]).map(drop)
+    }),
     ("media-info", Needs::Nothing, |host, _, _, item| {
         host.media_info(item).map(drop)
     }),
@@ -1196,7 +1175,7 @@ const LIBRARY_READS: [(&str, HostCall); 2] = [
 /// The access group a function of the tables above needs.
 fn group_for(function: &str) -> Group {
     match function.split(',').next().unwrap() {
-        "query-items" | "next-up" | "media-info" => Group::LibraryBackground,
+        "query-items" | "next-up" | "item-details" | "media-info" => Group::LibraryBackground,
         "set-user-data" => Group::WatchStateWrite,
         "create-collection" | "update-collection" => Group::OwnLists,
         _ => Group::MediaContent,
@@ -1284,6 +1263,68 @@ async fn a_users_request_opens_only_what_the_user_may() {
         })
         .await;
     assert!(answers.is_empty(), "{answers:#?}");
+}
+
+/// `item-details` answers one entry per id, in the order asked, and nothing for
+/// no ids. One bad id, or one too many, fails the call.
+#[tokio::test(flavor = "multi_thread")]
+async fn item_details_answers_the_ids_asked_in_their_order() {
+    let server = TwoLibraries::new().await;
+    server
+        .acting_for(Caller::Background, |host, ids, _| {
+            let mut ask = |ids: Vec<String>| {
+                host.item_details(ids)
+                    .map(|items| items.into_iter().map(|item| item.id).collect::<Vec<_>>())
+            };
+            let (a, b) = (ids["Visible"].clone(), ids["A hidden movie"].clone());
+            assert_eq!(ask(vec![]), Ok(vec![]));
+            let order = vec![b.clone(), a.clone(), b];
+            assert_eq!(ask(order.clone()), Ok(order));
+            let missing = Uuid::from_u128(0xdead).to_string();
+            assert_eq!(
+                ask(vec![a.clone(), missing.clone()]),
+                Err(format!("no such library item {missing}"))
+            );
+            assert_eq!(
+                ask(vec!["Visible".to_owned()]),
+                Err("item-id `Visible` is not a valid UUID".to_owned())
+            );
+            assert_eq!(ask(vec![a.clone(); 100]).map(|all| all.len()), Ok(100));
+            assert_eq!(
+                ask(vec![a; 101]),
+                Err("at most 100 items per call".to_owned())
+            );
+        })
+        .await;
+}
+
+/// The versions and credits of an item are the ones the person asking may see:
+/// the projection is told who that is, and nobody for a call of the plugin's
+/// own or an administrator's.
+#[tokio::test(flavor = "multi_thread")]
+async fn item_details_are_projected_for_the_person_asking() {
+    let TwoLibraries { cx, user, ids } = TwoLibraries::new().await;
+    let mut cx = Arc::into_inner(cx).unwrap().into_inner().unwrap();
+    let dto = Arc::new(common::StubDto::default());
+    cx.dto = dto.clone();
+    let cx = Arc::new(std::sync::OnceLock::from(cx));
+    let server = TwoLibraries { cx, user, ids };
+    for caller in [server.as_user(), Caller::Administrator, Caller::Background] {
+        let read = |host: &mut HostState, ids: &ItemIds, _: &str| {
+            host.item_details(vec![ids["Visible"].clone()]).unwrap()
+        };
+        let details = server.acting_for(caller, read).await;
+        let person = &details[0].people[0];
+        assert_eq!(
+            (person.name.as_str(), person.kind.as_str()),
+            ("Kristen Wiig", "Actor")
+        );
+        assert_eq!(person.role, None, "an empty role is none");
+    }
+    assert_eq!(
+        *dto.users.lock().unwrap(),
+        [Some(server.user.clone()), None, None]
+    );
 }
 
 /// A write everyone sees needs the permission the user would need for it over
@@ -1696,6 +1737,7 @@ async fn analysis_capabilities_cap_resolve_and_extract() {
         analysis: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         users: std::sync::Arc::new(common::StubUsers),
         user_data: std::sync::Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: std::sync::Arc::new(common::StubTv),
         handle: tokio::runtime::Handle::current(),
         library: std::sync::Arc::new(common::OneMovieLibrary {
@@ -1808,6 +1850,7 @@ async fn write_family_caps_ownership_and_plumbing() {
         analysis: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         users: std::sync::Arc::new(common::StubUsers),
         user_data: std::sync::Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: std::sync::Arc::new(common::StubTv),
         handle: tokio::runtime::Handle::current(),
         library: std::sync::Arc::new(common::OneMovieLibrary {

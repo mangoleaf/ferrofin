@@ -1056,6 +1056,7 @@ async fn a_host_wait_cut_at_the_deadline_fails_the_call_as_an_overrun() {
         analysis: Arc::new(tokio::sync::Semaphore::new(0)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
         handle: tokio::runtime::Handle::current(),
         library: Arc::new(common::OneMovieLibrary {
@@ -1340,6 +1341,7 @@ async fn metadata_lookup_flows_through_the_adapter_and_caches_the_gate() {
 
         users: std::sync::Arc::new(common::StubUsers),
         user_data: std::sync::Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: std::sync::Arc::new(common::StubTv),
         handle: tokio::runtime::Handle::current(),
         library: std::sync::Arc::new(common::OneMovieLibrary {
@@ -2067,6 +2069,7 @@ async fn a_library_disabled_analyzer_item_is_offered_once_its_library_allows_it(
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
     });
     let task = host.analysis_task(&plugins, offered).unwrap();
@@ -2155,6 +2158,7 @@ fn analysis_collaborators(
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
     }
 }
@@ -2920,6 +2924,7 @@ async fn analyzer_retains_a_host_skipped_write_even_when_library_is_reenabled_be
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
     });
     let task = host.analysis_task(&plugins, offered).unwrap();
@@ -3056,6 +3061,7 @@ async fn state_only_analyzer_is_not_advertised_or_blocked_as_a_segment_producer(
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
     });
     let task = host

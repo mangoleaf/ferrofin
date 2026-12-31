@@ -241,6 +241,7 @@ async fn armed_capabilities_flow_through_the_trait_with_provider_scoping() {
 
         users: std::sync::Arc::new(common::StubUsers),
         user_data: std::sync::Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: std::sync::Arc::new(common::StubTv),
         handle: tokio::runtime::Handle::current(),
         library: Arc::new(OneMovieLibrary {
@@ -327,6 +328,7 @@ async fn state_and_next_up_flow_through_the_host_trait() {
 
             users: std::sync::Arc::new(common::StubUsers),
             user_data: std::sync::Arc::new(common::StubUserData),
+            dto: std::sync::Arc::new(common::StubDto::default()),
             tv: std::sync::Arc::new(common::StubTv),
             handle,
             library: Arc::new(OneMovieLibrary {

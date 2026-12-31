@@ -3294,6 +3294,7 @@ pub async fn build_app_state(
         plugins: Arc::clone(&plugins),
         users: Arc::clone(&users),
         user_data: Arc::clone(&user_data),
+        dto: Arc::clone(&dto),
         tv: Arc::clone(&tv_series),
         media_streams: Arc::clone(&media_stream_repository),
         lyrics: Arc::clone(&lyrics),

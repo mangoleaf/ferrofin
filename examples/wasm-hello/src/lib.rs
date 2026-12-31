@@ -205,6 +205,22 @@ impl Guest for HelloPlugin {
                     }
                 }
             }
+            // Everything the host tells about one item (`?id=…`), as text: its
+            // summary, then its cast, images and file versions.
+            ("GET", "/item") => {
+                let id = request.query.trim_start_matches("id=").to_owned();
+                match describe_item(id) {
+                    Ok(text) => PluginResponse {
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+                        body: text.into_bytes(),
+                    },
+                    Err(refusal) => {
+                        host::log(LogLevel::Debug, &format!("item refused: {refusal}"));
+                        json_response(404, "{\"error\":\"no such item\"}")
+                    }
+                }
+            }
             _ => json_response(404, "{\"error\":\"not found\"}"),
         }
     }
@@ -368,6 +384,27 @@ fn json_response(status: u16, body: &str) -> PluginResponse {
         headers: vec![("content-type".to_owned(), "application/json".to_owned())],
         body: body.as_bytes().to_vec(),
     }
+}
+
+/// One item's summary and details. No check of who is asking: an item the
+/// caller may not open answers as one that does not exist.
+fn describe_item(id: String) -> Result<String, String> {
+    let details = host::item_details(std::slice::from_ref(&id))?;
+    let summaries = host::query_items(&ferrofin::plugin::types::ItemQuery {
+        kinds: vec![],
+        parent_id: None,
+        search_term: None,
+        limit: None,
+        user_id: None,
+        is_played: None,
+        is_favorite: None,
+        is_resumable: None,
+        genres: vec![],
+        sort_by: None,
+        sort_descending: false,
+        ids: vec![id],
+    })?;
+    Ok(format!("{summaries:#?}\n{details:#?}"))
 }
 
 /// Reads a top-level string value out of the config JSON without a JSON

@@ -134,9 +134,10 @@ records! {
         id, name, kind, path, parent_id, run_time_ticks, genres, premiere_date, date_created,
         community_rating, production_year, is_folder, played, is_favorite, playback_position_ticks
     } - {
-        artists, album_artists, album, index_number, parent_index_number, tags, provider_ids,
-        media_type, overview, tagline, official_rating, original_title, sort_name, studios,
-        series_name, season_name, episode_title
+        play_count, last_played_date, likes, artists, album_artists, album, index_number,
+        index_number_end, parent_index_number, tags, provider_ids, media_type, overview, tagline,
+        official_rating, critic_rating, original_title, sort_name, studios, series_id, series_name,
+        season_id, season_name, episode_title, is_missing
     }
     now => types MediaTechnicalInfo { duration_ticks, has_audio, has_video, container }
     now => types AudioSpec { sample_rate, channels }
