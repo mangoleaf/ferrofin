@@ -1033,14 +1033,15 @@ mod tests {
         );
     }
 
-    /// How long the tests below give the response headers.
+    /// How long a host that never answers is given, in place of the 100 s. Too
+    /// short for an answer that has to arrive: a busy host can miss it.
     const SHORT_TIMEOUT: Duration = Duration::from_millis(200);
     /// How long a test waits before it calls a hang a failure.
     const GUARD: Duration = Duration::from_secs(5);
 
     /// A subtitle host that accepts one connection, reads the request, then
-    /// sends `head` (nothing when it is empty) and each of `chunks`
-    /// [`SHORT_TIMEOUT`] apart, holding the connection open afterwards.
+    /// sends `head` (nothing when it is empty) and each of `chunks` 300 ms
+    /// apart, holding the connection open afterwards.
     async fn slow_subtitle_host(
         head: &'static str,
         chunks: &'static [&'static str],
@@ -1053,7 +1054,7 @@ mod tests {
             let _ = stream.read(&mut [0; 4096]).await;
             let _ = stream.write_all(head.as_bytes()).await;
             for chunk in chunks {
-                tokio::time::sleep(SHORT_TIMEOUT).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 let _ = stream.write_all(chunk.as_bytes()).await;
             }
             std::future::pending::<()>().await;
@@ -1092,9 +1093,11 @@ mod tests {
         )
         .await;
 
+        // The headers have to beat this deadline on a busy host too, so it is
+        // not the short one; the body, 1.2 s of gaps, still outlasts it.
         let body = tokio::time::timeout(
             GUARD,
-            http_get_bytes(&format!("http://{addr}/en.srt"), SHORT_TIMEOUT),
+            http_get_bytes(&format!("http://{addr}/en.srt"), Duration::from_secs(1)),
         )
         .await
         .expect("read");
