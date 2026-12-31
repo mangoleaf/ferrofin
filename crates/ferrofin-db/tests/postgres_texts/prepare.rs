@@ -241,12 +241,15 @@ fn fields(body: &Group, in_pascal_case: bool) -> Vec<Field> {
                 first.into_iter().chain(letters).collect::<String>()
             })
             .collect();
-        found.push(Field {
-            column: value("rename").unwrap_or(if in_pascal_case { in_pascal } else { name }),
-            kind: value("try_from").unwrap_or_else(|| source(&trees[at + 2..end])),
-            is_flattened: is("flatten"),
-            may_be_missing: is("default"),
-        });
+        // sqlx never reads one it skips: no statement has a column for it.
+        if !is("skip") {
+            found.push(Field {
+                column: value("rename").unwrap_or(if in_pascal_case { in_pascal } else { name }),
+                kind: value("try_from").unwrap_or_else(|| source(&trees[at + 2..end])),
+                is_flattened: is("flatten"),
+                may_be_missing: is("default"),
+            });
+        }
         attributes.clear();
         at = end + 1;
     }
@@ -446,6 +449,8 @@ fn the_columns_of_a_row_type_are_found() {
             #[sqlx(try_from = "String")]
             pub r#type: Kind,
             data: std::option::Option<Vec<u8>>,
+            #[sqlx(skip)]
+            no_column: Vec<(String, String)>,
             #[sqlx(flatten)]
             inner: Inner,
         }
