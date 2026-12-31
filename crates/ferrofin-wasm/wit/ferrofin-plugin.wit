@@ -247,8 +247,27 @@ interface types {
         container: string,
     }
 
+    /// What `set-user-data` does with a user's like.
+    enum like-change {
+        /// The user likes the item.
+        like,
+        /// The user dislikes the item.
+        dislike,
+        /// Takes a like or dislike away.
+        clear,
+    }
+
+    /// Who `send-message` sends to.
+    variant message-target {
+        /// The user with this id, on every connected device they signed in on.
+        user(string),
+        /// Everybody who is playing something now, on the device that plays it.
+        now-playing,
+    }
+
     /// A per-user watch-state update for `set-user-data`. Unset fields are
-    /// left untouched.
+    /// left untouched, and none is worked out from another: an item marked
+    /// played keeps the play count and the date it had, so set all three.
     record user-data-update {
         /// Mark played / unplayed.
         played: option<bool>,
@@ -256,6 +275,13 @@ interface types {
         favorite: option<bool>,
         /// Set the resume position, in ticks.
         playback-position-ticks: option<s64>,
+        /// When the user last played the item, ISO-8601 with an offset, or a
+        /// plain date for midnight UTC. A time still to come is an error.
+        last-played-date: option<string>,
+        /// How often the user has played the item, at most 2147483647.
+        play-count: option<u32>,
+        /// Set or take away the like or dislike.
+        likes: option<like-change>,
     }
 
     /// A link `set-item-links` puts on item pages. Of a plugin's links with the
@@ -1101,7 +1127,8 @@ interface types {
 interface host {
     use types.{log-level, http-request, http-response, item-summary, item-query, item-page,
         item-scope, item-detail, item-link, lyric-line, library-info, user-info, playing-info, user-limits,
-        media-segment, media-technical-info, audio-window, audio-chunk, frame-request, video-frame, user-data-update};
+        media-segment, media-technical-info, audio-window, audio-chunk, frame-request, video-frame, user-data-update,
+        message-target};
 
     /// Emits a log line into the server's tracing pipeline, tagged with the
     /// plugin's id and name.
@@ -1226,8 +1253,9 @@ interface host {
     /// `extract-audio`: host-owned pipeline, capped output, load-denied.
     extract-frames: func(request: frame-request) -> result<list<video-frame>, string>;
 
-    /// Updates a user's watch state for one item (played/favorite/resume).
-    /// During a user's web request, only that user's, on an item they may open.
+    /// Updates a user's watch state for one item, which that user may open: one
+    /// they may not is an error, as one that does not exist, whoever the call
+    /// acts for. During a user's web request, only that user's.
     /// TRUST NOTE: elsewhere this mutates REAL user data for ANY user — the
     /// strongest write a plugin has (it exists for scrobble-sync plugins like
     /// Trakt).
@@ -1235,6 +1263,19 @@ interface host {
     /// how many writes it made, and each write is logged at debug; install
     /// plugins that declare it in their documentation and that you trust.
     set-user-data: func(user-id: string, item-id: string, update: user-data-update) -> result<_, string>;
+
+    /// Shows a short message on people's devices, and returns how many took it:
+    /// those connected now whose app takes remote control and shows messages.
+    /// Nothing is kept for the others. During a user's web request, only to
+    /// that user.
+    ///
+    /// The host puts the plugin's name in front of the title and of the text,
+    /// as some apps show only one of them. Both are plain text on one line, cut
+    /// at 100 and 500 characters; an empty text is an error, and so is a plugin
+    /// name without a letter or digit. It is shown for `seconds`, held to
+    /// 3..=30, or as long as the app likes. At most 30 messages a minute, each
+    /// counted once for all its devices. Needs `messages`.
+    send-message: func(target: message-target, title: string, text: string, seconds: u32) -> result<u32, string>;
 
     /// Saves lyrics for an audio item (replacing existing ones). `format`
     /// is the lyric file extension (`lrc`, `txt`); content ≤ 2 MiB by
@@ -1344,7 +1385,7 @@ world plugin {
     ///   `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`,
     ///   `SessionStarted` and `SessionEnded`.
     /// - `watch-state-write`: `set-user-data`.
-    /// - `messages`: no function yet.
+    /// - `messages`: show messages on people's devices (`send-message`).
     /// - `own-lists`: `create-collection`, `update-collection`.
     /// - `page-rules`: put links on item pages (`set-item-links`).
     /// - `web-scripts`: change the web client's files (`web-transforms`).

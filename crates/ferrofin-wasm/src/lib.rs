@@ -27,6 +27,7 @@ pub mod capabilities;
 pub mod contract;
 mod item_links;
 mod media_sources;
+pub mod messages;
 mod page_access;
 mod people;
 pub mod runtime;
@@ -1430,6 +1431,7 @@ fn load_one(
         // Load-time calls can't fetch at all; the real policy is read below.
         egress: Arc::new(capabilities::EgressPolicy::default()),
         groups: access::Groups::new(), // likewise
+        sent: Arc::default(),
         state_total_cap: settings.state_limit_mb as usize * 1024 * 1024,
         write_content_cap: settings.write_content_mb as usize * 1024 * 1024,
         subtitle_extract_cap: settings.subtitle_extract_mb as usize * 1024 * 1024,
@@ -1895,6 +1897,7 @@ fn validate_on_this_thread(
         state_path: None, // validation is throwaway — no persistence
         egress: Arc::new(capabilities::EgressPolicy::default()),
         groups: access::Groups::new(),
+        sent: Arc::default(),
         state_total_cap: settings.state_limit_mb as usize * 1024 * 1024,
         write_content_cap: settings.write_content_mb as usize * 1024 * 1024,
         subtitle_extract_cap: settings.subtitle_extract_mb as usize * 1024 * 1024,
@@ -2071,7 +2074,7 @@ fn offered_images(
 /// A date of a plugin's answer: a full RFC 3339 time, or a plain `YYYY-MM-DD`,
 /// midnight UTC as every provider's plain date. The year is one a .NET client's
 /// `DateTime` holds.
-fn answered_date(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn answered_date(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     use chrono::{DateTime, Datelike as _};
     let text = text.trim();
     DateTime::parse_from_rfc3339(text)

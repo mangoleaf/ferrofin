@@ -2443,16 +2443,19 @@ pub trait UserDataManager: Send + Sync {
         user_data: &UpdateUserItemDataDto,
     ) -> Result<(), ServiceError>;
 
-    /// Saves user data with the caller's source event reason.
+    /// Saves user data with the caller's source event reason. `clear_likes`
+    /// takes the stored like or dislike away, which `user_data` cannot say: a
+    /// field it does not set is left alone.
     /// The default preserves compatibility with implementations without listeners.
     async fn save_user_data_with_reason(
         &self,
         user_id: Uuid,
         item_id: Uuid,
         user_data: &UpdateUserItemDataDto,
+        clear_likes: bool,
         reason: ferrofin_model::entities::UserDataSaveReason,
     ) -> Result<(), ServiceError> {
-        let _ = reason;
+        let _ = (clear_likes, reason);
         self.save_user_data(user_id, item_id, user_data).await
     }
 

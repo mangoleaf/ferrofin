@@ -340,11 +340,7 @@ async fn state_and_next_up_flow_through_the_host_trait() {
             s.set_user_data(
                 "00000000-0000-0000-0000-000000000001".into(),
                 "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01".into(),
-                types::UserDataUpdate {
-                    played: Some(true),
-                    favorite: None,
-                    playback_position_ticks: None,
-                },
+                common::watched(),
             )
             .expect("write");
         }

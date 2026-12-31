@@ -111,7 +111,7 @@ fn checked_name(what: &str, name: &str) -> Result<String, String> {
 
 /// Whether `c` changes the order the text around it is shown in (Unicode's
 /// `Bidi_Control`).
-fn turns_text(c: char) -> bool {
+pub(crate) fn turns_text(c: char) -> bool {
     matches!(
         c,
         '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'

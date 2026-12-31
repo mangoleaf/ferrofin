@@ -104,6 +104,8 @@ pub struct HostState {
     /// The access the plugin declared, or that was worked out for one built
     /// before plugins declared it. Empty during load.
     pub groups: crate::access::Groups,
+    /// The messages the plugin sent lately, in this instance and before.
+    pub sent: std::sync::Arc<crate::messages::Sent>,
     /// The empty WASI context (see the struct docs).
     pub wasi: wasmtime_wasi::WasiCtx,
     /// The resource table WASI's generated bindings require.
@@ -363,7 +365,10 @@ impl host::Host for HostState {
     ) -> Result<(), String> {
         let access = self.access("set-user-data")?;
         access.check_user(&user_id)?;
-        access.check_items(std::slice::from_ref(&item_id))?;
+        let user = crate::capabilities::parse_uuid("user-id", &user_id)?;
+        // A task's or an administrator's write too: nobody has a watch state
+        // for what they cannot open.
+        access.check_items_of(user, std::slice::from_ref(&item_id))?;
         crate::capabilities::set_user_data(
             access.cx,
             &self.plugin_name,
@@ -373,6 +378,34 @@ impl host::Host for HostState {
         )?;
         self.user_data_writes += 1;
         Ok(())
+    }
+
+    fn send_message(
+        &mut self,
+        target: types::MessageTarget,
+        title: String,
+        text: String,
+        seconds: u32,
+    ) -> Result<u32, String> {
+        let access = self.access("send-message")?;
+        let to = match target {
+            types::MessageTarget::User(named) => {
+                access.check_user(&named)?;
+                Some(crate::capabilities::parse_uuid("user-id", &named)?)
+            }
+            types::MessageTarget::NowPlaying if access.own_user().is_some() => {
+                return Err("a web request sends only to the user who made it".to_owned());
+            }
+            types::MessageTarget::NowPlaying => None,
+        };
+        crate::messages::send(
+            access.cx,
+            self.call_deadline,
+            &self.sent,
+            &self.plugin_name,
+            to,
+            (&title, &text, seconds),
+        )
     }
 
     fn write_lyrics(

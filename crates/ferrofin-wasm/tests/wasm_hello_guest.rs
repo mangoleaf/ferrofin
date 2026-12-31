@@ -66,10 +66,21 @@ async fn get(
     query: &str,
     user_id: Option<uuid::Uuid>,
 ) -> (u16, String) {
+    ask("GET", host, path, query, user_id).await
+}
+
+/// [`get`] by another method.
+async fn ask(
+    method: &str,
+    host: &WasmPluginHost,
+    path: &str,
+    query: &str,
+    user_id: Option<uuid::Uuid>,
+) -> (u16, String) {
     let dispatcher =
         ferrofin_wasm::WasmRequestDispatcher::new(host, Arc::new(EnabledStub(b"{}".to_vec())));
     let request = ferrofin_traits::plugins::PluginWebRequest {
-        method: "GET".to_owned(),
+        method: method.to_owned(),
         path: path.to_owned(),
         query: query.to_owned(),
         headers: vec![],
@@ -1032,7 +1043,10 @@ async fn a_real_guest_tells_who_is_on_the_server() {
     host.set_runtime_collaborators(Collaborators {
         library,
         users,
-        sessions: Arc::new(common::StubSessions(sessions)),
+        sessions: Arc::new(common::StubSessions(
+            sessions,
+            common::SentMessages::default(),
+        )),
         ..common::armed(tokio::runtime::Handle::current())
     });
 
@@ -1053,6 +1067,100 @@ async fn a_real_guest_tells_who_is_on_the_server() {
          ada plays Heat on ada's tv at None paused false converted false\n\
          ben plays Heat on ben's tv at None paused false converted false\n"
     );
+}
+
+/// A page of the reference plugin records what the person asking watched, and
+/// tells them on their own devices.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_guest_records_what_was_watched_and_says_so() {
+    use ferrofin_model::dto::SessionInfoDto;
+    use ferrofin_traits::library::{UserDataManager as _, UserManager as _};
+    let Some(host) = loaded_guest().await else {
+        return;
+    };
+
+    let film = uuid::Uuid::from_u128(2);
+    let db = ferrofin_db::test_support::test_db().await;
+    let row = common::item_row(film, "Heat", ferrofin_model::data::BaseItemKind::Movie);
+    let library = common::persisted_library(&db, &[row], None).await;
+    let users = Arc::new(ferrofin_core::FerrofinUserManager::new(db.clone()));
+    let config = common::server_configuration().await;
+    let user_data = Arc::new(ferrofin_core::FerrofinUserDataManager::new(db, config));
+    let (mut people, mut sessions) = (Vec::new(), Vec::new());
+    for name in ["ada", "ben"] {
+        let id = users.create_user(name).await.unwrap().id;
+        people.push(id.parse::<uuid::Uuid>().unwrap());
+        sessions.push(SessionInfoDto {
+            id: Some(format!("{name}'s tv")),
+            user_id: id.parse().unwrap(),
+            supports_remote_control: true,
+            supported_commands: vec![ferrofin_model::session::GeneralCommandType::DisplayMessage],
+            ..Default::default()
+        });
+    }
+    let sent = common::SentMessages::default();
+    host.set_runtime_collaborators(Collaborators {
+        library,
+        users,
+        user_data: user_data.clone(),
+        sessions: Arc::new(common::StubSessions(sessions, Arc::clone(&sent))),
+        ..common::armed(tokio::runtime::Handle::current())
+    });
+
+    let on = |day: &str| format!("id={film}&on={day}");
+    let ada = Some(people[0]);
+    let refused = (403, r#"{"error":"not recorded"}"#.to_owned());
+    for (query, user) in [
+        (on("2999-01-01"), ada),
+        (on("2025-03-01"), None),
+        (on("2025-03-01").replace("id=0", "id=1"), ada),
+    ] {
+        let answer = ask("POST", &host, "/seen", &query, user).await;
+        assert_eq!(answer, refused, "{query}");
+    }
+    assert_eq!(*sent.lock().unwrap(), []);
+
+    let answer = ask("POST", &host, "/seen", &on("2025-03-01"), ada).await;
+    assert_eq!(answer, (200, r#"{"devices":1}"#.to_owned()));
+    let mut stored = Vec::new();
+    for person in people {
+        let of = user_data.get_user_data_dto(film, person).await.unwrap();
+        let of = of.unwrap();
+        let day = of.last_played_date.map(|day| day.to_rfc3339());
+        stored.push((of.played, of.play_count, day, of.likes));
+    }
+    let day = "2025-03-01T00:00:00+00:00".to_owned();
+    assert_eq!(stored[0], (true, 1, Some(day), Some(true)));
+    assert_eq!(stored[1], (false, 0, None, None));
+    let messages = std::mem::take(&mut *sent.lock().unwrap());
+    let [(device, message)] = &messages[..] else {
+        panic!("one message: {messages:?}")
+    };
+    assert_eq!(device, "ada's tv");
+    let name = &host.plugins()[0].descriptor.name;
+    assert_eq!(message.header, Some(format!("{name}: Recorded")));
+    assert_eq!(message.text, format!("{name}: It is marked as watched"));
+
+    // A plugin that crashes starts anew, but not its 30 messages a minute.
+    let dispatcher =
+        ferrofin_wasm::WasmRequestDispatcher::new(&host, Arc::new(EnabledStub(b"{}".to_vec())));
+    let too_big = ferrofin_traits::plugins::PluginWebRequest {
+        method: "GET".to_owned(),
+        path: "/hello".to_owned(),
+        query: "x".repeat(200 << 20),
+        headers: vec![],
+        body: None,
+        user_id: ada,
+        is_admin: false,
+        is_authenticated: true,
+    };
+    let crash = dispatcher.handle(host.plugins()[0].descriptor.id, too_big);
+    crash.await.unwrap_err();
+    let mut told = 0;
+    while ask("POST", &host, "/seen", &on("2025-03-01"), ada).await.0 == 200 {
+        told += 1;
+    }
+    assert_eq!(told, 29);
 }
 
 /// A page of the reference plugin lists a series' episodes by season and

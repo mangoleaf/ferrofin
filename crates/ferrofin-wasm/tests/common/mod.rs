@@ -558,6 +558,28 @@ impl ferrofin_traits::library::UserManager for StubUsers {
     }
 }
 
+/// A server's configuration with nothing changed.
+pub async fn server_configuration() -> Arc<ferrofin_core::FerrofinServerConfigurationManager> {
+    let dir = tempfile::tempdir().unwrap();
+    let [data, log, config, cache, web] =
+        ["data", "log", "config", "cache", "web"].map(|name| dir.path().join(name));
+    let paths = ferrofin_core::FerrofinServerApplicationPaths::new(data, log, config, cache, web);
+    let config = ferrofin_core::FerrofinServerConfigurationManager::load(Arc::new(paths));
+    Arc::new(config.await.unwrap())
+}
+
+/// An update that marks an item played.
+pub fn watched() -> ferrofin_wasm::bindings::types::UserDataUpdate {
+    ferrofin_wasm::bindings::types::UserDataUpdate {
+        played: Some(true),
+        favorite: None,
+        playback_position_ticks: None,
+        last_played_date: None,
+        play_count: None,
+        likes: None,
+    }
+}
+
 /// Panic-on-call stub — only the methods a test exercises matter. A save
 /// succeeds and keeps nothing.
 pub struct StubUserData;
@@ -1767,6 +1789,7 @@ pub fn host_state(collaborators: Arc<std::sync::OnceLock<Collaborators>>) -> Hos
         private_http_allowed: true, // tests hit a loopback listener
         caller: ferrofin_wasm::access::Caller::Background,
         groups: ferrofin_wasm::access::Group::ALL.into(),
+        sent: std::sync::Arc::default(),
         // Time left for the capability calls these tests make.
         call_deadline: std::time::Instant::now() + std::time::Duration::from_secs(600),
         wasi: HostState::empty_wasi(),
@@ -1857,7 +1880,10 @@ use ferrofin_traits::session::{AuthenticationRequest, AuthenticationResultData};
 /// Answers these sessions to whoever asks: what a user may see of them is the
 /// plugin host's to decide.
 #[derive(Default)]
-pub struct StubSessions(pub Vec<SessionInfoDto>);
+pub struct StubSessions(pub Vec<SessionInfoDto>, pub SentMessages);
+
+/// The messages a [`StubSessions`] was given, each with its session.
+pub type SentMessages = Arc<std::sync::Mutex<Vec<(String, MessageCommand)>>>;
 
 #[async_trait::async_trait]
 impl ferrofin_traits::session::SessionManager for StubSessions {
@@ -1898,11 +1924,17 @@ impl ferrofin_traits::session::SessionManager for StubSessions {
     }
     async fn send_message_command(
         &self,
-        _controlling_session_id: &str,
-        _session_id: &str,
-        _command: &MessageCommand,
+        controlling_session_id: &str,
+        session_id: &str,
+        command: &MessageCommand,
     ) -> Result<(), ServiceError> {
-        unimplemented!("stub")
+        assert_eq!(controlling_session_id, "", "the server sends it");
+        if session_id == "gone" {
+            return Err(ServiceError::not_found("session gone"));
+        }
+        let sent = (session_id.to_owned(), command.clone());
+        self.1.lock().unwrap().push(sent);
+        Ok(())
     }
     async fn send_play_command(
         &self,
@@ -2137,6 +2169,7 @@ impl ferrofin_traits::library::UserDataManager for AnnouncingUserData {
         user_id: Uuid,
         item_id: Uuid,
         user_data: &UpdateUserItemDataDto,
+        _clear_likes: bool,
         reason: ferrofin_model::entities::UserDataSaveReason,
     ) -> Result<(), ServiceError> {
         if let Some(favorite) = user_data.is_favorite {

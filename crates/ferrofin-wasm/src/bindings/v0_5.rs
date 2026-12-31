@@ -105,13 +105,31 @@ records! {
     types => now AudioSpec { sample_rate, channels }
     types => now AudioWindow { item_id, start_ticks, duration_ticks; spec }
     types => now FrameRequest { item_id, timestamps_ticks, max_dimension; format }
-    types => now UserDataUpdate { played, favorite, playback_position_ticks }
     types => now MediaSegment { segment_type, start_ticks, end_ticks }
     types => now PluginDescriptor { id, name, version, description }
     types => now ConfigPage { name, content, enable_in_main_menu }
     types => now WebTransform { path_pattern, search, replace }
     types => now PluginResponse { status, headers, body }
     types => now ImageCandidate { kind, url, width, height, language }
+}
+
+impl Convert for types::UserDataUpdate {
+    type To = now::UserDataUpdate;
+    fn convert(self) -> now::UserDataUpdate {
+        let Self {
+            played,
+            favorite,
+            playback_position_ticks,
+        } = self;
+        now::UserDataUpdate {
+            played,
+            favorite,
+            playback_position_ticks,
+            last_played_date: None,
+            play_count: None,
+            likes: None,
+        }
+    }
 }
 
 impl Convert for types::TaskDescriptor {

@@ -273,9 +273,10 @@ fn an_optional_export_is_found_by_name_or_absent() {
 
 /// What each function of one contract's `host` interface answers a plugin of
 /// `state`. The two contracts' types are distinct, so this is a macro.
-/// The query is `$query`, and `$items` takes the items out of its answer.
+/// The query is `$query`, the watch state `$update`, and `$items` takes the
+/// items out of the query's answer.
 macro_rules! every_host_function {
-    ($host:path, $types:path, $state:expr, $url:expr, $query:expr, $items:expr) => {{
+    ($host:path, $types:path, $state:expr, $url:expr, $query:expr, $update:expr, $items:expr) => {{
         use $host as host;
         use $types as t;
         let s: &mut HostState = $state;
@@ -302,11 +303,6 @@ macro_rules! every_host_function {
             timestamps_ticks: vec![0],
             max_dimension: 64,
             format: t::FrameFormat::Gray8,
-        };
-        let update = t::UserDataUpdate {
-            played: Some(true),
-            favorite: None,
-            playback_position_ticks: None,
         };
         let segment = t::MediaSegment {
             segment_type: "Intro".to_owned(),
@@ -336,7 +332,7 @@ macro_rules! every_host_function {
             format!("{:?}", host::Host::extract_frames(s, frames)),
             format!(
                 "{:?}",
-                host::Host::set_user_data(s, user, item.clone(), update)
+                host::Host::set_user_data(s, user, item.clone(), $update)
             ),
             format!(
                 "{:?}",
@@ -412,7 +408,20 @@ async fn every_host_function_answers_alike_whatever_the_contract() {
                     sort_descending: false,
                     ids: Vec::new(),
                 };
-                every_host_function!(v0_5::host, v0_5::types, &mut s, url, query, |items| items)
+                let update = v0_5::types::UserDataUpdate {
+                    played: Some(true),
+                    favorite: None,
+                    playback_position_ticks: None,
+                };
+                every_host_function!(
+                    v0_5::host,
+                    v0_5::types,
+                    &mut s,
+                    url,
+                    query,
+                    update,
+                    |items| items
+                )
             } else {
                 use ferrofin_wasm::bindings::host;
                 let query = types::ItemQuery {
@@ -420,7 +429,8 @@ async fn every_host_function_answers_alike_whatever_the_contract() {
                     limit: Some(5),
                     ..common::base_item_query()
                 };
-                every_host_function!(host, types, &mut s, url, query, |page| page.items)
+                let update = common::watched();
+                every_host_function!(host, types, &mut s, url, query, update, |page| page.items)
             };
             server.join().unwrap();
             answers
