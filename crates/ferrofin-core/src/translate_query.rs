@@ -531,7 +531,9 @@ pub fn build_query_on(
         | QueryShape::IdAndCleanName
         | QueryShape::EpisodeOrder => {
             append_order_by(&mut qb, filter);
-            if by_id.is_some() {
+            if filter.ties_by_id {
+                qb.push(r#", bi."Id" ASC"#);
+            } else if by_id.is_some() {
                 if !groups {
                     // See [`lists_songs_or_albums_as_stored`].
                     qb.push(r#", bi."TopParentId", bi.rowid"#);
@@ -544,7 +546,7 @@ pub fn build_query_on(
             {
                 qb.push(ANCESTOR_TIES);
             }
-            if groups {
+            if groups && !filter.ties_by_id {
                 // Rows that tie on every key come by id in every shape, so a
                 // list's page, its ids and its unpaged rows agree. SQLite
                 // reads the representatives by id anyway, but not those of
@@ -5299,6 +5301,42 @@ mod tests {
             "played is tested per row in each walk: {plan:#?}"
         );
         assert!(!plan.iter().any(|d| d.starts_with("SCAN")), "{plan:#?}");
+    }
+
+    /// `ties_by_id` puts the id right after the caller's keys, before any key that keeps the
+    /// ties as stored, so a listing's order does not depend on its limit.
+    #[tokio::test]
+    async fn ties_by_id_end_the_order_of_every_listing() {
+        use ferrofin_model::{dto::SortOrder, live_tv::ItemSortBy};
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x7)).await;
+        for (kind, user, by_parent) in [
+            (BaseItemKind::Season, None, false),
+            (BaseItemKind::Audio, None, true),
+            (BaseItemKind::Movie, Some(user), false),
+        ] {
+            let mut filter = InternalItemsQuery {
+                include_item_types: vec![kind],
+                order_by: vec![(ItemSortBy::DateCreated, SortOrder::Descending)],
+                drive_from_parent_subtree: by_parent,
+                limit: Some(7),
+                ties_by_id: true,
+                ..InternalItemsQuery::default()
+            };
+            if by_parent {
+                filter.recursive = true;
+                filter.parent_id = uuid::Uuid::from_u128(0x5);
+            }
+            if let Some(user) = user {
+                filter.set_user(std::sync::Arc::new(user));
+            }
+            let query = super::build_query(&filter, super::QueryShape::IdsOnly);
+            let order = query.sql().rsplit(" ORDER BY ").next().unwrap().to_owned();
+            assert_eq!(
+                order,
+                r#"bi."DateCreated" DESC, bi."SortName" ASC, bi."Id" ASC LIMIT 7"#
+            );
+        }
     }
 
     /// A search with jellyfin-web's `isMissing=false` probes its types and libraries through

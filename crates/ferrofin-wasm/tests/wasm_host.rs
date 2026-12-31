@@ -617,6 +617,17 @@ async fn events_published_on_the_manager_reach_the_guest() {
     assert!(seen.contains('2'), "guest never saw both events");
 }
 
+/// A `run-task` branch for the fixture: 'c'fg answers err(the string `on-event`
+/// kept at 2240, as ptr and len).
+const KEPT_STRING_TASK: &str = r";; 'c'fg
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 99))
+        (then
+          (i32.store (i32.const 768) (i32.const 1))
+          (i32.store (i32.const 772) (i32.load (i32.const 2240)))
+          (i32.store (i32.const 776) (i32.load (i32.const 2244)))
+          (return (i32.const 768))))
+      ;; len-4 ids dispatch on the first byte";
+
 /// The fixture with `on-event` also calling the real `get-config` import and
 /// keeping its answer. The extra `run-task` id `cfg` returns that answer as
 /// its error (empty until an event has run).
@@ -645,14 +656,7 @@ fn config_reader_wat() -> String {
     // get-config's answer lands as (ptr, len) at 2240.
     let on_event = "(global.set $events (i32.add (global.get $events) (i32.const 1)))
       (call $get-config (i32.const 2240)))";
-    let tasks = r";; 'c'fg: err(the string on-event's get-config returned)
-      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 99))
-        (then
-          (i32.store (i32.const 768) (i32.const 1))
-          (i32.store (i32.const 772) (i32.load (i32.const 2240)))
-          (i32.store (i32.const 776) (i32.load (i32.const 2244)))
-          (return (i32.const 768))))
-      ;; len-4 ids dispatch on the first byte";
+    let tasks = KEPT_STRING_TASK;
     FIXTURE_WAT
         .replace(
             "(memory (export \"memory\") 1)",
@@ -706,6 +710,65 @@ async fn on_event_sees_the_saved_configuration() {
         }
     }
     assert_eq!(seen, r#"{"k":"v"}"#, "get-config inside on-event");
+}
+
+/// `UserUpdated` tells a plugin the user's id and nothing else, when a policy
+/// save changes what they may open.
+#[tokio::test]
+async fn a_user_update_reaches_the_guest_as_the_users_id_alone() {
+    use ferrofin_traits::library::UserManager as _;
+    let keeps_payload = FIXTURE_WAT
+        .replace(
+            "(global.set $events (i32.add (global.get $events) (i32.const 1))))",
+            "(i32.store (i32.const 2240) (local.get $pp))
+             (i32.store (i32.const 2244) (local.get $pl)))",
+        )
+        .replace(";; len-4 ids dispatch on the first byte", KEPT_STRING_TASK);
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(
+        dir.path(),
+        "hello",
+        &common::declaring(
+            &keeps_payload,
+            &["library-background", "web-scripts", "users"],
+        ),
+    );
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &WasmSettings::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let events = ferrofin_core::FerrofinEventManager::new();
+    host.subscribe_events(&events, &manager());
+    let users = ferrofin_core::FerrofinUserManager::new(ferrofin_db::test_support::test_db().await)
+        .with_events(Arc::new(events));
+    let user = users.create_user("viewer").await.unwrap();
+    let id: uuid::Uuid = user.id.parse().unwrap();
+    let mut policy = users
+        .get_user_dto(&user, None)
+        .await
+        .unwrap()
+        .policy
+        .unwrap();
+    policy.enable_all_folders = false;
+    users.update_policy(id, &policy).await.unwrap();
+
+    let plugin = &host.plugins()[0];
+    let mut seen = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = plugin
+            .run_task_for_test("cfg".to_owned())
+            .await
+            .unwrap_err();
+        if !seen.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(seen, format!("\"{id}\""));
 }
 
 /// A plugin's `LibraryChanged` is each batch of library changes the notifier

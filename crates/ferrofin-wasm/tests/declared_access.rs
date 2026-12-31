@@ -159,7 +159,7 @@ async fn host_of(component: Vec<u8>) -> WasmPluginHost {
 
 #[rstest]
 #[case::neither(&[], &[])]
-#[case::users(&["users"], &["AuthenticationSucceeded"])]
+#[case::users(&["users"], &["AuthenticationSucceeded", "UserUpdated"])]
 #[case::now_playing(
     &["now-playing"],
     &["PlaybackStart", "PlaybackProgress", "PlaybackStopped", "SessionStarted", "SessionEnded"]

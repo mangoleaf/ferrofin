@@ -102,10 +102,6 @@ enums! {
 }
 records! {
     types => now HttpRequest { method, url, headers, body }
-    types => now ItemQuery {
-        kinds, parent_id, search_term, limit, user_id, is_played, is_favorite, is_resumable,
-        genres, sort_by, sort_descending, ids
-    }
     types => now AudioSpec { sample_rate, channels }
     types => now AudioWindow { item_id, start_ticks, duration_ticks; spec }
     types => now FrameRequest { item_id, timestamps_ticks, max_dimension; format }
@@ -121,6 +117,48 @@ records! {
     types => now MetadataResult {
         overview, production_year, community_rating, genres, provider_ids, tagline, studios, tags,
         official_rating, end_date
+    }
+}
+
+impl Convert for types::ItemQuery {
+    type To = now::ItemQuery;
+    fn convert(self) -> now::ItemQuery {
+        let Self {
+            kinds,
+            parent_id,
+            search_term,
+            limit,
+            user_id,
+            is_played,
+            is_favorite,
+            is_resumable,
+            genres,
+            sort_by,
+            sort_descending,
+            ids,
+        } = self;
+        now::ItemQuery {
+            scope: user_id.map_or(now::ItemScope::Server, now::ItemScope::User),
+            kinds,
+            parent_id,
+            recursive: false,
+            search_term,
+            name: None,
+            provider_ids: Vec::new(),
+            studios: Vec::new(),
+            tags: Vec::new(),
+            person: None,
+            limit,
+            start_index: 0,
+            count_total: false,
+            is_played,
+            is_favorite,
+            is_resumable,
+            genres,
+            sort_by,
+            sort_descending,
+            ids,
+        }
     }
 }
 
@@ -164,7 +202,9 @@ impl host::Host for HostState {
     }
 
     fn query_items(&mut self, query: types::ItemQuery) -> Result<Vec<types::ItemSummary>, String> {
-        now_host::Host::query_items(self, query.convert()).convert()
+        now_host::Host::query_items(self, query.convert())
+            .map(|page| page.items)
+            .convert()
     }
 
     fn get_state(&mut self, key: String) -> Option<Vec<u8>> {

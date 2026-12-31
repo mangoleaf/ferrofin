@@ -1315,6 +1315,32 @@ pub async fn persisted_library(
     )
 }
 
+/// A `query-items` query for everything on the server.
+pub fn base_item_query() -> ferrofin_wasm::bindings::types::ItemQuery {
+    ferrofin_wasm::bindings::types::ItemQuery {
+        scope: ferrofin_wasm::bindings::types::ItemScope::Server,
+        kinds: Vec::new(),
+        parent_id: None,
+        recursive: false,
+        search_term: None,
+        name: None,
+        provider_ids: Vec::new(),
+        studios: Vec::new(),
+        tags: Vec::new(),
+        person: None,
+        limit: None,
+        start_index: 0,
+        count_total: false,
+        is_played: None,
+        is_favorite: None,
+        is_resumable: None,
+        genres: Vec::new(),
+        sort_by: None,
+        sort_descending: false,
+        ids: Vec::new(),
+    }
+}
+
 /// `fixture` with the types of the 0.5.0 contract, whose `item-summary` ends
 /// at the watch position.
 pub fn with_0_5_types(fixture: &str) -> String {

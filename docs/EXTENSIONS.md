@@ -451,12 +451,13 @@ explicitly exports, so that one file is the entire reviewable attack surface. To
 surface is: `log`, `get-config` (its own config only), `http-fetch` (host-executed HTTP with
 the destination logged, the response capped at the plugin's memory limit, and —
 crucially — **gated by the plugin's own declared egress allowlist**, below), `query-items`
-(a read-only item projection — filterable by kind/genre/user state, sortable, max 1000 rows
-per call; it has an item's original and sort titles, media type, overview, tagline, ratings,
-studios, tags, series, season and Live TV episode titles, episode and track numbers, artists,
-album and external provider ids, and whether it is listed without a file; user-scopable, so
-the user's library access and parental limits apply and the user's played, favorite and resume
-state, play count, last played date and likes are filled in as the web client shows them),
+(a read-only item projection — filterable by kind, parent, title, external id, studio, tag,
+person, genre and user state, sortable, in pages of at most 1000 items; it has an item's
+original and sort titles, media type, overview, tagline, ratings, studios, tags, series, season
+and Live TV episode titles, episode and track numbers, artists, album and external provider
+ids, and whether it is listed without a file; for a user, their library access and parental
+limits apply, and their played, favorite and resume state, play count, last played date and
+likes are filled in as the web client shows them),
 `item-details`
 (for at most 100 items by id: cast and crew, image tags, and each file version's container,
 size, bitrate and streams with their codecs, resolution, dynamic range and audio format; no
@@ -466,12 +467,26 @@ file path), `next-up` (the user's next-episodes queue),
 cursors; the admin never sees it), and `write-media-segments` (scoped to the plugin's
 own provider id — it can never touch another provider's or a user's segments).
 
-**Querying for a user (`query-items`)** — with a `user-id` the answer holds only items
-that user may open, by library access and parental limits, whichever other filter asks
-for them: an id or a parent in a library they cannot open answers nothing, and a
-collection answers only the members they can open. An empty or malformed `user-id` is an
-error. Without one (`none`) the query is the server's own view of every library, which is
-for the plugin's own work; while the plugin answers a user's web request, it is that user's.
+**Querying for a user (`query-items`)** — every query names its `scope`. With `user` and an id
+the answer holds only items that user may open, by library access and parental limits, whichever
+other filter asks for them: an id or a parent in a library they cannot open answers nothing, and
+a collection answers only the members they can open. The total counts those items and no others,
+so it does not tell how many are hidden. An empty or malformed user id is an error. With `server`
+the query is the server's own view of every library, which is for the plugin's own work; while
+the plugin answers a user's web request, it is that user's.
+
+`start-index` and `limit` page through the answer. `count-total` adds how many items there are in
+all; ask for it on the first page only, because for a user every match is checked against what
+they may open. `parent-id` lists what is directly in an item; with `recursive`, everything below
+it, such as every episode of a series.
+
+So a plugin that orders or groups the library for its users needs no API key, and no private
+address allowed for calling its own server:
+- its page answers with item ids in order, read with `query-items` for the user who asks, and
+  the page's script loads the items with that user's own session;
+- what only an administrator may do, such as choosing a collection's artwork, runs from its
+  settings page, which has the administrator's session;
+- a task keeps collections up to date with `create-collection` and `update-collection`.
 
 <a id="who-a-plugin-acts-for"></a>
 **Who a plugin acts for** — the server decides what a plugin's call may reach; the plugin
@@ -505,7 +520,7 @@ the library's settings enable it.
 | Group | What it opens |
 |---|---|
 | `library-background` | Reading the whole library, and any user's view of it, while no user is asking: `query-items`, `next-up`, `item-details` and `media-info` in a task, an event, a scan or a metadata lookup. Analyzing items (`scan-targets`). Being asked for the metadata of every item without being a named provider (`provider-info`). |
-| `users` | The `AuthenticationSucceeded` event: who signed in, on which device, from where. |
+| `users` | The `AuthenticationSucceeded` event: who signed in, on which device, from where. The `UserUpdated` event: the id of a user whose name or permissions were changed. |
 | `now-playing` | The events `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`, `SessionStarted` and `SessionEnded`. |
 | `watch-state-write` | `set-user-data`: marking an item watched, a favorite, or partly watched. |
 | `messages` | Nothing yet. |
@@ -808,15 +823,16 @@ request, a plugin is also held to [what that caller may reach](#who-a-plugin-act
 within that it reads the library without a group: for an administrator, all of it.
 
 - **Your library** (`library-background`; the media itself: `media-content`). `query-items`
-  answers the catalog (titles, descriptions, ids, filesystem paths): with a `user-id` only what
-  that user may open, without one everything on the server. `item-details` adds who is in an
+  answers the catalog (titles, descriptions, ids, filesystem paths): for a user only what they may
+  open, for the server everything on it. `item-details` adds who is in an
   item and what its files are. The analysis functions hand out the media itself, decoded, for
   any item: its audio, still frames and subtitle text.
 - **Who watches what** (`now-playing`, `users`; from the library: `library-background`).
   `PlaybackStart`, `PlaybackProgress` and `PlaybackStopped` name the
   user, the device, the client, the item and the position. `SessionStarted`, `SessionEnded`
   and `AuthenticationSucceeded` carry the session: the user, the device's name and id, the
-  client, and the address it connects from. `query-items` and `next-up` also tell it,
+  client, and the address it connects from. `UserUpdated` carries a user's id and nothing else.
+  `query-items` and `next-up` also tell it,
   for any user, what they have watched, how often and when, and what they liked, marked as
   favorite or left unfinished, including from before it was installed.
 - **Changes to your data.** Any user's watched state, favorites and resume position
@@ -902,7 +918,10 @@ edits, deletions, playlists and collections), unfiltered by user, `LibraryUpdate
 seconds after the batch's first change, as Jellyfin's `LibraryChangedNotifier` sends its
 batches; a batch holds at most 2000 items. `PlaybackProgress` comes with each report of a
 client, and once a second in between for every session that plays, with `IsAutomated` true
-and an estimated position: a plugin that counts or records reports skips those.
+and an estimated position: a plugin that counts or records reports skips those. `UserUpdated`
+follows a change of a user's name, permissions, library access or parental limits, so a plugin
+that keeps what a user may see reads it again; none is sent when an LDAP sign-in makes a user
+an administrator, or no longer one, or when too many failed sign-ins lock an account.
 
 Authoring: any language that targets the WASM component model. **Start from the
 template**: [`ferrofin-plugin-template`](https://github.com/mangoleaf/ferrofin-plugin-template)

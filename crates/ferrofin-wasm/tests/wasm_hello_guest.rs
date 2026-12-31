@@ -35,6 +35,52 @@ fn rss_kib() -> u64 {
         .expect("VmRSS present")
 }
 
+/// The reference plugin, built and loaded with the default settings, or `None`
+/// (with an explanation) when this run is not to build it.
+async fn loaded_guest() -> Option<WasmPluginHost> {
+    if std::env::var("FERROFIN_WASM_GUEST_TESTS").as_deref() != Ok("1") {
+        eprintln!("SKIP: set FERROFIN_WASM_GUEST_TESTS=1 to build+run the real guest");
+        return None;
+    }
+    let artifact = tokio::task::spawn_blocking(build_guest).await.unwrap()?;
+    // The guest logs why the host refused it an item.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("ferrofin_wasm=debug")
+        .with_test_writer()
+        .try_init();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(&artifact, dir.path().join("hello.wasm")).unwrap();
+    let host = tokio::task::spawn_blocking(move || {
+        WasmPluginHost::load(dir.path(), &WasmSettings::default())
+    });
+    Some(host.await.unwrap().unwrap())
+}
+
+/// The status and the text the plugin answers `path` with, for a signed-in
+/// user or, without one, an administrator's API key.
+async fn get(
+    host: &WasmPluginHost,
+    path: &str,
+    query: &str,
+    user_id: Option<uuid::Uuid>,
+) -> (u16, String) {
+    let dispatcher =
+        ferrofin_wasm::WasmRequestDispatcher::new(host, Arc::new(EnabledStub(b"{}".to_vec())));
+    let request = ferrofin_traits::plugins::PluginWebRequest {
+        method: "GET".to_owned(),
+        path: path.to_owned(),
+        query: query.to_owned(),
+        headers: vec![],
+        body: None,
+        user_id,
+        is_admin: user_id.is_none(),
+        is_authenticated: true,
+    };
+    let reply = dispatcher.handle(host.plugins()[0].descriptor.id, request);
+    let reply = reply.await.unwrap().expect("known plugin");
+    (reply.status, String::from_utf8(reply.body).unwrap())
+}
+
 /// Builds the example guest and returns the component artifact path, or
 /// `None` (with an explanation) when the wasm toolchain is unavailable.
 fn build_guest() -> Option<PathBuf> {
@@ -379,27 +425,9 @@ async fn a_real_guest_reads_every_field_of_an_item() {
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_traits::library::UserManager as _;
     use ferrofin_traits::persistence::ItemPersistenceService as _;
-    if std::env::var("FERROFIN_WASM_GUEST_TESTS").as_deref() != Ok("1") {
-        eprintln!("SKIP: set FERROFIN_WASM_GUEST_TESTS=1 to build+run the real guest");
+    let Some(host) = loaded_guest().await else {
         return;
-    }
-    let Some(artifact) = tokio::task::spawn_blocking(build_guest).await.unwrap() else {
-        return; // toolchain unavailable — skipped above with a message
     };
-    // The guest logs why the host refused it an item.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("ferrofin_wasm=debug")
-        .with_test_writer()
-        .try_init();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(&artifact, dir.path().join("hello.wasm")).unwrap();
-    let host = tokio::task::spawn_blocking({
-        let dir = dir.path().to_path_buf();
-        move || WasmPluginHost::load(&dir, &WasmSettings::default())
-    })
-    .await
-    .unwrap()
-    .unwrap();
 
     let [movie, episode, song, series, season, shelf, folders, root] =
         [11, 12, 13, 14, 15, 16, 17, 18].map(uuid::Uuid::from_u128);
@@ -467,28 +495,11 @@ async fn a_real_guest_reads_every_field_of_an_item() {
         ..common::armed(tokio::runtime::Handle::current())
     });
 
-    let dispatcher =
-        ferrofin_wasm::WasmRequestDispatcher::new(&host, Arc::new(EnabledStub(b"{}".to_vec())));
-    let plugin = host.plugins()[0].descriptor.id;
     let page = async |item: uuid::Uuid, user_id: Option<uuid::Uuid>| {
-        let request = ferrofin_traits::plugins::PluginWebRequest {
-            method: "GET".to_owned(),
-            path: "/item".to_owned(),
-            query: format!("id={item}"),
-            headers: vec![],
-            body: None,
-            user_id,
-            is_admin: user_id.is_none(),
-            is_authenticated: true,
-        };
-        let reply = dispatcher.handle(plugin, request).await;
-        let reply = reply.unwrap().expect("known plugin");
+        let (status, text) = get(&host, "/item", &format!("id={item}"), user_id).await;
         // On one line, as the pretty form breaks a value over several.
-        let text = String::from_utf8(reply.body).unwrap();
-        (
-            reply.status,
-            text.split_whitespace().collect::<Vec<_>>().join(" "),
-        )
+        let words = text.split_whitespace().collect::<Vec<_>>();
+        (status, words.join(" "))
     };
 
     // What the summary says of each, then what every item's details hold.
@@ -553,4 +564,85 @@ async fn a_real_guest_reads_every_field_of_an_item() {
     }
     let (status, _) = page(uuid::Uuid::from_u128(0xdead), user).await;
     assert_eq!(status, 404);
+}
+
+/// A page of the reference plugin lists a series' episodes by season and
+/// number, more than one call returns, for the user who opened it: with no API
+/// key and no private address allowed. Episodes above their limit are neither
+/// listed nor counted, and nobody else's series has any.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_guest_pages_through_a_series_for_a_user() {
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_traits::library::UserManager as _;
+    use ferrofin_traits::persistence::ItemPersistenceService as _;
+    let Some(host) = loaded_guest().await else {
+        return;
+    };
+
+    let [root, folders, shelf, series, season] = [11, 12, 13, 14, 15].map(uuid::Uuid::from_u128);
+    let db = ferrofin_db::test_support::test_db().await;
+    let id = |id: uuid::Uuid| Some(ferrofin_db::store::guid_to_db(id));
+    let folder = |own: uuid::Uuid, kind, parent| BaseItemEntity {
+        is_folder: true,
+        parent_id: parent,
+        top_parent_id: id(shelf),
+        ..common::item_row(own, "Folder", kind)
+    };
+    let mut rows = vec![
+        folder(root, BaseItemKind::AggregateFolder, None),
+        folder(folders, BaseItemKind::UserRootFolder, None),
+        folder(shelf, BaseItemKind::CollectionFolder, id(folders)),
+        folder(series, BaseItemKind::Series, id(shelf)),
+        folder(season, BaseItemKind::Season, id(series)),
+    ];
+    rows.extend((1..=250).map(|number| BaseItemEntity {
+        index_number: Some(number),
+        parent_index_number: Some(2),
+        sort_name: Some(format!("{number:04}")),
+        parent_id: id(season),
+        top_parent_id: id(shelf),
+        // Every tenth is above the user's limit.
+        inherited_parental_rating_value: Some(if number % 10 == 0 { 17 } else { 0 }),
+        official_rating: Some(if number % 10 == 0 { "R" } else { "G" }.to_owned()),
+        ..common::item_row(
+            uuid::Uuid::from_u128(1_000 + u128::from(number.unsigned_abs())),
+            &format!("Episode {number}"),
+            BaseItemKind::Episode,
+        )
+    }));
+    let roots = ferrofin_core::RootFolderIds {
+        user_root: folders,
+        aggregate: root,
+    };
+    let library = common::persisted_library(&db, &rows, Some(roots)).await;
+    let items = ferrofin_core::FerrofinItemPersistenceService::new(db.clone());
+    for episode in &rows[5..] {
+        let above = [season, series, shelf, root];
+        let written = items.set_ancestors(episode.id.parse().unwrap(), &above);
+        written.await.unwrap();
+    }
+    let users = Arc::new(ferrofin_core::FerrofinUserManager::new(db));
+    let mut user = users.create_user("viewer").await.unwrap();
+    user.max_parental_rating_score = Some(10);
+    users.update_user(&user).await.unwrap();
+    host.set_runtime_collaborators(Collaborators {
+        library,
+        users,
+        ..common::armed(tokio::runtime::Handle::current())
+    });
+
+    let listed = |numbers: &mut dyn Iterator<Item = i64>| {
+        let lines: Vec<String> = numbers.map(|n| format!("S2E{n} Episode {n}\n")).collect();
+        format!("{} episodes\n{}", lines.len(), lines.concat())
+    };
+    let query = format!("series={series}");
+    let (status, text) = get(&host, "/episodes", &query, user.id.parse().ok()).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(text, listed(&mut (1..=250).filter(|n| n % 10 != 0)));
+    // An administrator's key.
+    let (_, text) = get(&host, "/episodes", &query, None).await;
+    assert_eq!(text, listed(&mut (1..=250)));
+    let other = format!("series={}", uuid::Uuid::from_u128(0xdead));
+    let (_, text) = get(&host, "/episodes", &other, user.id.parse().ok()).await;
+    assert_eq!(text, "0 episodes\n");
 }

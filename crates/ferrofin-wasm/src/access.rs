@@ -128,7 +128,7 @@ impl Group {
             // is asked about every scanned item.
             "query-items" | "next-up" | "item-details" | "media-info" | "scan-targets"
             | "metadata-lookup" => Self::LibraryBackground,
-            "AuthenticationSucceeded" => Self::Users,
+            "AuthenticationSucceeded" | "UserUpdated" => Self::Users,
             "PlaybackStart" | "PlaybackProgress" | "PlaybackStopped" | "SessionStarted"
             | "SessionEnded" => Self::NowPlaying,
             "set-user-data" => Self::WatchStateWrite,

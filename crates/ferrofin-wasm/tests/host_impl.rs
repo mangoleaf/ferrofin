@@ -158,22 +158,7 @@ async fn http_fetch_with_no_time_left_is_out_of_time() {
 #[test]
 fn capability_calls_fail_cleanly_before_collaborators_are_armed() {
     let mut s = state(Arc::new(std::sync::OnceLock::new()));
-    let err = s
-        .query_items(types::ItemQuery {
-            kinds: Vec::new(),
-            parent_id: None,
-            search_term: None,
-            limit: None,
-            user_id: None,
-            is_played: None,
-            is_favorite: None,
-            is_resumable: None,
-            genres: Vec::new(),
-            sort_by: None,
-            sort_descending: false,
-            ids: Vec::new(),
-        })
-        .unwrap_err();
+    let err = s.query_items(common::base_item_query()).unwrap_err();
     assert!(err.contains("not available during plugin load"), "{err}");
     let err = s
         .write_media_segments(
@@ -261,19 +246,11 @@ async fn armed_capabilities_flow_through_the_trait_with_provider_scoping() {
         let rows = s
             .query_items(types::ItemQuery {
                 kinds: vec!["Movie".to_owned()],
-                parent_id: None,
-                search_term: None,
                 limit: Some(5),
-                user_id: None,
-                is_played: None,
-                is_favorite: None,
-                is_resumable: None,
-                genres: Vec::new(),
-                sort_by: None,
-                sort_descending: false,
-                ids: Vec::new(),
+                ..common::base_item_query()
             })
-            .expect("query succeeds");
+            .expect("query succeeds")
+            .items;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "Big Buck Bunny");
 

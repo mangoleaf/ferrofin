@@ -10,7 +10,7 @@ wit_bindgen::generate!({
 });
 
 use ferrofin::plugin::host;
-use ferrofin::plugin::types::{LogLevel, PageAccess};
+use ferrofin::plugin::types::{ItemQuery, ItemScope, LogLevel, PageAccess};
 use std::sync::atomic::{AtomicU64, Ordering};
 // PluginDescriptor/TaskDescriptor/ItemSummary/MetadataResult are hoisted to
 // the crate root by `generate!` (the world `use`s them), so no import.
@@ -179,24 +179,15 @@ impl Guest for HelloPlugin {
             // asking: the host holds the query to them, and refuses it when
             // nobody is signed in.
             ("GET", "/movies") => {
-                use ferrofin::plugin::types::ItemQuery;
                 match host::query_items(&ItemQuery {
                     kinds: vec!["Movie".to_owned()],
-                    parent_id: None,
-                    search_term: None,
-                    limit: None,
-                    user_id: None,
-                    is_played: None,
-                    is_favorite: None,
-                    is_resumable: None,
-                    genres: vec![],
                     sort_by: Some("SortName".to_owned()),
-                    sort_descending: false,
-                    ids: vec![],
+                    ..everything()
                 }) {
                     // A UUID needs no JSON escaping.
-                    Ok(movies) => {
-                        let ids: Vec<_> = movies.iter().map(|m| format!("\"{}\"", m.id)).collect();
+                    Ok(page) => {
+                        let ids: Vec<_> =
+                            page.items.iter().map(|m| format!("\"{}\"", m.id)).collect();
                         json_response(200, &format!("[{}]", ids.join(",")))
                     }
                     Err(refusal) => {
@@ -210,14 +201,22 @@ impl Guest for HelloPlugin {
             ("GET", "/item") => {
                 let id = request.query.trim_start_matches("id=").to_owned();
                 match describe_item(id) {
-                    Ok(text) => PluginResponse {
-                        status: 200,
-                        headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
-                        body: text.into_bytes(),
-                    },
+                    Ok(text) => text_response(text),
                     Err(refusal) => {
                         host::log(LogLevel::Debug, &format!("item refused: {refusal}"));
                         json_response(404, "{\"error\":\"no such item\"}")
+                    }
+                }
+            }
+            // A series' episodes (`?series=…`), as text: how many the caller may
+            // open, then each with its season and episode number.
+            ("GET", "/episodes") => {
+                let series = request.query.trim_start_matches("series=").to_owned();
+                match list_episodes(series) {
+                    Ok(text) => text_response(text),
+                    Err(refusal) => {
+                        host::log(LogLevel::Debug, &format!("episodes refused: {refusal}"));
+                        json_response(403, "{\"error\":\"no access to the library\"}")
                     }
                 }
             }
@@ -326,23 +325,16 @@ fn run_greet() -> Result<(), String> {
 /// The E2 capability demo: read the library (query-items), persist a result
 /// (write-media-segments), and report out (http-fetch).
 fn run_analyze() -> Result<(), String> {
-    use ferrofin::plugin::types::{HttpRequest, ItemQuery, MediaSegment};
+    use ferrofin::plugin::types::{HttpRequest, MediaSegment};
 
     let movies = host::query_items(&ItemQuery {
         kinds: vec!["Movie".to_owned()],
-        parent_id: None,
-        search_term: None,
         limit: Some(10),
-        // 0.3.0: user scoping + per-user filters/sorting — unused here.
-        user_id: None,
-        is_played: None,
-        is_favorite: None,
-        is_resumable: None,
-        genres: vec![],
         sort_by: Some("DateCreated".to_owned()),
         sort_descending: true,
-        ids: vec![],
-    })?;
+        ..everything()
+    })?
+    .items;
     host::log(LogLevel::Info, &format!("found {} movie(s)", movies.len()));
 
     // "Analysis": write a demo intro segment (first 30 s) on the first movie.
@@ -386,25 +378,81 @@ fn json_response(status: u16, body: &str) -> PluginResponse {
     }
 }
 
+/// A plain text `plugin-response`.
+fn text_response(text: String) -> PluginResponse {
+    PluginResponse {
+        status: 200,
+        headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+        body: text.into_bytes(),
+    }
+}
+
 /// One item's summary and details. No check of who is asking: an item the
 /// caller may not open answers as one that does not exist.
 fn describe_item(id: String) -> Result<String, String> {
     let details = host::item_details(std::slice::from_ref(&id))?;
-    let summaries = host::query_items(&ferrofin::plugin::types::ItemQuery {
+    let summaries = host::query_items(&ItemQuery {
+        ids: vec![id],
+        ..everything()
+    })?
+    .items;
+    Ok(format!("{summaries:#?}\n{details:#?}"))
+}
+
+/// A series' episodes, read page by page. The host answers and counts only
+/// those the caller may open.
+fn list_episodes(series: String) -> Result<String, String> {
+    const PAGE: u32 = 100;
+    let mut query = ItemQuery {
+        kinds: vec!["Episode".to_owned()],
+        parent_id: Some(series),
+        recursive: true,
+        sort_by: Some("SortName".to_owned()),
+        limit: Some(PAGE),
+        count_total: true,
+        ..everything()
+    };
+    let mut page = host::query_items(&query)?;
+    let mut text = format!("{} episodes\n", page.total.unwrap_or(0));
+    // Counting checks every episode, so only the first page asks for it.
+    query.count_total = false;
+    while !page.items.is_empty() {
+        for episode in &page.items {
+            let season = episode.parent_index_number.unwrap_or(0);
+            let number = episode.index_number.unwrap_or(0);
+            text.push_str(&format!("S{season}E{number} {}\n", episode.name));
+        }
+        query.start_index += PAGE;
+        page = host::query_items(&query)?;
+    }
+    Ok(text)
+}
+
+/// A query for everything the call may reach: in a web request, what the user
+/// asking may open.
+fn everything() -> ItemQuery {
+    ItemQuery {
+        scope: ItemScope::Server,
         kinds: vec![],
         parent_id: None,
+        recursive: false,
         search_term: None,
+        name: None,
+        provider_ids: vec![],
+        studios: vec![],
+        tags: vec![],
+        person: None,
         limit: None,
-        user_id: None,
+        start_index: 0,
+        count_total: false,
         is_played: None,
         is_favorite: None,
         is_resumable: None,
         genres: vec![],
         sort_by: None,
         sort_descending: false,
-        ids: vec![id],
-    })?;
-    Ok(format!("{summaries:#?}\n{details:#?}"))
+        ids: vec![],
+    }
 }
 
 /// Reads a top-level string value out of the config JSON without a JSON
