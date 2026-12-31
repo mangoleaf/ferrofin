@@ -1809,6 +1809,8 @@ impl WasmMetadataProvider {
 fn scan_wire_item(
     item: &ferrofin_traits::providers::DynamicMetadataLookup,
 ) -> bindings::types::ItemSummary {
+    let mut provider_ids = item.provider_ids.clone();
+    provider_ids.sort();
     bindings::types::ItemSummary {
         id: item.item_id.to_string(),
         name: item.name.clone(),
@@ -1825,6 +1827,31 @@ fn scan_wire_item(
         played: None,
         is_favorite: None,
         playback_position_ticks: None,
+        play_count: None,
+        last_played_date: None,
+        likes: None,
+        artists: Vec::new(),
+        album_artists: Vec::new(),
+        album: None,
+        index_number: None,
+        index_number_end: None,
+        parent_index_number: None,
+        tags: Vec::new(),
+        provider_ids,
+        media_type: None,
+        overview: None,
+        tagline: None,
+        official_rating: None,
+        critic_rating: None,
+        original_title: None,
+        sort_name: None,
+        studios: Vec::new(),
+        series_id: None,
+        series_name: None,
+        season_id: None,
+        season_name: None,
+        episode_title: None,
+        is_missing: false,
     }
 }
 
@@ -2458,6 +2485,11 @@ impl WasmMediaAnalysisTask {
             .await
             .map_err(|e| ServiceError::backend(format!("analysis item page: {e}")))?;
         page.sort_by_key(|entity| entity.date_created);
+        let mut external_ids = cx
+            .library
+            .provider_ids_for_items(page_ids)
+            .await
+            .map_err(|e| ServiceError::backend(format!("analysis item provider ids: {e}")))?;
         let provider_id = format!("wasm:{}", plugin.descriptor.id);
         for entity in page {
             let item_id = Uuid::parse_str(&entity.id)
@@ -2474,7 +2506,8 @@ impl WasmMediaAnalysisTask {
             {
                 continue;
             }
-            let item = capabilities::summarize(&entity, None);
+            let external_ids = external_ids.remove(&item_id).unwrap_or_default();
+            let item = capabilities::summarize(&entity, None, external_ids);
             let call = plugin.runtime.scan_media(item, config.to_owned());
             let Some(answer) = stop.unless_cancelled(call).await else {
                 break;
@@ -2930,5 +2963,15 @@ mod tests {
         assert!(!html.contains("<img"), "unescaped guest name: {html}");
         assert!(html.contains("&lt;img"), "{html}");
         assert!(html.contains("&amp;"), "{html}");
+    }
+
+    #[test]
+    fn a_scanned_item_is_offered_its_ids_sorted_by_provider() {
+        let known = |provider: &str| (provider.to_owned(), "1".to_owned());
+        let item = super::scan_wire_item(&ferrofin_traits::providers::DynamicMetadataLookup {
+            provider_ids: vec![known("Tmdb"), known("Imdb")],
+            ..Default::default()
+        });
+        assert_eq!(item.provider_ids, [known("Imdb"), known("Tmdb")]);
     }
 }

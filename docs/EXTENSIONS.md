@@ -451,9 +451,16 @@ explicitly exports, so that one file is the entire reviewable attack surface. To
 surface is: `log`, `get-config` (its own config only), `http-fetch` (host-executed HTTP with
 the destination logged, the response capped at the plugin's memory limit, and —
 crucially — **gated by the plugin's own declared egress allowlist**, below), `query-items`
-(a read-only item projection — filterable by kind/genre/user state, sortable, user-scopable
-so the user's library access and parental limits apply and per-user played/favorite/resume
-fields populate; max 1000 rows per call), `next-up` (the user's next-episodes queue),
+(a read-only item projection — filterable by kind/genre/user state, sortable, max 1000 rows
+per call; it has an item's original and sort titles, media type, overview, tagline, ratings,
+studios, tags, series, season and Live TV episode titles, episode and track numbers, artists,
+album and external provider ids, and whether it is listed without a file; user-scopable, so
+the user's library access and parental limits apply and the user's played, favorite and resume
+state, play count, last played date and likes are filled in as the web client shows them),
+`item-details`
+(for at most 100 items by id: cast and crew, image tags, and each file version's container,
+size, bitrate and streams with their codecs, resolution, dynamic range and audio format; no
+file path), `next-up` (the user's next-episodes queue),
 `get-state`/`set-state` (a small per-plugin key/value store — 256 B keys, 1 MiB values,
 8 MiB total by default (`FERROFIN_WASM_STATE_LIMIT_MB`) — for per-user settings and
 cursors; the admin never sees it), and `write-media-segments` (scoped to the plugin's
@@ -469,8 +476,8 @@ for the plugin's own work; while the plugin answers a user's web request, it is 
 <a id="who-a-plugin-acts-for"></a>
 **Who a plugin acts for** — the server decides what a plugin's call may reach; the plugin
 can neither lift the limit nor forget it. It holds for every function that takes an item or
-a user (`query-items`, `next-up`, `media-info`, the `extract-*` functions, `set-user-data`
-and the writes below), and for plugins built against 0.5.0 as well:
+a user (`query-items`, `item-details`, `next-up`, `media-info`, the `extract-*` functions,
+`set-user-data` and the writes below), and for plugins built against 0.5.0 as well:
 
 | The plugin is answering | It reaches |
 |---|---|
@@ -497,7 +504,7 @@ the library's settings enable it.
 
 | Group | What it opens |
 |---|---|
-| `library-background` | Reading the whole library, and any user's view of it, while no user is asking: `query-items`, `next-up` and `media-info` in a task, an event, a scan or a metadata lookup. Analyzing items (`scan-targets`). Being asked for the metadata of every item without being a named provider (`provider-info`). |
+| `library-background` | Reading the whole library, and any user's view of it, while no user is asking: `query-items`, `next-up`, `item-details` and `media-info` in a task, an event, a scan or a metadata lookup. Analyzing items (`scan-targets`). Being asked for the metadata of every item without being a named provider (`provider-info`). |
 | `users` | The `AuthenticationSucceeded` event: who signed in, on which device, from where. |
 | `now-playing` | The events `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`, `SessionStarted` and `SessionEnded`. |
 | `watch-state-write` | `set-user-data`: marking an item watched, a favorite, or partly watched. |
@@ -507,9 +514,9 @@ the library's settings enable it.
 | `web-scripts` | `web-transforms`: changing the web client for every user. |
 | `media-content` | What is in the media files: `extract-audio`, `extract-frames` and `extract-subtitle-track`, and adding to an item with `write-lyrics`, `write-subtitles` and `write-media-segments`. |
 
-While a plugin answers a web request, `query-items`, `next-up` and `media-info` need no group:
-they return only [what the caller may reach](#who-a-plugin-acts-for). The other functions need
-their group there too, on top of that limit. A name the server does not know, or a
+While a plugin answers a web request, `query-items`, `next-up`, `item-details` and `media-info`
+need no group: they return only [what the caller may reach](#who-a-plugin-acts-for). The other
+functions need their group there too, on top of that limit. A name the server does not know, or a
 `web-transforms` or `scan-targets` answer without its group, makes the plugin invalid, so a
 typo is found when it is installed.
 
@@ -800,17 +807,18 @@ the plugin has to declare; one built for 0.5.0 has whatever it uses. While it an
 request, a plugin is also held to [what that caller may reach](#who-a-plugin-acts-for), and
 within that it reads the library without a group: for an administrator, all of it.
 
-- **Your library** (`library-background`; the media itself: `media-content`). `query-items` answers the catalog (titles, ids, filesystem paths): with a
-  `user-id` only what that user may open, without one everything on the server. The analysis
-  functions hand out the media itself, decoded, for any item: its audio, still frames and
-  subtitle text.
+- **Your library** (`library-background`; the media itself: `media-content`). `query-items`
+  answers the catalog (titles, descriptions, ids, filesystem paths): with a `user-id` only what
+  that user may open, without one everything on the server. `item-details` adds who is in an
+  item and what its files are. The analysis functions hand out the media itself, decoded, for
+  any item: its audio, still frames and subtitle text.
 - **Who watches what** (`now-playing`, `users`; from the library: `library-background`).
   `PlaybackStart`, `PlaybackProgress` and `PlaybackStopped` name the
   user, the device, the client, the item and the position. `SessionStarted`, `SessionEnded`
   and `AuthenticationSucceeded` carry the session: the user, the device's name and id, the
   client, and the address it connects from. `query-items` and `next-up` also tell it,
-  for any user, what they have watched, marked as favorite or left unfinished, including from
-  before it was installed.
+  for any user, what they have watched, how often and when, and what they liked, marked as
+  favorite or left unfinished, including from before it was installed.
 - **Changes to your data.** Any user's watched state, favorites and resume position
   (`watch-state-write`); an item's metadata (its parental rating among it) and artwork, when a
   refresh asks the plugin for them (a named provider is asked in the libraries whose settings

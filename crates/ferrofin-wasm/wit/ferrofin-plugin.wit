@@ -355,6 +355,122 @@ interface types {
         is-favorite: option<bool>,
         /// Per-user: resume position in ticks (query `user-id` required).
         playback-position-ticks: option<s64>,
+        /// Per-user: how often the user played the item (query `user-id`
+        /// required).
+        play-count: option<s32>,
+        /// Per-user: when the user last played the item, ISO-8601; `none` for
+        /// one they never played too (query `user-id` required).
+        last-played-date: option<string>,
+        /// Per-user: `true` for a thumbs up, `false` for a thumbs down, `none`
+        /// for neither (query `user-id` required).
+        likes: option<bool>,
+        /// Artist names, in stored order (music).
+        artists: list<string>,
+        /// Album artist names, in stored order (music).
+        album-artists: list<string>,
+        /// Album name (music).
+        album: option<string>,
+        /// Episode number in its season, or track number on its disc.
+        index-number: option<s32>,
+        /// Last episode number of a file that holds several episodes.
+        index-number-end: option<s32>,
+        /// Season number of an episode, or disc number of a track.
+        parent-index-number: option<s32>,
+        /// Tags.
+        tags: list<string>,
+        /// Ids at external providers, as (provider, id) pairs sorted by
+        /// provider: `("Tmdb", "603")`, `("MusicBrainzRecording", "…")`.
+        provider-ids: list<tuple<string, string>>,
+        /// The media type (`Video`, `Audio`, `Book`, `Photo`), when it has one.
+        media-type: option<string>,
+        /// Plot or description.
+        overview: option<string>,
+        /// Tagline.
+        tagline: option<string>,
+        /// Parental rating, e.g. `PG-13`.
+        official-rating: option<string>,
+        /// Critics' rating on Jellyfin's 0–100 scale.
+        critic-rating: option<f64>,
+        /// The title in its original language.
+        original-title: option<string>,
+        /// The name the item is sorted by.
+        sort-name: option<string>,
+        /// Studio names.
+        studios: list<string>,
+        /// Canonical UUID of the series (episodes and seasons).
+        series-id: option<string>,
+        /// Name of the series (episodes and seasons).
+        series-name: option<string>,
+        /// Canonical UUID of the season (episodes).
+        season-id: option<string>,
+        /// Name of the season (episodes).
+        season-name: option<string>,
+        /// Title of the episode shown (Live TV programmes).
+        episode-title: option<string>,
+        /// Whether the item is listed without a file, as an episode the
+        /// library does not have is.
+        is-missing: bool,
+    }
+
+    /// What `item-details` tells about an item beyond its `item-summary`.
+    record item-detail {
+        /// Canonical UUID string of the item.
+        id: string,
+        /// The cast and crew, in billing order.
+        people: list<item-person>,
+        /// The item's images as (type, tag) pairs, sorted by type:
+        /// `("Primary", "…")`, and one `Backdrop` for each, in order. A tag
+        /// changes when its image does.
+        image-tags: list<tuple<string, string>>,
+        /// The files the item plays from: more than one when it has several
+        /// versions, none for a series or an album. Its own is first, or the
+        /// one the user asking is part-way through. An item that `is-missing`
+        /// may have one that says nothing.
+        versions: list<item-version>,
+    }
+
+    /// Someone credited on an item.
+    record item-person {
+        /// Their name.
+        name: string,
+        /// The character played, or the job done.
+        role: option<string>,
+        /// The kind of credit: `Actor`, `Director`, `Writer`, `GuestStar`, …
+        kind: string,
+    }
+
+    /// One file an item plays from.
+    record item-version {
+        /// Container, e.g. `mkv`.
+        container: option<string>,
+        /// Size in bytes.
+        size: option<s64>,
+        /// Overall bitrate in bits per second.
+        bitrate: option<s32>,
+        /// Its streams, in file order, subtitle files beside it included.
+        streams: list<item-stream>,
+    }
+
+    /// One stream of a file.
+    record item-stream {
+        /// `Video`, `Audio`, `Subtitle`, `EmbeddedImage`, …
+        kind: string,
+        /// Codec, e.g. `hevc` or `truehd`.
+        codec: option<string>,
+        /// Three-letter language code.
+        language: option<string>,
+        /// Width in pixels (video).
+        width: option<s32>,
+        /// Height in pixels (video).
+        height: option<s32>,
+        /// Dynamic range (video): `SDR`, `HDR10`, `HDR10Plus`, `HLG`, `DOVI`
+        /// for Dolby Vision, or both, as in `DOVIWithHDR10`.
+        video-range: option<string>,
+        /// Number of channels (audio).
+        channels: option<s32>,
+        /// Codec profile (audio), e.g. `DTS-HD MA` or
+        /// `Dolby TrueHD + Dolby Atmos`.
+        audio-profile: option<string>,
     }
 
     /// Filters for `query-items`. Empty/absent fields mean "no filter".
@@ -494,8 +610,8 @@ interface types {
 /// memory) carries no such limit: do not answer a request from it with more
 /// than its caller may see.
 interface host {
-    use types.{log-level, http-request, http-response, item-summary, item-query, media-segment,
-        media-technical-info, audio-window, audio-chunk, frame-request, video-frame,
+    use types.{log-level, http-request, http-response, item-summary, item-query, item-detail,
+        media-segment, media-technical-info, audio-window, audio-chunk, frame-request, video-frame,
         user-data-update};
 
     /// Emits a log line into the server's tracing pipeline, tagged with the
@@ -534,6 +650,14 @@ interface host {
     /// The user's next episodes to watch, in order (Jellyfin's NextUp).
     /// During a user's web request, only that user's.
     next-up: func(user-id: string, limit: u32) -> result<list<item-summary>, string>;
+
+    /// Cast, images, and file versions with their streams, for at most 100
+    /// items per call, in the order asked for: what costs too much to be part
+    /// of every `item-summary`. Only the versions and people the caller may
+    /// see. An id that is no item is an error, as is one the caller may not
+    /// open. No file path is among it. Collaborator-armed: refused during
+    /// plugin load, like `query-items`.
+    item-details: func(ids: list<string>) -> result<list<item-detail>, string>;
 
     /// The technical facts of one library item (duration, stream kinds).
     /// Collaborator-armed: refused during plugin load, like `query-items`.
@@ -643,12 +767,12 @@ world plugin {
     /// an export that is in use without its group, make the plugin invalid.
     ///
     /// - `library-background`: read the whole library, and any user's view of
-    ///   it, while no user is asking: `query-items`, `next-up` and
-    ///   `media-info` in a task, an event, a scan or a metadata lookup. Also
-    ///   to analyze items (`scan-targets`), and to be asked for the metadata of
-    ///   every item without being a named provider (`provider-info`). In a web
-    ///   request those functions need no group: they reach what the user asking
-    ///   may open.
+    ///   it, while no user is asking: `query-items`, `next-up`,
+    ///   `item-details` and `media-info` in a task, an event, a scan or a
+    ///   metadata lookup. Also to analyze items (`scan-targets`), and to be
+    ///   asked for the metadata of every item without being a named provider
+    ///   (`provider-info`). In a web request those functions need no group:
+    ///   they reach what the user asking may open.
     /// - `users`: receive `AuthenticationSucceeded`.
     /// - `now-playing`: receive `PlaybackStart`, `PlaybackProgress`,
     ///   `PlaybackStopped`, `SessionStarted` and `SessionEnded`.

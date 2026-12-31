@@ -68,13 +68,15 @@ unchanged!((), String);
 
 /// Converts a record field by field. Naming every field makes a field added
 /// to either contract a compile error here. Fields after the `;` have a type
-/// of their own to convert.
+/// of their own to convert; the other contract does not have those after
+/// the `-`.
 macro_rules! records {
-    ($($from:ident => $to:ident $record:ident { $($field:ident),+ $(; $nested:ident)? })+) => {$(
+    ($($from:ident => $to:ident $record:ident { $($field:ident),+ $(; $nested:ident)? }
+        $(- { $($left_out:ident),+ })?)+) => {$(
         impl Convert for $from::$record {
             type To = $to::$record;
             fn convert(self) -> Self::To {
-                let Self { $($field,)+ $($nested)? } = self;
+                let Self { $($field,)+ $($nested,)? $($($left_out: _,)+)? } = self;
                 $to::$record { $($field,)+ $($nested: $nested.convert())? }
             }
         }
@@ -131,6 +133,11 @@ records! {
     now => types ItemSummary {
         id, name, kind, path, parent_id, run_time_ticks, genres, premiere_date, date_created,
         community_rating, production_year, is_folder, played, is_favorite, playback_position_ticks
+    } - {
+        play_count, last_played_date, likes, artists, album_artists, album, index_number,
+        index_number_end, parent_index_number, tags, provider_ids, media_type, overview, tagline,
+        official_rating, critic_rating, original_title, sort_name, studios, series_id, series_name,
+        season_id, season_name, episode_title, is_missing
     }
     now => types MediaTechnicalInfo { duration_ticks, has_audio, has_video, container }
     now => types AudioSpec { sample_rate, channels }

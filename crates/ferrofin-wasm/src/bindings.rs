@@ -463,6 +463,23 @@ impl host::Host for HostState {
         )
     }
 
+    fn item_details(&mut self, ids: Vec<String>) -> Result<Vec<types::ItemDetail>, String> {
+        let access = self.access("item-details")?;
+        if ids.len() > crate::capabilities::ITEM_DETAILS_MAX {
+            return Err(format!(
+                "at most {} items per call",
+                crate::capabilities::ITEM_DETAILS_MAX
+            ));
+        }
+        access.check_items(&ids)?;
+        crate::capabilities::item_details(
+            access.cx,
+            self.call_deadline,
+            access.own_user().as_deref(),
+            &ids,
+        )
+    }
+
     fn media_info(&mut self, item_id: String) -> Result<types::MediaTechnicalInfo, String> {
         let access = self.access("media-info")?;
         access.check_items(std::slice::from_ref(&item_id))?;

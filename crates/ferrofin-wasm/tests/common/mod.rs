@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_model::data::BaseItemKind;
+use ferrofin_model::dto::MediaSourceInfo;
+use ferrofin_model::entities::{ImageType, MediaStreamType};
+use ferrofin_model::entities_media::MediaStream;
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::LibraryManager;
@@ -229,6 +233,14 @@ impl LibraryManager for OneMovieLibrary {
         _collection_type: ferrofin_model::data::CollectionType,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
         unimplemented!("stub")
+    }
+    async fn provider_ids_for_items(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<(String, String)>>, ServiceError> {
+        let ids = [("Tmdb", "12345"), ("Imdb", "tt1")];
+        let ids = ids.map(|(name, id)| (name.to_owned(), id.to_owned()));
+        Ok(item_ids.iter().map(|id| (*id, ids.to_vec())).collect())
     }
     async fn update_items(
         &self,
@@ -552,27 +564,7 @@ impl ferrofin_traits::library::UserDataManager for StubUserData {
         _item_ids: &[Uuid],
         _user_id: Uuid,
     ) -> Result<std::collections::HashMap<Uuid, UserItemDataDto>, ServiceError> {
-        Ok(_item_ids
-            .iter()
-            .map(|id| {
-                (
-                    *id,
-                    UserItemDataDto {
-                        rating: None,
-                        played_percentage: None,
-                        unplayed_item_count: None,
-                        playback_position_ticks: 1230,
-                        play_count: 2,
-                        is_favorite: true,
-                        likes: None,
-                        last_played_date: None,
-                        played: true,
-                        key: String::new(),
-                        item_id: *id,
-                    },
-                )
-            })
-            .collect())
+        unimplemented!("stub")
     }
     async fn update_play_state(
         &self,
@@ -603,6 +595,102 @@ impl ferrofin_traits::library::UserDataManager for StubUserData {
         _item_id: Uuid,
     ) -> Result<(), ServiceError> {
         unimplemented!("stub")
+    }
+}
+
+/// Projects every row as an item with one credit, a poster and two backdrops,
+/// two files and, for a user, one watch state, and keeps the user each page was
+/// projected for.
+#[derive(Default)]
+pub struct StubDto {
+    pub users: Mutex<Vec<Option<String>>>,
+}
+
+#[async_trait::async_trait]
+impl ferrofin_traits::dto::DtoService for StubDto {
+    async fn get_base_item_dto(
+        &self,
+        _item: &BaseItemEntity,
+        _options: &DtoOptions,
+        _user: Option<&UserEntity>,
+        _owner_id: Option<Uuid>,
+    ) -> Result<BaseItemDto, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn get_base_item_dtos(
+        &self,
+        items: &[BaseItemEntity],
+        options: &DtoOptions,
+        user: Option<&UserEntity>,
+        _owner_id: Option<Uuid>,
+        _skip_visibility_check: bool,
+    ) -> Result<Vec<BaseItemDto>, ServiceError> {
+        self.users.lock().unwrap().push(user.map(|u| u.id.clone()));
+        let credit = ferrofin_model::dto::BaseItemPerson {
+            name: Some("Kristen Wiig".to_owned()),
+            role: Some(String::new()),
+            id: Uuid::nil(),
+            type_: ferrofin_model::data::PersonKind::Actor,
+            primary_image_tag: None,
+            image_blur_hashes: None,
+        };
+        let stream = |stream_type, codec: &str| MediaStream {
+            stream_type,
+            codec: Some(codec.to_owned()),
+            language: Some("eng".to_owned()),
+            ..MediaStream::default()
+        };
+        let version = |name: &str, media_streams| MediaSourceInfo {
+            name: Some(name.to_owned()),
+            path: Some(format!("/media/{name}.mkv")),
+            container: Some("mkv".to_owned()),
+            size: Some(7_000_000_000),
+            bitrate: Some(9_000_000),
+            media_streams,
+            ..MediaSourceInfo::default()
+        };
+        let atmos = MediaStream {
+            channels: Some(8),
+            profile: Some("Dolby TrueHD + Dolby Atmos".to_owned()),
+            ..stream(MediaStreamType::Audio, "truehd")
+        };
+        let hdr = MediaStream {
+            width: Some(3840),
+            height: Some(2160),
+            profile: Some("Main 10".to_owned()),
+            color_transfer: Some("smpte2084".to_owned()),
+            ..stream(MediaStreamType::Video, "hevc")
+        };
+        let versions = vec![
+            version("Secret cut", vec![hdr, atmos]),
+            version("Theatrical", vec![stream(MediaStreamType::Subtitle, "srt")]),
+        ];
+        Ok(items
+            .iter()
+            .map(|item| BaseItemDto {
+                id: Uuid::parse_str(&item.id).unwrap(),
+                people: Some(vec![credit.clone()]),
+                image_tags: Some([(ImageType::Primary, "p1".to_owned())].into()),
+                backdrop_image_tags: Some(vec!["b2".to_owned(), "b1".to_owned()]),
+                media_sources: Some(versions.clone()),
+                user_data: user
+                    .filter(|_| options.enable_user_data)
+                    .map(|_| UserItemDataDto {
+                        rating: None,
+                        played_percentage: None,
+                        unplayed_item_count: None,
+                        playback_position_ticks: 1230,
+                        play_count: 2,
+                        is_favorite: true,
+                        likes: Some(false),
+                        last_played_date: Some("2026-12-24T20:15:00Z".parse().unwrap()),
+                        played: true,
+                        key: String::new(),
+                        item_id: Uuid::nil(),
+                    }),
+                ..BaseItemDto::default()
+            })
+            .collect())
     }
 }
 
@@ -1166,45 +1254,85 @@ pub async fn persisted_movie_library(
     media: &std::path::Path,
     id: Uuid,
 ) -> Arc<dyn LibraryManager> {
-    use ferrofin_traits::persistence::ItemPersistenceService;
     std::fs::create_dir_all(media).unwrap();
     let path = media.join("fixture.mkv");
     std::fs::write(&path, b"fixture video").unwrap();
+    let movie = BaseItemEntity {
+        path: Some(path.to_string_lossy().into_owned()),
+        date_created: Some(chrono::Utc::now()),
+        run_time_ticks: Some(5_000_000_000),
+        ..item_row(id, "Policy fixture", BaseItemKind::Movie)
+    };
+    persisted_library(db, &[movie], None).await
+}
+
+/// The row of an item called `name`.
+pub fn item_row(id: Uuid, name: &str, kind: BaseItemKind) -> BaseItemEntity {
+    BaseItemEntity {
+        id: ferrofin_db::store::guid_to_db(id),
+        name: Some(name.to_owned()),
+        type_: ferrofin_core::item_type_lookup::stored_type_name(kind)
+            .unwrap()
+            .to_owned(),
+        ..Default::default()
+    }
+}
+
+/// Stores `rows` and returns the library over them. A user's libraries are
+/// found under `roots`; without them a user opens nothing.
+pub async fn persisted_library(
+    db: &ferrofin_db::Database,
+    rows: &[BaseItemEntity],
+    roots: Option<ferrofin_core::RootFolderIds>,
+) -> Arc<dyn LibraryManager> {
+    use ferrofin_traits::persistence::{ItemPersistenceService, ItemRepository};
     let persistence = Arc::new(ferrofin_core::FerrofinItemPersistenceService::new(
         db.clone(),
     ));
-    persistence
-        .save_items(&[BaseItemEntity {
-            id: ferrofin_db::store::guid_to_db(id),
-            name: Some("Policy fixture".to_owned()),
-            type_: ferrofin_core::item_type_lookup::stored_type_name(
-                ferrofin_model::data::BaseItemKind::Movie,
-            )
-            .unwrap()
-            .to_owned(),
-            path: Some(path.to_string_lossy().into_owned()),
-            date_created: Some(chrono::Utc::now()),
-            run_time_ticks: Some(5_000_000_000),
-            ..Default::default()
-        }])
-        .await
-        .unwrap();
-    let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
-        Arc::new(ferrofin_core::item_type_lookup::ItemTypeLookup::new());
-    Arc::new(ferrofin_core::FerrofinLibraryManager::new(
-        Arc::new(ferrofin_core::FerrofinItemRepository::new(
-            db.clone(),
-            lookup,
-        )),
-        Arc::new(ferrofin_core::FerrofinItemCountService::new(db.clone())),
-        persistence,
-        Arc::new(ferrofin_core::FerrofinPeopleRepository::new(db.clone())),
-    ))
+    persistence.save_items(rows).await.unwrap();
+    let mut items = ferrofin_core::FerrofinItemRepository::new(
+        db.clone(),
+        Arc::new(ferrofin_core::ItemTypeLookup::new()),
+    );
+    if let Some(roots) = roots {
+        items = items.with_root_ids(roots);
+    }
+    let items: Arc<dyn ItemRepository> = Arc::new(items);
+    let visibility = ferrofin_core::item_visibility::ItemVisibility::new(
+        db.clone(),
+        items.clone(),
+        Arc::new(ferrofin_core::LocalizationManager::new("US")),
+        "/data".to_owned(),
+    );
+    Arc::new(
+        ferrofin_core::FerrofinLibraryManager::new(
+            items,
+            Arc::new(ferrofin_core::FerrofinItemCountService::new(db.clone())),
+            persistence,
+            Arc::new(ferrofin_core::FerrofinPeopleRepository::new(db.clone())),
+        )
+        .with_visibility(Arc::new(visibility)),
+    )
+}
+
+/// `fixture` with the types of the 0.5.0 contract, whose `item-summary` ends
+/// at the watch position.
+pub fn with_0_5_types(fixture: &str) -> String {
+    let last = "(field \"playback-position-ticks\" (option s64))";
+    let start = fixture.find(last).expect("the summary's fields") + last.len();
+    let end = fixture
+        .find("))\n  (export $item \"item-summary\"")
+        .expect("the summary's end");
+    format!("{}{}", &fixture[..start], &fixture[end..])
 }
 
 /// `fixture` as a guest toolchain ships it: importing the `host` interface of
 /// the contract `version` it was built for.
 pub fn built_for(version: &str, fixture: &str) -> Vec<u8> {
+    let fixture = match version {
+        "0.5.0" => with_0_5_types(fixture),
+        _ => fixture.to_owned(),
+    };
     let imports = format!(
         "(component (import \"ferrofin:plugin/host@{version}\" \
          (instance (export \"get-config\" (func (result string)))))"
@@ -1289,6 +1417,7 @@ pub fn armed(handle: tokio::runtime::Handle) -> Collaborators {
 
         users: std::sync::Arc::new(StubUsers),
         user_data: std::sync::Arc::new(StubUserData),
+        dto: std::sync::Arc::new(StubDto::default()),
         tv: std::sync::Arc::new(StubTv),
         handle,
         library: Arc::new(OneMovieLibrary {

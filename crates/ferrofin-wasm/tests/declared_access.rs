@@ -13,7 +13,7 @@ use ferrofin_wasm::{
 use rstest::rstest;
 
 mod common;
-use common::{EnabledStub, built_for, declaring, named_provider_fixture};
+use common::{EnabledStub, built_for, declaring, named_provider_fixture, with_0_5_types};
 
 /// What a plugin may use without declaring it.
 const FREE: [&str; 8] = [
@@ -41,7 +41,7 @@ fn every_host_function_and_event_is_classified() {
         .filter_map(|line| line.strip_prefix("    ")?.split_once(": func("))
         .map(|(name, _)| name)
         .collect();
-    assert_eq!(functions.len(), 17, "{functions:?}");
+    assert_eq!(functions.len(), 18, "{functions:?}");
     for name in functions.into_iter().chain(FORWARDED_EVENTS) {
         assert_ne!(
             Group::behind(name).is_some(),
@@ -128,7 +128,7 @@ async fn the_access_of_an_older_plugin_is_worked_out(#[case] import: &str, #[cas
     let config = r#"(instance (export "get-config" (func (result string)))"#;
     let imports = format!(r#"(component (import "ferrofin:plugin/host@0.5.0" {config}{import}))"#);
     // What the fixture declares counts for nothing: 0.5.0 has no such export.
-    let fixture = declaring(TEST_FIXTURE_WAT, &["messages"]);
+    let fixture = with_0_5_types(&declaring(TEST_FIXTURE_WAT, &["messages"]));
     let component = wat::parse_str(fixture.replacen("(component", &imports, 1)).unwrap();
     let mut want = vec!["library-background", "users", "now-playing"];
     want.extend(more.iter().filter(|group| **group == "own-lists"));

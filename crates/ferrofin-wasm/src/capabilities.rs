@@ -14,19 +14,24 @@ use uuid::Uuid;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::data::BaseItemKind;
+use ferrofin_model::entities::MediaStreamType;
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
+use ferrofin_model::querying::ItemFields;
 use ferrofin_providers::destination::{
     DestinationRefused, PrivateAllowList, PublicOnlyResolver, environment_proxies,
     is_private_address,
 };
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::media_segments::MediaSegmentManager;
-use ferrofin_traits::options::InternalItemsQuery;
+use ferrofin_traits::options::{DtoOptions, InternalItemsQuery};
 use ferrofin_traits::plugins::{PluginFilesHold, PluginManager};
 use ferrofin_util::file_helper::FileStamp;
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 
-use crate::bindings::types::{HttpRequest, HttpResponse, ItemQuery, ItemSummary, MediaSegment};
+use crate::bindings::types::{
+    HttpRequest, HttpResponse, ItemDetail, ItemPerson, ItemQuery, ItemStream, ItemSummary,
+    ItemVersion, MediaSegment,
+};
 
 /// The most rows one `query-items` call may return, regardless of the
 /// guest's requested limit. Documented in the WIT contract; a plugin that
@@ -80,8 +85,11 @@ pub struct Collaborators {
     /// User lookups, so a user-scoped query applies the user's library access
     /// and parental limits.
     pub users: Arc<dyn ferrofin_traits::library::UserManager>,
-    /// Per-user item data (played/favorite/resume) for enriched summaries.
+    /// The writes of a user's item data behind `set-user-data`.
     pub user_data: Arc<dyn ferrofin_traits::library::UserDataManager>,
+    /// The item projection of the HTTP API: the watch state in summaries, and
+    /// the cast, images and versions of `item-details`.
+    pub dto: Arc<dyn ferrofin_traits::dto::DtoService>,
     /// The NextUp algorithm behind the `next-up` host function.
     pub tv: Arc<dyn ferrofin_traits::tv::TvSeriesManager>,
     /// Stream rows behind `media-info` (has-audio/has-video).
@@ -550,37 +558,73 @@ pub fn query_items(
         .as_deref()
         .map(|raw| parse_uuid("user-id", raw))
         .transpose()?;
-    let entities = match user_id {
-        Some(uid) => {
-            let user = block_on_until(cx, deadline, cx.users.get_user_by_id(uid))?
-                .map_err(|e| format!("user lookup failed: {e}"))?
-                .ok_or_else(|| format!("no such user {uid}"))?;
-            visible_items(cx, deadline, internal, &Arc::new(user))?
-        }
+    let user = user_id
+        .map(|uid| user_row(cx, deadline, uid).map(Arc::new))
+        .transpose()?;
+    let entities = match &user {
+        Some(user) => visible_items(cx, deadline, internal, user)?,
         None => block_on_until(cx, deadline, cx.library.get_item_list(&internal))?
             .map_err(|e| format!("item query failed: {e}"))?,
     };
 
-    // Per-user enrichment: one batch read for all returned items.
-    let user_data = match user_id {
-        Some(uid) => {
-            let ids: Vec<Uuid> = entities
-                .iter()
-                .filter_map(|e| Uuid::parse_str(&e.id).ok())
-                .collect();
-            block_on_until(cx, deadline, cx.user_data.get_user_data_batch(&ids, uid))?
-                .map_err(|e| format!("user data read failed: {e}"))?
+    // The user's watch state and the external ids, read in batches for all
+    // returned items.
+    let ids: Vec<Uuid> = entities
+        .iter()
+        .filter_map(|e| Uuid::parse_str(&e.id).ok())
+        .collect();
+    let user_data: std::collections::HashMap<_, _> = match &user {
+        Some(user) => {
+            let options = DtoOptions {
+                enable_images: false,
+                add_current_program: false,
+                ..DtoOptions::with_all_fields(false)
+            };
+            project(cx, deadline, &entities, &options, Some(user))?
+                .into_iter()
+                .filter_map(|dto| Some((dto.id, dto.user_data?)))
+                .collect()
         }
         None => std::collections::HashMap::new(),
     };
+    let mut provider_ids = block_on_until(cx, deadline, cx.library.provider_ids_for_items(&ids))?
+        .map_err(|e| format!("provider id read failed: {e}"))?;
 
     Ok(entities
         .into_iter()
         .map(|e| {
-            let ud = Uuid::parse_str(&e.id).ok().and_then(|u| user_data.get(&u));
-            summarize(&e, ud)
+            let id = Uuid::parse_str(&e.id).unwrap_or_default();
+            let providers = provider_ids.remove(&id).unwrap_or_default();
+            summarize(&e, user_data.get(&id), providers)
         })
         .collect())
+}
+
+/// What the HTTP API answers `user` about `rows`, which they are known to open:
+/// watched on any version is watched on the video, and a series is once every
+/// episode is. Read in batches, but for a folder with nothing to count in it
+/// (a season of missing episodes), which is counted by itself as in
+/// `GET /Items`.
+fn project(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    rows: &[BaseItemEntity],
+    options: &DtoOptions,
+    user: Option<&UserEntity>,
+) -> Result<Vec<ferrofin_model::dto::BaseItemDto>, String> {
+    let dtos = cx.dto.get_base_item_dtos(rows, options, user, None, true);
+    block_on_until(cx, deadline, dtos)?.map_err(|e| format!("item read failed: {e}"))
+}
+
+/// The stored row of the user `id`.
+pub(crate) fn user_row(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    id: Uuid,
+) -> Result<UserEntity, String> {
+    block_on_until(cx, deadline, cx.users.get_user_by_id(id))?
+        .map_err(|e| format!("user lookup failed: {e}"))?
+        .ok_or_else(|| format!("no such user {id}"))
 }
 
 /// The rows of `query` that `user` may open, up to its limit. The repository
@@ -642,11 +686,23 @@ fn parse_sort_by(sort: &str) -> Result<ferrofin_model::live_tv::ItemSortBy, Stri
     })
 }
 
-/// Projects one entity (+ optional per-user data) into the WIT summary.
+/// Splits a stored pipe-delimited multi-value column, dropping empties.
+fn split_multi(stored: Option<&str>) -> Vec<String> {
+    stored
+        .into_iter()
+        .flat_map(|s| s.split('|').filter(|p| !p.is_empty()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Projects one entity (+ optional per-user data and its external ids) into
+/// the WIT summary.
 pub(crate) fn summarize(
     e: &ferrofin_db::entities::base_items::BaseItemEntity,
     user_data: Option<&ferrofin_model::dto::UserItemDataDto>,
+    mut provider_ids: Vec<(String, String)>,
 ) -> ItemSummary {
+    provider_ids.sort();
     ItemSummary {
         id: Uuid::parse_str(&e.id).map_or_else(|_| e.id.clone(), |u| u.to_string()),
         name: e.name.clone().unwrap_or_default(),
@@ -659,12 +715,7 @@ pub(crate) fn summarize(
             .and_then(|p| Uuid::parse_str(p).ok())
             .map(|u| u.to_string()),
         run_time_ticks: e.run_time_ticks,
-        genres: e.genres.as_deref().map_or_default(|g| {
-            g.split('|')
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        }),
+        genres: split_multi(e.genres.as_deref()),
         premiere_date: e.premiere_date.map(|d| d.to_rfc3339()),
         date_created: e.date_created.map(|d| d.to_rfc3339()),
         community_rating: e.community_rating,
@@ -673,6 +724,160 @@ pub(crate) fn summarize(
         played: user_data.map(|u| u.played),
         is_favorite: user_data.map(|u| u.is_favorite),
         playback_position_ticks: user_data.map(|u| u.playback_position_ticks),
+        play_count: user_data.map(|u| u.play_count),
+        last_played_date: user_data
+            .and_then(|u| u.last_played_date)
+            .map(|d| d.to_rfc3339()),
+        likes: user_data.and_then(|u| u.likes),
+        artists: split_multi(e.artists.as_deref()),
+        album_artists: split_multi(e.album_artists.as_deref()),
+        album: e.album.clone(),
+        index_number: e.index_number.and_then(|n| i32::try_from(n).ok()),
+        index_number_end: index_number_end(e),
+        parent_index_number: e.parent_index_number.and_then(|n| i32::try_from(n).ok()),
+        tags: split_multi(e.tags.as_deref()),
+        provider_ids,
+        media_type: e.media_type.clone(),
+        overview: e.overview.clone(),
+        tagline: e.tagline.clone(),
+        official_rating: e.official_rating.clone(),
+        critic_rating: e.critic_rating,
+        original_title: e.original_title.clone(),
+        sort_name: e.sort_name.clone(),
+        studios: split_multi(e.studios.as_deref()),
+        series_id: canonical_id(e.series_id.as_deref()),
+        series_name: e.series_name.clone(),
+        season_id: canonical_id(e.season_id.as_deref()),
+        season_name: e.season_name.clone(),
+        episode_title: e.episode_title.clone(),
+        is_missing: e.is_virtual_item,
+    }
+}
+
+/// A stored id column as its canonical UUID string.
+fn canonical_id(stored: Option<&str>) -> Option<String> {
+    Uuid::parse_str(stored?).ok().map(|id| id.to_string())
+}
+
+/// The last number of an episode file that holds several, which is stored
+/// among the row's `Data`.
+fn index_number_end(e: &BaseItemEntity) -> Option<i32> {
+    // Only an episode has one, and parsing `Data` is the cost here.
+    if BaseItemKind::from_stored_type_name(&e.type_) != Some(BaseItemKind::Episode) {
+        return None;
+    }
+    let data: serde_json::Value = serde_json::from_str(e.data.as_deref()?).ok()?;
+    i32::try_from(data.get("IndexNumberEnd")?.as_i64()?).ok()
+}
+
+/// The most items one `item-details` call answers for.
+pub(crate) const ITEM_DETAILS_MAX: usize = 100;
+
+/// Executes `item-details` for a guest, as the user `user_id` sees the items,
+/// who must be known to open them. The reads are batches for all of `ids`, held
+/// to `deadline`, the guest call's.
+///
+/// # Errors
+/// An id that is no item, an unknown user, a manager failure, or
+/// [`OUT_OF_TIME`], as the guest-visible string.
+pub fn item_details(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    user_id: Option<&str>,
+    ids: &[String],
+) -> Result<Vec<ItemDetail>, String> {
+    // A query for no ids would answer the whole library.
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = ids
+        .iter()
+        .map(|id| parse_uuid("item-id", id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let user = user_id
+        .map(|raw| user_row(cx, deadline, parse_uuid("user-id", raw)?))
+        .transpose()?;
+    // Without the user, for whom the query would merge copies of a title.
+    let query = InternalItemsQuery {
+        item_ids: ids.clone(),
+        include_owned_items: true,
+        ..InternalItemsQuery::default()
+    };
+    let rows = block_on_until(cx, deadline, cx.library.get_item_list(&query))?
+        .map_err(|e| format!("item query failed: {e}"))?;
+    let options = DtoOptions {
+        fields: vec![ItemFields::People, ItemFields::MediaSources],
+        enable_user_data: false,
+        add_current_program: false,
+        ..DtoOptions::with_all_fields(false)
+    };
+    let dtos = project(cx, deadline, &rows, &options, user.as_ref())?;
+    let details: std::collections::HashMap<Uuid, ItemDetail> = dtos
+        .into_iter()
+        .map(|dto| (dto.id, details_of(dto)))
+        .collect();
+    ids.iter()
+        .map(|id| {
+            details
+                .get(id)
+                .cloned()
+                .ok_or_else(|| format!("no such library item {id}"))
+        })
+        .collect()
+}
+
+/// Projects an item onto the WIT details, leaving out every path.
+fn details_of(dto: ferrofin_model::dto::BaseItemDto) -> ItemDetail {
+    let mut image_tags: Vec<(String, String)> = dto
+        .image_tags
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(kind, tag)| (kind.json_name().into_owned(), tag))
+        .collect();
+    let backdrops = dto.backdrop_image_tags.unwrap_or_default().into_iter();
+    image_tags.extend(backdrops.map(|tag| ("Backdrop".to_owned(), tag)));
+    // By type alone: the backdrops stay in their order.
+    image_tags.sort_by(|a, b| a.0.cmp(&b.0));
+    ItemDetail {
+        id: dto.id.to_string(),
+        people: dto
+            .people
+            .unwrap_or_default()
+            .into_iter()
+            .map(|person| ItemPerson {
+                name: person.name.unwrap_or_default(),
+                role: person.role.filter(|role| !role.is_empty()),
+                kind: person.type_.json_name().into_owned(),
+            })
+            .collect(),
+        image_tags,
+        versions: dto
+            .media_sources
+            .unwrap_or_default()
+            .into_iter()
+            .map(|source| ItemVersion {
+                container: source.container,
+                size: source.size,
+                bitrate: source.bitrate,
+                streams: source.media_streams.into_iter().map(stream_of).collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Projects one stream of a file onto the WIT one.
+fn stream_of(stream: ferrofin_model::entities_media::MediaStream) -> ItemStream {
+    let is_video = stream.stream_type == MediaStreamType::Video;
+    let is_audio = stream.stream_type == MediaStreamType::Audio;
+    ItemStream {
+        kind: stream.stream_type.json_name().into_owned(),
+        width: stream.width,
+        height: stream.height,
+        video_range: is_video.then(|| stream.video_range_type().json_name().into_owned()),
+        channels: stream.channels,
+        audio_profile: stream.profile.filter(|_| is_audio),
+        codec: stream.codec,
+        language: stream.language,
     }
 }
 
@@ -1639,8 +1844,138 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use super::{EgressPolicy, GuestHttp, PrivateAllowList, http_fetch};
+    use super::{
+        EgressPolicy, GuestHttp, PrivateAllowList, http_fetch, index_number_end, summarize,
+    };
     use crate::bindings::types::HttpRequest;
+    use ferrofin_db::entities::base_items::BaseItemEntity;
+
+    #[test]
+    fn summarize_projects_audio_metadata_and_sorted_provider_ids() {
+        let item = BaseItemEntity {
+            id: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEFF01".to_owned(),
+            name: Some("Track".to_owned()),
+            type_: "Audio".to_owned(),
+            artists: Some("Artist A|Artist B".to_owned()),
+            album_artists: Some("Album Artist|Second".to_owned()),
+            album: Some("Album".to_owned()),
+            index_number: Some(4),
+            parent_index_number: Some(2),
+            tags: Some("rock|favorite".to_owned()),
+            genres: Some("Rock||Pop".to_owned()),
+            media_type: Some("Audio".to_owned()),
+            overview: Some("An overview".to_owned()),
+            tagline: Some("A tagline".to_owned()),
+            official_rating: Some("PG".to_owned()),
+            original_title: Some("Original".to_owned()),
+            sort_name: Some("Track, The".to_owned()),
+            studios: Some("Studio A|Studio B".to_owned()),
+            series_name: Some("Series".to_owned()),
+            season_name: Some("Season 1".to_owned()),
+            episode_title: Some("Episode".to_owned()),
+            ..BaseItemEntity::default()
+        };
+        let summary = summarize(
+            &item,
+            None,
+            vec![
+                ("MusicBrainzTrack".to_owned(), "track-1".to_owned()),
+                ("MusicBrainzRecording".to_owned(), "rec-1".to_owned()),
+            ],
+        );
+        assert_eq!(summary.name, "Track");
+        assert_eq!(summary.kind, "Audio");
+        assert_eq!(summary.artists, vec!["Artist A", "Artist B"]);
+        assert_eq!(summary.album_artists, vec!["Album Artist", "Second"]);
+        assert_eq!(summary.album.as_deref(), Some("Album"));
+        assert_eq!(summary.index_number, Some(4));
+        assert_eq!(summary.parent_index_number, Some(2));
+        assert_eq!(summary.tags, vec!["rock", "favorite"]);
+        assert_eq!(summary.genres, vec!["Rock", "Pop"]);
+        assert_eq!(summary.media_type.as_deref(), Some("Audio"));
+        assert_eq!(summary.overview.as_deref(), Some("An overview"));
+        assert_eq!(summary.tagline.as_deref(), Some("A tagline"));
+        assert_eq!(summary.official_rating.as_deref(), Some("PG"));
+        assert_eq!(summary.original_title.as_deref(), Some("Original"));
+        assert_eq!(summary.sort_name.as_deref(), Some("Track, The"));
+        assert_eq!(summary.studios, vec!["Studio A", "Studio B"]);
+        assert_eq!(summary.series_name.as_deref(), Some("Series"));
+        assert_eq!(summary.season_name.as_deref(), Some("Season 1"));
+        assert_eq!(summary.episode_title.as_deref(), Some("Episode"));
+        assert_eq!(
+            summary.provider_ids,
+            vec![
+                ("MusicBrainzRecording".to_owned(), "rec-1".to_owned()),
+                ("MusicBrainzTrack".to_owned(), "track-1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn summarize_projects_an_episode_and_its_watch_state() {
+        let mut item = BaseItemEntity {
+            id: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEFF01".to_owned(),
+            type_: "MediaBrowser.Controller.Entities.TV.Episode".to_owned(),
+            index_number: Some(4),
+            data: Some(r#"{"IndexNumberEnd":5}"#.to_owned()),
+            series_id: Some("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEFF02".to_owned()),
+            season_id: Some("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEFF03".to_owned()),
+            critic_rating: Some(87.0),
+            is_virtual_item: true,
+            ..BaseItemEntity::default()
+        };
+        let watched = ferrofin_model::dto::UserItemDataDto {
+            play_count: 3,
+            last_played_date: Some("2026-12-24T20:15:00Z".parse().unwrap()),
+            likes: Some(false),
+            played: true,
+            is_favorite: false,
+            playback_position_ticks: 0,
+            rating: None,
+            played_percentage: None,
+            unplayed_item_count: None,
+            key: String::new(),
+            item_id: uuid::Uuid::nil(),
+        };
+        let summary = summarize(&item, Some(&watched), Vec::new());
+        assert_eq!(summary.kind, "Episode");
+        assert_eq!(
+            (summary.index_number, summary.index_number_end),
+            (Some(4), Some(5))
+        );
+        assert_eq!(
+            summary.series_id.as_deref(),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff02")
+        );
+        assert_eq!(
+            summary.season_id.as_deref(),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff03")
+        );
+        assert_eq!(summary.critic_rating, Some(87.0));
+        assert!(summary.is_missing);
+        assert_eq!(summary.play_count, Some(3));
+        assert_eq!(
+            summary.last_played_date.as_deref(),
+            Some("2026-12-24T20:15:00+00:00")
+        );
+        assert_eq!(summary.likes, Some(false));
+
+        // Without a user nothing says what anyone watched.
+        let summary = summarize(&item, None, Vec::new());
+        assert_eq!(
+            (summary.play_count, summary.last_played_date, summary.likes),
+            (None, None, None)
+        );
+        for data in [
+            None,
+            Some("{}"),
+            Some("not JSON"),
+            Some(r#"{"IndexNumberEnd":null}"#),
+        ] {
+            item.data = data.map(str::to_owned);
+            assert_eq!(index_number_end(&item), None, "{data:?}");
+        }
+    }
 
     /// A listener on `127.0.0.1`, and a socket that holds the same port on
     /// `::1` (gl-1522; `ferrofin-providers`' `mock_http::loopback_listener`).

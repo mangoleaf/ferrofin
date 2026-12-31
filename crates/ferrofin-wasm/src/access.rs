@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 use crate::bindings::types::PluginRequest;
 use crate::bindings::{HostState, guest_log_text};
-use crate::capabilities::{COLLECTION_IDS_MAX, Collaborators, block_on_until, parse_uuid};
+use crate::capabilities::{
+    COLLECTION_IDS_MAX, Collaborators, block_on_until, parse_uuid, user_row,
+};
 
 /// Who a guest call acts for. The runtime sets it before each call and
 /// clears it after; the guest can neither read nor change it.
@@ -124,9 +126,8 @@ impl Group {
         Some(match name {
             // `metadata-lookup` only for a plugin that is no named provider: it
             // is asked about every scanned item.
-            "query-items" | "next-up" | "media-info" | "scan-targets" | "metadata-lookup" => {
-                Self::LibraryBackground
-            }
+            "query-items" | "next-up" | "item-details" | "media-info" | "scan-targets"
+            | "metadata-lookup" => Self::LibraryBackground,
             "AuthenticationSucceeded" => Self::Users,
             "PlaybackStart" | "PlaybackProgress" | "PlaybackStopped" | "SessionStarted"
             | "SessionEnded" => Self::NowPlaying,
@@ -288,8 +289,6 @@ impl Access<'_> {
     }
 
     fn user_row(&self, id: Uuid) -> Result<UserEntity, String> {
-        block_on_until(self.cx, self.deadline, self.cx.users.get_user_by_id(id))?
-            .map_err(|e| format!("user lookup failed: {e}"))?
-            .ok_or_else(|| format!("no such user {id}"))
+        user_row(self.cx, self.deadline, id)
     }
 }

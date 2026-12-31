@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
+use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_traits::events::EventManager;
 use ferrofin_traits::plugins::{PluginManager, PluginRequestHandler as _};
 use ferrofin_wasm::capabilities::Collaborators;
@@ -189,6 +190,7 @@ async fn real_guest_loads_runs_and_reports_rss() {
 
         users: std::sync::Arc::new(common::StubUsers),
         user_data: std::sync::Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: std::sync::Arc::new(common::StubTv),
         handle: tokio::runtime::Handle::current(),
         library: library.clone(),
@@ -365,4 +367,190 @@ async fn real_guest_loads_runs_and_reports_rss() {
         "configured memory limit:        {} MiB",
         WasmSettings::default().memory_limit_mb
     );
+}
+
+/// Every field of an item reaches a plugin built with the ordinary toolchain:
+/// of a movie, of an episode file that holds two episodes, and of a song, each
+/// with the cast, the images and the two file versions the projection gives.
+#[tokio::test(flavor = "multi_thread")]
+// The items, then what each must show: splitting it would hide which is which.
+#[allow(clippy::too_many_lines)]
+async fn a_real_guest_reads_every_field_of_an_item() {
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_traits::library::UserManager as _;
+    use ferrofin_traits::persistence::ItemPersistenceService as _;
+    if std::env::var("FERROFIN_WASM_GUEST_TESTS").as_deref() != Ok("1") {
+        eprintln!("SKIP: set FERROFIN_WASM_GUEST_TESTS=1 to build+run the real guest");
+        return;
+    }
+    let Some(artifact) = tokio::task::spawn_blocking(build_guest).await.unwrap() else {
+        return; // toolchain unavailable — skipped above with a message
+    };
+    // The guest logs why the host refused it an item.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("ferrofin_wasm=debug")
+        .with_test_writer()
+        .try_init();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(&artifact, dir.path().join("hello.wasm")).unwrap();
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &WasmSettings::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let [movie, episode, song, series, season, shelf, folders, root] =
+        [11, 12, 13, 14, 15, 16, 17, 18].map(uuid::Uuid::from_u128);
+    let db = ferrofin_db::test_support::test_db().await;
+    let id = |id: uuid::Uuid| Some(ferrofin_db::store::guid_to_db(id));
+    let folder = |own: uuid::Uuid, kind, parent| BaseItemEntity {
+        is_folder: true,
+        parent_id: parent,
+        ..common::item_row(own, "Folder", kind)
+    };
+    let mut rows = [
+        folder(root, BaseItemKind::AggregateFolder, None),
+        folder(folders, BaseItemKind::UserRootFolder, None),
+        folder(shelf, BaseItemKind::CollectionFolder, id(folders)),
+        BaseItemEntity {
+            media_type: Some("Video".to_owned()),
+            overview: Some("A heist.".to_owned()),
+            tagline: Some("A Los Angeles crime saga".to_owned()),
+            official_rating: Some("R".to_owned()),
+            critic_rating: Some(87.0),
+            original_title: Some("Heat!".to_owned()),
+            sort_name: Some("heat".to_owned()),
+            studios: Some("Regency|Forward Pass".to_owned()),
+            tags: Some("heist|los angeles".to_owned()),
+            ..common::item_row(movie, "Heat", BaseItemKind::Movie)
+        },
+        BaseItemEntity {
+            index_number: Some(4),
+            parent_index_number: Some(1),
+            data: Some(r#"{"IndexNumberEnd":5}"#.to_owned()),
+            series_id: id(series),
+            series_name: Some("Lost".to_owned()),
+            season_id: id(season),
+            season_name: Some("Season 1".to_owned()),
+            episode_title: Some("Walkabout".to_owned()),
+            is_virtual_item: true,
+            ..common::item_row(episode, "Walkabout", BaseItemKind::Episode)
+        },
+        BaseItemEntity {
+            artists: Some("Moby".to_owned()),
+            album_artists: Some("Various Artists".to_owned()),
+            album: Some("Heat OST".to_owned()),
+            ..common::item_row(song, "New Dawn Fades", BaseItemKind::Audio)
+        },
+    ];
+    for item in &mut rows[3..] {
+        item.parent_id = id(shelf);
+        item.top_parent_id = id(shelf);
+    }
+    let roots = ferrofin_core::RootFolderIds {
+        user_root: folders,
+        aggregate: root,
+    };
+    let library = common::persisted_library(&db, &rows, Some(roots)).await;
+    let users = Arc::new(ferrofin_core::FerrofinUserManager::new(db.clone()));
+    let user = users.create_user("viewer").await.unwrap();
+    let user = user.id.parse().ok();
+    ferrofin_core::FerrofinItemPersistenceService::new(db)
+        .replace_provider_ids(movie, &[("Tmdb".to_owned(), "949".to_owned())])
+        .await
+        .unwrap();
+    host.set_runtime_collaborators(Collaborators {
+        library,
+        users,
+        ..common::armed(tokio::runtime::Handle::current())
+    });
+
+    let dispatcher =
+        ferrofin_wasm::WasmRequestDispatcher::new(&host, Arc::new(EnabledStub(b"{}".to_vec())));
+    let plugin = host.plugins()[0].descriptor.id;
+    let page = async |item: uuid::Uuid, user_id: Option<uuid::Uuid>| {
+        let request = ferrofin_traits::plugins::PluginWebRequest {
+            method: "GET".to_owned(),
+            path: "/item".to_owned(),
+            query: format!("id={item}"),
+            headers: vec![],
+            body: None,
+            user_id,
+            is_admin: user_id.is_none(),
+            is_authenticated: true,
+        };
+        let reply = dispatcher.handle(plugin, request).await;
+        let reply = reply.unwrap().expect("known plugin");
+        // On one line, as the pretty form breaks a value over several.
+        let text = String::from_utf8(reply.body).unwrap();
+        (
+            reply.status,
+            text.split_whitespace().collect::<Vec<_>>().join(" "),
+        )
+    };
+
+    // What the summary says of each, then what every item's details hold.
+    let details = [
+        r#"people: [ ItemPerson { name: "Kristen Wiig", role: None, kind: "Actor", }, ]"#,
+        r#"image-tags: [ ( "Backdrop", "b2", ), ( "Backdrop", "b1", ), ( "Primary", "p1", ), ]"#,
+        r#"ItemVersion { container: Some( "mkv", ), size: Some( 7000000000, ), bitrate: Some( 9000000, )"#,
+        r#"ItemStream { kind: "Video", codec: Some( "hevc", ), language: Some( "eng", ), width: Some( 3840, ), height: Some( 2160, ), video-range: Some( "HDR10", ), channels: None, audio-profile: None, }"#,
+        r#"channels: Some( 8, ), audio-profile: Some( "Dolby TrueHD + Dolby Atmos", ), }"#,
+        r#"ItemStream { kind: "Subtitle", codec: Some( "srt", )"#,
+    ];
+    let cases: [(uuid::Uuid, &[&str]); 3] = [
+        (
+            movie,
+            &[
+                r#"media-type: Some( "Video", ), overview: Some( "A heist.", ), tagline: Some( "A Los Angeles crime saga", )"#,
+                r#"official-rating: Some( "R", ), critic-rating: Some( 87.0, ), original-title: Some( "Heat!", ), sort-name: Some( "heat", )"#,
+                r#"studios: [ "Regency", "Forward Pass", ]"#,
+                r#"tags: [ "heist", "los angeles", ], provider-ids: [ ( "Tmdb", "949", ), ]"#,
+                "is-missing: false",
+            ],
+        ),
+        (
+            episode,
+            &[
+                "index-number: Some( 4, ), index-number-end: Some( 5, ), parent-index-number: Some( 1, )",
+                r#"series-id: Some( "00000000-0000-0000-0000-00000000000e", ), series-name: Some( "Lost", )"#,
+                r#"season-id: Some( "00000000-0000-0000-0000-00000000000f", ), season-name: Some( "Season 1", )"#,
+                r#"episode-title: Some( "Walkabout", ), is-missing: true"#,
+            ],
+        ),
+        (
+            song,
+            &[
+                r#"artists: [ "Moby", ], album-artists: [ "Various Artists", ], album: Some( "Heat OST", )"#,
+            ],
+        ),
+    ];
+    for (item, summary) in cases {
+        // The user's own watch state, and nobody's for an administrator's key.
+        for (user, watched) in [
+            (
+                user,
+                r#"play-count: Some( 2, ), last-played-date: Some( "2026-12-24T20:15:00+00:00", ), likes: Some( false, ),"#,
+            ),
+            (
+                None,
+                "play-count: None, last-played-date: None, likes: None,",
+            ),
+        ] {
+            let (status, text) = page(item, user).await;
+            assert_eq!(status, 200, "{text}");
+            for part in summary.iter().chain(&details).chain([&watched]) {
+                assert!(text.contains(part), "{part} is not in {text}");
+            }
+            let details = text.split("ItemDetail").nth(1).unwrap();
+            assert!(
+                !details.contains("Secret cut"),
+                "a file or its name: {details}"
+            );
+        }
+    }
+    let (status, _) = page(uuid::Uuid::from_u128(0xdead), user).await;
+    assert_eq!(status, 404);
 }

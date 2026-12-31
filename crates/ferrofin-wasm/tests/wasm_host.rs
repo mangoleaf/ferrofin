@@ -626,7 +626,7 @@ fn config_reader_wat() -> String {
     (type $get-config (func (result string)))
     (export "get-config" (func (type $get-config)))
   ))
-  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (import "ferrofin:plugin/host@0.6.0" (instance $host (type $host-interface)))
   (alias export $host "get-config" (func $get-config))
   (core module $mem
     (memory (export "memory") 1)
@@ -950,7 +950,7 @@ fn host_caller_wat() -> String {
     (type $extract (func (param "item-id" string) (param "stream-index" u32) (result (result (list u8) (error string)))))
     (export "extract-subtitle-track" (func (type $extract)))
   ))
-  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (import "ferrofin:plugin/host@0.6.0" (instance $host (type $host-interface)))
   (alias export $host "get-state" (func $get-state))
   (alias export $host "extract-subtitle-track" (func $extract))
   (core module $mem
@@ -1056,6 +1056,7 @@ async fn a_host_wait_cut_at_the_deadline_fails_the_call_as_an_overrun() {
         analysis: Arc::new(tokio::sync::Semaphore::new(0)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
         handle: tokio::runtime::Handle::current(),
         library: Arc::new(common::OneMovieLibrary {
@@ -1340,6 +1341,7 @@ async fn metadata_lookup_flows_through_the_adapter_and_caches_the_gate() {
 
         users: std::sync::Arc::new(common::StubUsers),
         user_data: std::sync::Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: std::sync::Arc::new(common::StubTv),
         handle: tokio::runtime::Handle::current(),
         library: std::sync::Arc::new(common::OneMovieLibrary {
@@ -1828,12 +1830,13 @@ async fn a_web_request_reaches_the_library_as_its_own_caller() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_is_held_to_its_declared_access() {
     let declared = ["library-background", "web-scripts"];
-    let current = host_caller_wat().replace("host@0.5.0", "host@0.6.0");
-    let current = common::declaring(&current, &declared);
-    let older = common::declaring(&host_caller_wat(), &declared).replace(
-        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff",
-        "11111111-1111-1111-1111-111111111111",
-    );
+    let current = common::declaring(&host_caller_wat(), &declared);
+    let older = common::with_0_5_types(&current)
+        .replace("host@0.6.0", "host@0.5.0")
+        .replace(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff",
+            "11111111-1111-1111-1111-111111111111",
+        );
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "a", &current);
     write_fixture(dir.path(), "b", &older);
@@ -2066,6 +2069,7 @@ async fn a_library_disabled_analyzer_item_is_offered_once_its_library_allows_it(
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
     });
     let task = host.analysis_task(&plugins, offered).unwrap();
@@ -2154,6 +2158,7 @@ fn analysis_collaborators(
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
     }
 }
@@ -2689,7 +2694,7 @@ fn policy_writer_wat() -> String {
     (type $write (func (param "item-id" string) (param "segments" (list $segment)) (result (result (error string)))))
     (export "write-media-segments" (func (type $write)))
   ))
-  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (import "ferrofin:plugin/host@0.6.0" (instance $host (type $host-interface)))
   (alias export $host "write-media-segments" (func $write))
   (core module $mem
     (memory (export "memory") 1)
@@ -2919,6 +2924,7 @@ async fn analyzer_retains_a_host_skipped_write_even_when_library_is_reenabled_be
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
     });
     let task = host.analysis_task(&plugins, offered).unwrap();
@@ -3055,6 +3061,7 @@ async fn state_only_analyzer_is_not_advertised_or_blocked_as_a_segment_producer(
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
     });
     let task = host
