@@ -41,6 +41,7 @@ use ferrofin_mediaencoding::encoding_helper::helper::{
 };
 use ferrofin_mediaencoding::keyed_locks::KeyedLocks;
 use ferrofin_mediaencoding::transcoding::manager::StartFfMpegRequest;
+use ferrofin_mediaencoding::transcoding::ownership::TranscodeGeneration;
 use ferrofin_mediaencoding::transcoding::segment_transcoder::SegmentTranscoder;
 use ferrofin_mediaencoding::transcoding::{
     FsFileCleaner, HeldLiveStream, SessionReporter, StartFfmpegError, WAIT_FOR_FILE_TIMEOUT_MS,
@@ -852,6 +853,14 @@ where
                     }
                 }
             }
+            // A seek on an entry that follows another pod's owner cannot be
+            // handled locally yet: never touch the remote generation's files.
+            if self.manager.is_attached(&handle) {
+                return Err(ServiceError::busy(
+                    "transcode is owned by another instance; seek waits for takeover",
+                    5,
+                ));
+            }
             // A seek (or the running job died mid-wait): stop the stale job before
             // restarting so the two don't write the same files. Keep its produced
             // segments — a later backward seek serves them straight from disk
@@ -921,6 +930,7 @@ where
             working_dir: None,
             env: plan.ffmpeg_env.clone(),
             hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
+            enable_hardware_encoding: plan.encoding_options.enable_hardware_encoding,
             user_id: request.user_id,
             live_stream: held,
         };
@@ -1002,7 +1012,12 @@ where
             .await?;
         let ext = segment_file_extension(&plan.segment_container);
         let served_playlist = self.served_playlist(&plan.playlist_path).await;
-        let mut init_path = init_segment_file(&served_playlist, ext);
+        let mut init_path = self
+            .manager
+            .transcode_generation(&plan.playlist_path)
+            .await
+            .and_then(|generation| generation.init_path)
+            .map_or_else(|| init_segment_file(&served_playlist, ext), PathBuf::from);
 
         // Start the transcode at the RESUME segment, not segment 0. The fMP4
         // init header (its moov edit list) encodes the job's start offset, so
@@ -1056,7 +1071,12 @@ where
         // The generation may have been named while this request waited on the
         // lock; resolve the served paths again before reading or waiting.
         let served_playlist = self.served_playlist(&plan.playlist_path).await;
-        init_path = init_segment_file(&served_playlist, ext);
+        init_path = self
+            .manager
+            .transcode_generation(&plan.playlist_path)
+            .await
+            .and_then(|generation| generation.init_path)
+            .map_or_else(|| init_segment_file(&served_playlist, ext), PathBuf::from);
         start_segment = segment_file(&served_playlist, start, ext);
 
         // Only the request that starts a job counts it in the restart breaker,
@@ -1123,7 +1143,15 @@ where
                     {
                         self.manager.publish_segments_now().await;
                         let served_playlist = self.served_playlist(&plan.playlist_path).await;
-                        init_path = init_segment_file(&served_playlist, ext);
+                        init_path = self
+                            .manager
+                            .transcode_generation(&plan.playlist_path)
+                            .await
+                            .and_then(|generation| generation.init_path)
+                            .map_or_else(
+                                || init_segment_file(&served_playlist, ext),
+                                PathBuf::from,
+                            );
                         start_segment = segment_file(&served_playlist, start, ext);
                         delivered = self
                             .init_ready(&plan.playlist_path, &init_path, &start_segment, start, ext)
@@ -1200,6 +1228,7 @@ where
                     working_dir: None,
                     env: plan.ffmpeg_env.clone(),
                     hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
+                    enable_hardware_encoding: plan.encoding_options.enable_hardware_encoding,
                     user_id: request.user_id,
                     live_stream: held,
                 };
@@ -1214,7 +1243,12 @@ where
                 // The start may have fenced a new generation; the init is read
                 // from the one the row names now.
                 let served_playlist = self.served_playlist(&plan.playlist_path).await;
-                init_path = init_segment_file(&served_playlist, ext);
+                init_path = self
+                    .manager
+                    .transcode_generation(&plan.playlist_path)
+                    .await
+                    .and_then(|generation| generation.init_path)
+                    .map_or_else(|| init_segment_file(&served_playlist, ext), PathBuf::from);
                 start_segment = segment_file(&served_playlist, start, ext);
                 self.manager.publish_segments_now().await;
             }
@@ -1269,6 +1303,13 @@ where
         ext: &str,
         job_start: i32,
     ) -> Result<(), ServiceError> {
+        // An attached entry follows another pod's generation: never list or
+        // delete files there. Detach the local entry only; the remote owner
+        // and its live segment stay untouched.
+        if self.manager.is_attached(handle) {
+            self.manager.supersede(handle).await;
+            return Ok(());
+        }
         // Listed just before the kill, so what its exit finalises shows.
         let (listed, extension) = (playlist_path.to_path_buf(), ext.to_owned());
         let before =
@@ -1412,9 +1453,6 @@ where
     /// a reader asks for at the planner's canonical path. `None` when `path`
     /// already exists, is not one of those names, or no row names a generation.
     async fn generation_file(&self, path: &Path) -> Option<PathBuf> {
-        if tokio::fs::try_exists(path).await.unwrap_or(false) {
-            return None;
-        }
         let name = path.file_name()?.to_str()?;
         let output_id = if let Some(stem) = name.strip_suffix(".m3u8") {
             stem.to_owned()
@@ -1427,19 +1465,21 @@ where
         };
         let canonical = path.parent()?.join(format!("{output_id}.m3u8"));
         let generation = self.manager.transcode_generation(&canonical).await?;
-        let candidate = Path::new(&generation.staging_dir).join(name);
-        let is_inside = Path::new(&generation.staging_dir)
-            .parent()
-            .is_some_and(|output_dir| {
-                candidate.starts_with(output_dir) && candidate.parent() != Some(output_dir)
-            });
-        if !is_inside {
+        let staging = Path::new(&generation.staging_dir);
+        let candidate = staging.join(name);
+        // The file must be a direct child of the generation directory.
+        if candidate.parent() != Some(staging)
+            || !staging.ends_with(TranscodeGeneration::directory_name(generation.fence))
+        {
             return None;
         }
-        tokio::fs::try_exists(&candidate)
-            .await
-            .unwrap_or(false)
-            .then_some(candidate)
+        if self.manager.has_transcode_ownership() {
+            (tokio::fs::try_exists(&candidate).await.unwrap_or(false)).then_some(candidate)
+        } else if tokio::fs::try_exists(path).await.unwrap_or(false) {
+            None
+        } else {
+            (tokio::fs::try_exists(&candidate).await.unwrap_or(false)).then_some(candidate)
+        }
     }
 
     /// The playlist lookup of `HlsSegmentController.GetHlsVideoSegmentLegacy`:
@@ -1606,6 +1646,7 @@ where
                     working_dir: None,
                     env: plan.ffmpeg_env.clone(),
                     hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
+                    enable_hardware_encoding: plan.encoding_options.enable_hardware_encoding,
                     user_id: request.user_id,
                     live_stream: held,
                 };
@@ -1644,6 +1685,8 @@ where
             }
         }
 
+        self.manager.publish_segments_now().await;
+        playlist_path = self.served_playlist(&planned_playlist).await;
         let text = tokio::fs::read_to_string(&playlist_path)
             .await
             .map_err(|e| {
@@ -1682,8 +1725,29 @@ where
             .await?;
         // Segments are read from the generation the ownership row names
         // through `dynamic_segment`; the legacy playlist/init routes resolve
-        // their file inside that generation too.
-        let path = self.generation_file(&path).await.unwrap_or(path);
+        // their file inside that generation too. On PostgreSQL a canonical
+        // file never shadows the row's generation or stands in for a missing row.
+        let owned = self.manager.has_transcode_ownership();
+        let path = match self.generation_file(&path).await {
+            Some(path) => path,
+            None if owned && !tokio::fs::try_exists(&path).await.unwrap_or(false) => {
+                return Err(ServiceError::not_found("transcode file not found"));
+            }
+            None if owned
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.contains("-1.")
+                            || Path::new(name)
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u8"))
+                    }) =>
+            {
+                return Err(ServiceError::not_found("transcode file not found"));
+            }
+            None => path,
+        };
         // `GetHlsVideoSegmentLegacy` serves only beside the playlist it names.
         let playlist = match playlist_id {
             Some(id) => {
@@ -1769,6 +1833,7 @@ where
                 working_dir: None,
                 env: plan.ffmpeg_env.clone(),
                 hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
+                enable_hardware_encoding: plan.encoding_options.enable_hardware_encoding,
                 user_id: request.user_id,
                 live_stream: held,
             };
@@ -3154,6 +3219,7 @@ mod tests {
                     working_dir: None,
                     env: Vec::new(),
                     hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
+                    enable_hardware_encoding: false,
                     user_id: None,
                     live_stream: None,
                 },
@@ -3569,6 +3635,7 @@ mod tests {
                     working_dir: None,
                     env: Vec::new(),
                     hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
+                    enable_hardware_encoding: false,
                     user_id: user,
                     live_stream: None,
                 },
@@ -5198,13 +5265,27 @@ mod tests {
 
     /// A manager with shared transcode ownership attached (PostgreSQL runtime
     /// shape), over `db` as `owner`, and its fake transcoder.
-    fn manager_owned(
+    async fn manager_owned(
         dir: &Path,
         script: FakeScript,
         container: &str,
         db: &ferrofin_db::Database,
         owner: &str,
     ) -> (Mgr, FakeSegmentTranscoder) {
+        let mut conn = db.writer().acquire().await.unwrap();
+        ferrofin_db::cluster::register_instance(&mut conn, owner, None, "0.4.1", "serving", 60_000)
+            .await
+            .unwrap();
+        ferrofin_db::cluster::set_instance_capabilities(
+            &mut conn,
+            owner,
+            r#"{"encoders":["libx264","libx265"],"hwaccels":[],"max_jobs":4,"max_hw_jobs":0}"#,
+            4,
+            0,
+        )
+        .await
+        .unwrap();
+        drop(conn);
         let planner = FakePlanner {
             dir: dir.to_path_buf(),
             segment_container: container.to_owned(),
@@ -5246,19 +5327,23 @@ mod tests {
         let db = ferrofin_db::test_support::test_db().await;
         let tmp = tempfile::tempdir().unwrap();
         let script = FakeScript {
-            segment_files: vec!["out0.ts".to_owned()],
-            extra_files: vec!["out-1.ts".to_owned(), "out.m3u8".to_owned()],
-            exits_immediately: true,
+            segment_files: vec!["out0.mp4".to_owned()],
+            extra_files: vec!["out-1.mp4".to_owned(), "out.m3u8".to_owned()],
+            exits_immediately: false,
             ..FakeScript::default()
         };
-        let (owner, _owner_spawns) = manager_owned(tmp.path(), script, "ts", &db, "pod-a");
+        let (owner, _owner_spawns) = manager_owned(tmp.path(), script, "mp4", &db, "pod-a").await;
         let (reader, reader_spawns) =
-            manager_owned(tmp.path(), FakeScript::default(), "ts", &db, "pod-b");
+            manager_owned(tmp.path(), FakeScript::default(), "mp4", &db, "pod-b").await;
         let canonical = tmp.path().join("out.m3u8");
+        let mp4_req = HlsStreamRequest {
+            segment_container: Some("mp4".to_owned()),
+            ..req()
+        };
 
-        let segment = owner.dynamic_segment(&req(), 0, false).await.unwrap();
+        let segment = owner.dynamic_segment(&mp4_req, 0, false).await.unwrap();
         assert!(
-            segment.path.contains("/out/gen-0000000001/out0.ts"),
+            segment.path.contains("/out/gen-0000000001/out0.mp4"),
             "the owner serves from its generation: {}",
             segment.path
         );
@@ -5269,35 +5354,109 @@ mod tests {
             .expect("the row names a generation");
         assert_eq!(generation.fence, 1);
         assert_eq!(generation.completed_segment, 0);
+        assert_eq!(generation.segment_extension, ".mp4");
 
-        // Write recognisable playlist/init content into the owner's generation.
+        // Write recognisable fMP4 playlist/init content into the owner's still
+        // live generation (the owner job has not exited).
         std::fs::write(
             &generation.playlist_path,
-            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nout0.ts\n",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"out-1.mp4\"\n#EXTINF:1.0,\nout0.mp4\n",
         )
         .unwrap();
-        std::fs::write(Path::new(&generation.staging_dir).join("out-1.ts"), b"init").unwrap();
+        std::fs::write(
+            Path::new(&generation.staging_dir).join("out-1.mp4"),
+            b"init",
+        )
+        .unwrap();
 
-        let playlist = reader.live_playlist(&req()).await.unwrap();
+        let playlist = reader.live_playlist(&mp4_req).await.unwrap();
         assert!(playlist.contains("#EXTINF:1.0"), "{playlist}");
-        let init = reader.dynamic_segment(&req(), -1, false).await.unwrap();
+        let init = reader.dynamic_segment(&mp4_req, -1, false).await.unwrap();
         assert_eq!(
             init.path,
             Path::new(&generation.staging_dir)
-                .join("out-1.ts")
+                .join("out-1.mp4")
                 .to_string_lossy()
         );
-        let served = reader.dynamic_segment(&req(), 0, false).await.unwrap();
+        let served = reader.dynamic_segment(&mp4_req, 0, false).await.unwrap();
         assert_eq!(
             served.path,
             Path::new(&generation.staging_dir)
-                .join("out0.ts")
+                .join("out0.mp4")
                 .to_string_lossy()
         );
         assert!(
             reader_spawns.requests.lock().unwrap().is_empty(),
             "the reading pod spawned no encoder"
         );
+    }
+
+    /// An attached entry's seek/kill path must never touch the remote owner's
+    /// generation files, and seeking waits for takeover instead.
+    #[tokio::test]
+    async fn attached_seek_never_deletes_the_remote_generation_segment() {
+        let db = ferrofin_db::test_support::test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let script = FakeScript {
+            segment_files: vec!["out0.ts".to_owned()],
+            extra_files: vec!["out.m3u8".to_owned()],
+            exits_immediately: false,
+            ..FakeScript::default()
+        };
+        let (owner, _spawns) = manager_owned(tmp.path(), script, "ts", &db, "pod-a").await;
+        let (reader, _reader_spawns) =
+            manager_owned(tmp.path(), FakeScript::default(), "ts", &db, "pod-b").await;
+        owner.dynamic_segment(&req(), 0, false).await.unwrap();
+        let canonical = tmp.path().join("out.m3u8");
+        let generation = reader
+            .manager
+            .transcode_generation(&canonical)
+            .await
+            .expect("generation");
+        let staging = Path::new(&generation.staging_dir).to_path_buf();
+
+        let (plan, _held) = reader
+            .plan_with_hold(&req(), false, Some(0), PlaylistKind::Vod)
+            .await
+            .unwrap();
+        let mut state = plan.state;
+        state.wait_for_path = None;
+        let request = StartFfMpegRequest {
+            program: &reader.ffmpeg_path,
+            state: &state,
+            output_path: &plan.playlist_path,
+            arguments: Vec::new(),
+            log_dir: reader.log_dir(),
+            working_dir: None,
+            env: Vec::new(),
+            hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
+            enable_hardware_encoding: false,
+            user_id: None,
+            live_stream: None,
+        };
+        let handle = reader
+            .manager
+            .start_ffmpeg(&reader.transcoder, request)
+            .await
+            .unwrap();
+        assert!(reader.manager.is_attached(&handle));
+        // Simulate the remote owner writing a new segment meanwhile.
+        let remote_new = staging.join("out1.ts");
+        std::fs::write(&remote_new, b"owner segment").unwrap();
+        let err = reader
+            .dynamic_segment(&req(), 5, false)
+            .await
+            .expect_err("attached seek is refused, not restarted locally");
+        assert!(matches!(err, ServiceError::Busy { .. }), "{err:?}");
+        assert!(remote_new.exists(), "remote owner's segment untouched");
+        // Direct kill_for_restart guard also only detaches locally.
+        let work = reader.manager.job_playlist_path(&handle).unwrap();
+        reader
+            .kill_for_restart(&handle, &work, ".ts", 0)
+            .await
+            .unwrap();
+        assert!(remote_new.exists(), "remote owner's segment untouched");
+        assert!(staging.join("out0.ts").exists());
     }
 
     #[tokio::test]

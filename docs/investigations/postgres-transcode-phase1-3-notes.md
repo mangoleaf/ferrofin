@@ -4,91 +4,112 @@ Decisions taken while porting design phases 1-3 of
 `design/distributed-transcode:docs/investigations/postgres-transcode-design.md`
 onto the Phase 5 transcode ownership foundation (migrations 0071/0072).
 
-- **Migrations 0073 and 0074 (expand-only, both chains).**
+- **Migrations 0073, 0074 and 0075 (expand-only, both chains).**
   `0073_transcode_generations.sql` adds the PR C columns to
   `FerrofinTranscodeJobs` (hash version, output kind/encoding, container and
   extension, item/media/live ids, process id, run-start/handoff cursors, init
   path, attempt, created/updated timestamps), all with defaults or nullable, no
   backfill. `0074_transcode_instances.sql` adds `Capabilities` (JSON of
   `TranscodeCapabilities`, default `{}`), `MaxJobs` (default 1) and
-  `MaxHwJobs` (default 0) to `FerrofinInstances`. **No new indexes**: the HA
+  `MaxHwJobs` (default 0) to `FerrofinInstances`. `0075_transcode_hardware.sql`
+  adds `Hardware` to `FerrofinTranscodeJobs` so placement counts real active
+  hardware jobs from rows rather than self-report. No new indexes: the HA
   migration lint refuses `CREATE INDEX` on an existing table, and 0071's
-  `Owner` and `LeaseExpiresAt` indexes already serve the placement load and
-  expiry queries; the design's `State_Lease`/`UpdatedAt` indexes are deferred.
-  Schema compatibility level stays 1 (both are expand).
-- **Pinned output hash (DT-15).** The planner's `output_id` now uses a frozen
+  `Owner` and `LeaseExpiresAt` indexes serve the placement load and expiry
+  queries; `State_Lease`/`UpdatedAt` remain deferred for DT-08. Schema
+  compatibility level stays 1 (all three are expand).
+- **Pinned output hash (DT-15).** The planner's `output_id` uses a frozen
   FNV-1a 64 hasher with fixed little-endian numeric encodings instead of
-  `DefaultHasher` (whose algorithm is unspecified). `OUTPUT_HASH_VERSION = 1`
-  is stored in `FerrofinTranscodeJobs.HashVersion`; golden values are pinned in
-  `planner::tests::dt_15_output_hash_is_versioned_and_stable`. The rendered ids
-  change once (new version), so existing cache directories simply miss once.
-  An attach to a row with another `HashVersion` or a different `ArgsHash` is
-  refused as a typed `Busy` (no second encoder, no mixed stream).
-- **Claim and generations.** `TranscodeOwnership::claim` runs the acquire and
-  generation naming in one writing transaction (PostgreSQL's database-wide
-  writer lock serialises racing pods). A fresh acquisition or takeover returns
-  `Acquired` with fence `F`, `RunStartSegment = previous CompletedSegment + 1`
-  and staging directory `{transcode_root}/{OutputId}/gen-{F:010}` (playlist and
-  init paths inside it, stored in the row under the fence). A live row owned by
-  another pod (or this pod) returns `Attached` with the current generation; the
-  manager registers an attached entry and never spawns ffmpeg. Older generation
-  directories are not pruned here, so a client can still fetch a segment named
-  by an earlier generation's playlist (cleanup is DT-08, next slice).
-- **Staging and single publisher (DT-02/03).** HLS ffmpeg arguments are
-  redirected into the generation staging directory (`-hls_segment_filename`
-  and the playlist argument; `-hls_fmp4_init_filename` and `-hls_base_url` are
-  relative to the playlist and follow unchanged). A publish pass scans whole
-  segments (`temp_file` final names), fsyncs files and directory, commits the
-  highest index with the fenced `CompletedSegment < n` update, and records it
-  locally. A zero-row commit is a lost fence: the local ffmpeg is stopped and
-  the files stay in the dead generation. `publish_segments_now` commits
-  immediately around a start/serve so requests do not wait for the 500 ms
-  controls tick. Process id is recorded through a fenced update.
-- **Fenced read path (DT-05).** Readers resolve the current generation from the
-  row (`TranscodeOwnership::current`, local owner fast path included). Segment
-  `n >= RunStartSegment` is served only when `n <= CompletedSegment` from the
-  generation's staging directory; `n < RunStartSegment` scans older
-  `gen-*` directories newest-first (an old playlist's committed segment).
-  Playlists and init resolve to the current generation; attached waits poll the
-  committed marker every 100 ms (bounded, D6). SQLite keeps the planned-path
-  single-process behaviour. Traversal checks now also canonicalise an existing
-  path and refuse symlinks escaping the transcode root; `..` and absolute names
-  remain `InvalidInput`.
-- **Capabilities and placement (DT-04/10).** `ferrofin-traits` gains
+  `DefaultHasher`; `OUTPUT_HASH_VERSION = 1` is stored in
+  `FerrofinTranscodeJobs.HashVersion`, with golden values pinned in
+  `planner::tests::dt_15_output_hash_is_versioned_and_stable`. A row written
+  under another `HashVersion` is refused as typed `Busy`; `ArgsHash` is
+  diagnostic only (different legitimate plans for one output, such as event
+  versus segment/seek argv, still attach to the same row).
+- **Claim and generations.** `TranscodeOwnership::claim` runs acquire and
+  generation naming in one writing transaction (PostgreSQL's writer pool takes
+  the database-wide write lock, so racing pods serialise; this is coarser than
+  a per-output advisory lock and noted for scale). A fresh acquisition or
+  takeover gets fence `F`, `RunStartSegment = previous CompletedSegment + 1`,
+  and staging `{transcode_root}/{OutputId}/gen-{F:010}` with playlist and init
+  paths inside it. A live row returns `Attached` with the current generation.
+  A terminal row can be re-acquired even before its release completes.
+  Progressive jobs are the documented exception: they are one growing file, so
+  their row keeps the canonical output path (no generation directory) and
+  attach waits on that file.
+- **Staging, single publisher and publish result (DT-02/03).** HLS ffmpeg writes
+  segments and its private playlist (`.ffmpeg-{stem}.m3u8`) inside the
+  generation directory. A serialized publish pass scans whole segments, fsyncs
+  segments, init and directory, then commits the highest index under the fence;
+  the SQL result is typed `Published | Noop | LostFence`, where `Noop` means
+  the same live fence had already committed that cursor (a concurrent pass or a
+  re-acquire below it) and never stops the ffmpeg. Only `LostFence` stops it.
+  After the commit, the playlist is published atomically by writing a temp
+  sibling, fsyncing it, renaming it over the served playlist and fsyncing the
+  directory. `set_process_id` is called immediately after spawn (real child pid
+  from `TranscodeChild::process_id`, or fake script pid), setting
+  `State = 'running'`; a lost fence at that point kills the new child.
+- **Read path (DT-05).** Every read resolves the row through
+  `TranscodeOwnership::current`; the local job is not a fast path, so a paused
+  former owner sees a successor's generation. With ownership configured, a
+  missing row never falls back to a stray canonical file. Segments
+  `n >= RunStartSegment` are served only when `n <= CompletedSegment`;
+  `n < RunStartSegment` scans older `gen-*` directories newest-first on the
+  blocking pool. Playlist and init resolve from the current generation row
+  (including its stored `InitPath`). Attached waits poll the committed marker
+  every 100 ms with a bounded timeout. Traversal checks reject `..`, absolute
+  names and symlinks whose canonical target leaves the transcode root.
+- **Restart safety and cross-pod activity.** `kill_for_restart` on an attached
+  entry only detaches the local entry and never lists or deletes the remote
+  owner's generation files; an attached seek is refused with typed `Busy` until
+  a takeover protocol exists. Consumer activity and the served frontier are not
+  yet shared across pods, so on PostgreSQL the owner-side idle reaper and
+  rolling segment cleaner are disabled (DT-08 will replace them with DB-driven,
+  fence-aware cleanup). This also prevents a lonely owner from deleting
+  segments a client is streaming through another pod.
+- **Progressive jobs.** `/Videos/{id}/stream` keeps its canonical output path
+  under the ownership row; a second pod attaches to the canonical file rather
+  than waiting for a nonexistent generation path. Fenced read/generation
+  behavior on takeover for the single growing file remains part of the
+  handoff/failover slice.
+- **Capabilities and placement (DT-04/10).** `ferrofin-traits` carries
   `TranscodeCapabilities`, `CapabilityProbe`, `NodeCapacity`, `TranscodeNeed`;
-  `FfmpegCapabilities` exposes its encoder/hwaccel name lists;
-  `FfmpegCapabilityProbe` is the real projection and test fakes inject scripted
-  sets. `order_candidates` is the pure deterministic scheduler: hard filter
-  on role/presence/codec/capacity,
-  hardware preference for ported accelerators only, free-slot/hw-slot scores,
-  Live TV affinity, tie-break by score then least loaded then instance id.
-  `InstanceRegistry::with_capabilities` writes the JSON and caps once at boot
-  (heartbeats leave them), and the server composition root records the probed
-  ffmpeg set with `max_jobs = max(1, cores / 2)`, `max_hw_jobs = 0`.
-  `TranscodeOwnership::check_local_placement` consults live instances and the
-  active encode-slot load (`Encodes = 1`) before taking a row: a node that no
-  longer fits is refused with Busy. Remote assignment (`RequestJson` + wake-up
-  worker, design section 6.5) is not in this slice; the local pod executes and
-  logs when placement prefers another node.
-- **Tests.** `cluster_transcodes` covers DT-03 fenced commit/process/release and
-  monotonic cursor on SQLite and PostgreSQL; `ownership::tests` covers
-  generation naming, attach, hash/args refusal and takeover cursor;
-  `manager` tests cover DT-02/DT-09 simultaneous starts (one encoder, one row,
-  one generation), DT-03 stale-owner rejected publish not visible to the read
-  path, DT-04 placement refusal on missing codec, DT-15 hash mismatch;
-  `hls` covers DT-05 any-pod playlist/init/segment reads and symlink traversal
-  refusal; `planner` pins golden hashes; `cluster` covers capabilities
-  recorded once and maintained across heartbeats; `ha_lifecycle` checks both
-  serving pods record capabilities at boot.
+  `FfmpegCapabilityProbe` is the real projection and tests inject scripted
+  probes. `order_candidates` is the pure deterministic scheduler (ported
+  accelerators only, hardware scores, free-slot scores, Live TV affinity,
+  score/load/id tie-break). `InstanceRegistry::with_capabilities` writes the
+  probe JSON and caps once at boot; the server records `max_jobs =
+  config.max_transcodes` when set, else `max(1, cores / 2)`; `max_hw_jobs = 0`
+  means no separate hardware cap (operator setting for a distinct hardware cap
+  is still open, O-9). `check_local_placement` fails closed: it refuses when
+  this pod has no live serving presence row, when the DB snapshot fails, when
+  the node has no capacity/encoder, and when a hardware job arrives at a node
+  whose real `active_hw_jobs` already meets `max_hw_jobs`. Capabilities `{}`
+  fall back to the row's `MaxJobs`/`MaxHwJobs`; missing encoder lists still
+  fail an encode. The `TranscodeNeed` projection carries the real output codec,
+  source `video_type`, planner `enable_hardware_encoding` and held live-stream
+  affinity. Remote assignment (`RequestJson` mailbox worker, design 6.5) is
+  not in this slice; the local pod executes after admission, and hardware
+  arguments are not rewritten by placement.
+- **Not yet proven / test scope.** DT-02/05/09 are exercised with real SQLite
+  and disposable PostgreSQL 17 and in-process fake-encoder managers (two
+  `TranscodeManagerImpl` instances over one database and share). There is no
+  three-process SIGSTOP/SIGKILL harness yet and no real-ffmpeg distributed
+  run; the design's 3-process harness remains for the failover slice. Dedicated
+  regressions cover concurrent/duplicate publish (`Noop` without killing),
+  different-plan attach, released-generation `-start_number` injection, stale
+  local-owner read resolution, progressive attach, same-manager duplicate
+  reuse, bounded attached waits, attached seek/file safety, shared-ownership
+  reaper/cleaner suppression, capability fallback/zero-capacity/hardware-load
+  admission, atomic playlist publish, and the pure deep tie-break/hardware-cap
+  scheduler cases.
 
 ## Remaining for the next slices
 
-- DT-06/07/08: takeover on request/sweep, resume at `CompletedSegment + 1`
-  with discontinuity, retry state machine, fence-aware cleanup and old
-  generation pruning (bounded window) plus terminal reaping.
-- DT-13: full SIGTERM handoff/drain integration (existing Phase 5 ordering
-  preserved; needs successor resume of a handoff generation and rolling gate).
-- Remote placement/assignment (design 6.5): request projection, mailbox worker,
-  cross-pod start; currently the local pod executes after placement admission.
-- DT-11 metrics, DT-12/14 RWX performance gate and budget.
-- Cluster-wide admission limits (design 6.6) stay local for now.
+- DT-06/07/08: takeover on request/sweep, resume timing/discontinuity, retry
+  state machine, DB-backed cross-pod activity/refcounts, fence-aware cleanup
+  and old generation pruning/terminal reaping.
+- DT-13: full SIGTERM handoff with successor resume and rolling gate.
+- Remote placement assignment (design 6.5), cluster-wide admission limits
+  (6.6), DT-11 metrics, DT-12/14 RWX performance gate.
+- True three-process fake-encoder harness and real-ffmpeg distributed runs.

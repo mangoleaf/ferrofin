@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ferrofin_db::cluster_transcodes::{self, TranscodeJob};
+use ferrofin_db::cluster_transcodes::{self, PublishOutcome, TranscodeJob};
 use ferrofin_db::{Database, DbError};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::media_encoding::{OUTPUT_HASH_VERSION, TranscodeNeed};
@@ -35,6 +35,8 @@ pub struct TranscodeGeneration {
     pub staging_dir: String,
     /// The playlist this generation writes.
     pub playlist_path: String,
+    /// This generation's init path stored on the row (fMP4 init).
+    pub init_path: Option<String>,
     /// The playback session id recorded on the row, when known.
     pub play_session_id: Option<String>,
     /// The device id recorded on the row, when known.
@@ -87,6 +89,7 @@ impl TranscodeGeneration {
             fence: row.fencing_token,
             staging_dir: row.staging_dir.clone(),
             playlist_path: row.playlist_path.clone(),
+            init_path: row.init_path.clone(),
             play_session_id: row.play_session_id.clone(),
             device_id: row.device_id.clone(),
             user_id: row.user_id.clone(),
@@ -101,10 +104,13 @@ impl TranscodeGeneration {
         }
     }
 
-    /// This generation's init file path (`{stem}-1{ext}`), derived from the
-    /// playlist path and the segment extension when the row has none.
+    /// This generation's init file path (`{stem}-1{ext}`), from the row when
+    /// stored, else derived from the playlist path and segment extension.
     #[must_use]
-    pub fn init_path(&self, extension: &str) -> Option<PathBuf> {
+    pub fn init_path_for(&self, extension: &str) -> Option<PathBuf> {
+        if let Some(path) = &self.init_path {
+            return Some(PathBuf::from(path));
+        }
         let playlist = Path::new(&self.playlist_path);
         let stem = playlist.file_stem()?.to_str()?;
         let dir = playlist.parent()?;
@@ -128,8 +134,6 @@ pub enum ClaimOutcome {
         /// The version this binary computes.
         expected: i64,
     },
-    /// The existing row carries different ffmpeg arguments for the same id.
-    ArgsMismatch,
 }
 
 /// The pod's handle on the transcode ownership table.
@@ -178,6 +182,7 @@ impl TranscodeOwnership {
     ///
     /// # Errors
     /// A database error.
+    #[allow(clippy::too_many_lines)]
     pub async fn claim(&self, job: &TranscodeJob) -> Result<ClaimOutcome, DbError> {
         let mut transaction = self.db.writer().begin_write().await?;
         let acquired =
@@ -197,34 +202,56 @@ impl TranscodeOwnership {
                 });
             }
             if row.args_hash != job.args_hash {
-                return Ok(ClaimOutcome::ArgsMismatch);
+                // Another pod's argv for the same output may legitimately
+                // differ (event vs segment/seek plan); attach still waits on
+                // the same generation row, and ArgsHash is diagnostic only.
+                tracing::debug!(
+                    output_id = %job.output_id,
+                    owner = row.owner_instance_id.as_deref().unwrap_or(""),
+                    "attaching to a generation whose planned arguments differ"
+                );
             }
             return Ok(ClaimOutcome::Attached(TranscodeGeneration::from_row(&row)));
         };
 
         let root = Path::new(&job.staging_dir);
         let planned_playlist = Path::new(&job.playlist_path);
-        let playlist_name = planned_playlist
-            .file_name()
-            .ok_or_else(|| {
-                DbError::TranscodeOwnership("planner output has no file name".to_owned())
-            })?
-            .to_os_string();
-        let stem = planned_playlist
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or(&job.output_id);
-        let staging = TranscodeGeneration::directory(root, &job.output_id, acquired.fence);
-        let playlist = staging.join(&playlist_name);
         let extension = if job.segment_extension.is_empty() {
             ".ts"
         } else {
-            &job.segment_extension
+            job.segment_extension.as_str()
         };
-        let init = staging.join(format!("{stem}-1{extension}"));
+        let progressive = job.output_kind == "progressive";
+        let (staging, playlist, init) = if progressive {
+            // A progressive job is one growing file, not segments: it keeps
+            // the planned canonical output under its ownership row (no
+            // generation directory).
+            (
+                PathBuf::from(&job.staging_dir),
+                PathBuf::from(&job.playlist_path),
+                None,
+            )
+        } else {
+            let playlist_name = planned_playlist
+                .file_name()
+                .ok_or_else(|| {
+                    DbError::TranscodeOwnership("planner output has no file name".to_owned())
+                })?
+                .to_os_string();
+            let stem = planned_playlist
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(&job.output_id);
+            let staging = TranscodeGeneration::directory(root, &job.output_id, acquired.fence);
+            let playlist = staging.join(&playlist_name);
+            let init = staging.join(format!("{stem}-1{extension}"));
+            (staging, playlist, Some(init))
+        };
         let staging_string = staging.to_string_lossy().into_owned();
         let playlist_string = playlist.to_string_lossy().into_owned();
-        let init_string = init.to_string_lossy().into_owned();
+        let init_string = init
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
         let named = cluster_transcodes::set_generation(
             &mut transaction,
             &job.output_id,
@@ -232,7 +259,7 @@ impl TranscodeOwnership {
             acquired.fence,
             &staging_string,
             &playlist_string,
-            Some(&init_string),
+            init_string.as_deref(),
         )
         .await?;
         if !named {
@@ -246,6 +273,7 @@ impl TranscodeOwnership {
             fence: acquired.fence,
             staging_dir: staging_string,
             playlist_path: playlist_string,
+            init_path: init_string.clone(),
             play_session_id: job.play_session_id.clone(),
             device_id: job.device_id.clone(),
             user_id: job.user_id.clone(),
@@ -282,17 +310,18 @@ impl TranscodeOwnership {
     /// Checks this pod against the cluster placement order for `need` (DT-04).
     ///
     /// Returns `Ok(preferred)` where `preferred` is the first candidate another
-    /// pod would be, if this pod may still execute locally. In this slice the
-    /// request executes on the pod that received it, so placement enforces the
-    /// local node's eligibility (role, encoder, slot capacity); a remote
-    /// preference is logged and left to the assignment slice. When no presence
-    /// row exists yet (tests, early boot) the check is skipped.
+    /// pod would be, if this pod may still execute locally. Placement fails
+    /// closed: a pod with no live serving presence row, no remaining slot cap,
+    /// or without an encoder for the job is refused rather than admitted. The
+    /// row's `MaxJobs`/`MaxHwJobs` backstop a capabilities JSON that predates
+    /// the caps or is `{}`.
     ///
     /// # Errors
-    /// A database error.
+    /// A database error, or a refusal typed as [`DbError::TranscodeOwnership`].
     pub async fn check_local_placement(
         &self,
         need: &TranscodeNeed<'_>,
+        hardware_job: bool,
     ) -> Result<Option<String>, DbError> {
         use ferrofin_traits::media_encoding::{NodeCapacity, TranscodeCapabilities};
 
@@ -300,41 +329,73 @@ impl TranscodeOwnership {
         let instances = ferrofin_db::cluster::live_instances(&mut connection).await?;
         let loads = cluster_transcodes::active_load(&mut connection).await?;
         drop(connection);
-        if instances.is_empty() {
-            return Ok(None);
+        if !instances
+            .iter()
+            .any(|row| row.id == self.owner && row.role == "serving")
+        {
+            return Err(DbError::TranscodeOwnership(
+                "this pod has no live serving presence row".to_owned(),
+            ));
         }
-        let mut load_by_owner: std::collections::HashMap<String, i64> = loads
+        let mut load_by_owner: std::collections::HashMap<String, (i64, i64)> = loads
             .into_iter()
-            .map(|load| (load.owner_instance_id, load.active_jobs))
+            .map(|load| {
+                (
+                    load.owner_instance_id,
+                    (load.active_jobs, load.active_hw_jobs),
+                )
+            })
             .collect();
         let nodes: Vec<NodeCapacity> = instances
             .into_iter()
             .map(|row| {
-                let capabilities: TranscodeCapabilities =
+                let parsed: TranscodeCapabilities =
                     serde_json::from_str(&row.capabilities).unwrap_or_default();
-                let active_jobs = load_by_owner.remove(&row.id).unwrap_or_default().max(0);
+                let max_jobs = if parsed.max_jobs > 0 {
+                    parsed.max_jobs
+                } else {
+                    u32::try_from(row.max_jobs.max(0)).unwrap_or(u32::MAX)
+                };
+                let max_hw_jobs = if parsed.max_hw_jobs > 0 {
+                    parsed.max_hw_jobs
+                } else {
+                    u32::try_from(row.max_hw_jobs.max(0)).unwrap_or(u32::MAX)
+                };
+                let capabilities = TranscodeCapabilities {
+                    encoders: parsed.encoders,
+                    hwaccels: parsed.hwaccels,
+                    max_jobs,
+                    max_hw_jobs,
+                };
+                let (active_jobs, active_hw_jobs) =
+                    load_by_owner.remove(&row.id).unwrap_or_default();
                 NodeCapacity {
                     instance_id: row.id,
                     role: row.role,
                     presence_valid: true,
                     capabilities,
-                    active_jobs: u32::try_from(active_jobs).unwrap_or(u32::MAX),
-                    active_hw_jobs: 0,
+                    active_jobs: u32::try_from(active_jobs.max(0)).unwrap_or(u32::MAX),
+                    active_hw_jobs: u32::try_from(active_hw_jobs.max(0)).unwrap_or(u32::MAX),
                 }
             })
             .collect();
-        if !nodes.iter().any(|node| node.instance_id == self.owner) {
-            return Ok(None);
-        }
         let ordered = crate::transcoding::placement::order_candidates(need, &nodes);
-        if ordered.iter().any(|id| id == &self.owner) {
-            Ok(ordered.into_iter().next().filter(|id| id != &self.owner))
-        } else {
-            Err(DbError::TranscodeOwnership(format!(
+        if !ordered.iter().any(|id| id == &self.owner) {
+            return Err(DbError::TranscodeOwnership(format!(
                 "placement has no slot or encoder for {} on this node",
                 need.output_codec.unwrap_or("copy")
-            )))
+            )));
         }
+        if hardware_job
+            && let Some(me) = nodes.iter().find(|node| node.instance_id == self.owner)
+            && me.capabilities.max_hw_jobs > 0
+            && me.active_hw_jobs >= me.capabilities.max_hw_jobs
+        {
+            return Err(DbError::TranscodeOwnership(
+                "no free hardware transcode slot on this node".to_owned(),
+            ));
+        }
+        Ok(ordered.into_iter().next().filter(|id| id != &self.owner))
     }
 }
 
@@ -374,24 +435,30 @@ impl OwnedTranscode {
     /// # Errors
     /// A database error.
     pub async fn heartbeat(&self, completed_segment: Option<i64>) -> Result<bool, DbError> {
-        let mut connection = self.db.writer().acquire().await?;
-        cluster_transcodes::heartbeat(
-            &mut connection,
-            &self.output_id,
-            &self.owner,
-            self.token,
-            completed_segment,
-            self.ttl_ms,
-        )
-        .await
+        if let Some(segment) = completed_segment {
+            Ok(self.publish_segment(segment).await? != PublishOutcome::LostFence)
+        } else {
+            let mut connection = self.db.writer().acquire().await?;
+            cluster_transcodes::heartbeat(
+                &mut connection,
+                &self.output_id,
+                &self.owner,
+                self.token,
+                None,
+                self.ttl_ms,
+            )
+            .await
+        }
     }
 
-    /// Records `segment` as published in a fenced update; `false` means the
-    /// fence was lost and the segment must be discarded (DT-03).
+    /// Records `segment` as published in a fenced update. A `Noop` means the
+    /// same live fence already committed it or a higher one (concurrent publish
+    /// or a re-acquire below the cursor); only `LostFence` discards the work
+    /// and stops the owner (DT-03).
     ///
     /// # Errors
     /// A database error.
-    pub async fn publish_segment(&self, segment: i64) -> Result<bool, DbError> {
+    pub async fn publish_segment(&self, segment: i64) -> Result<PublishOutcome, DbError> {
         let mut connection = self.db.writer().acquire().await?;
         cluster_transcodes::publish_segment(
             &mut connection,
@@ -519,7 +586,7 @@ pub fn ownership_error(action: &str, error: &DbError) -> ServiceError {
 mod tests {
     use std::path::Path;
 
-    use ferrofin_db::cluster_transcodes::{self, TranscodeJob};
+    use ferrofin_db::cluster_transcodes::{self, PublishOutcome, TranscodeJob};
     use ferrofin_db::test_support::test_db;
 
     use super::{ClaimOutcome, TranscodeGeneration, TranscodeOwnership, job_for_output};
@@ -560,7 +627,7 @@ mod tests {
             generation.staging_dir
         );
         assert_eq!(
-            generation.init_path(".ts"),
+            generation.init_path_for(".ts"),
             Some(Path::new(&generation.staging_dir).join("out-1-1.ts"),)
         );
 
@@ -578,13 +645,15 @@ mod tests {
             "any pod resolves the current generation"
         );
 
-        assert!(
+        assert_eq!(
             first.publish_segment(2).await.expect("publish"),
+            PublishOutcome::Published,
             "the owner commits its segment"
         );
-        assert!(
-            !first.publish_segment(1).await.expect("monotonic"),
-            "the cursor only grows"
+        assert_eq!(
+            first.publish_segment(1).await.expect("monotonic"),
+            PublishOutcome::Noop,
+            "a concurrent or below-cursor publish is a no-op, not a lost fence"
         );
         first.finish_and_release("finished", None).await;
 
@@ -628,9 +697,9 @@ mod tests {
         assert!(
             matches!(
                 b.claim(&other_args).await.expect("claim"),
-                ClaimOutcome::ArgsMismatch
+                ClaimOutcome::Attached(_)
             ),
-            "different arguments never serve a mixed stream"
+            "different planned arguments (event/segment/seek) still attach to the row"
         );
         let mut conn = db.writer().acquire().await.expect("writer");
         let row = cluster_transcodes::by_id(&mut conn, "out-v")

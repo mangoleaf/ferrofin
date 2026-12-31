@@ -2,7 +2,7 @@
 //! (`ferrofin_db::cluster_transcodes`, `ferrofin_db::schema_compat`), on
 //! `test_db()`: SQLite by default, PostgreSQL when the suite names a server.
 
-use ferrofin_db::cluster_transcodes::{self, TranscodeJob};
+use ferrofin_db::cluster_transcodes::{self, PublishOutcome, TranscodeJob};
 use ferrofin_db::schema_compat;
 use ferrofin_db::test_support::test_db;
 
@@ -63,13 +63,14 @@ async fn transcode_jobs_are_exclusive_fenced_and_resumable() {
             .expect("renew"),
         "another pod cannot renew"
     );
-    assert!(
+    assert_eq!(
         cluster_transcodes::publish_segment(&mut conn, "out-1", "pod-a", first.fence, 4, 60_000)
             .await
-            .expect("publish")
+            .expect("publish"),
+        PublishOutcome::Published
     );
-    assert!(
-        !cluster_transcodes::publish_segment(
+    assert_eq!(
+        cluster_transcodes::publish_segment(
             &mut conn,
             "out-1",
             "pod-a",
@@ -79,7 +80,22 @@ async fn transcode_jobs_are_exclusive_fenced_and_resumable() {
         )
         .await
         .expect("stale publish"),
+        PublishOutcome::LostFence,
         "a stale fence publishes nothing"
+    );
+    assert_eq!(
+        cluster_transcodes::publish_segment(&mut conn, "out-1", "pod-a", first.fence, 3, 60_000)
+            .await
+            .expect("below cursor"),
+        PublishOutcome::Noop,
+        "same live fence below the cursor is a no-op"
+    );
+    assert_eq!(
+        cluster_transcodes::publish_segment(&mut conn, "out-1", "pod-a", first.fence, 4, 60_000)
+            .await
+            .expect("same cursor"),
+        PublishOutcome::Noop,
+        "a concurrent duplicate publish is a no-op"
     );
     assert!(
         cluster_transcodes::handoff(&mut conn, "out-1", "pod-a", first.fence, 4, 60_000)
@@ -113,10 +129,11 @@ async fn transcode_jobs_are_exclusive_fenced_and_resumable() {
     );
     assert_eq!(resumed.owner_instance_id.as_deref(), Some("pod-b"));
 
-    assert!(
-        !cluster_transcodes::publish_segment(&mut conn, "out-1", "pod-a", first.fence, 5, 60_000)
+    assert_eq!(
+        cluster_transcodes::publish_segment(&mut conn, "out-1", "pod-a", first.fence, 5, 60_000)
             .await
             .expect("zombie publish"),
+        PublishOutcome::LostFence,
         "the old owner cannot publish after takeover"
     );
     assert!(
@@ -146,10 +163,11 @@ async fn a_handoff_state_cannot_be_overwritten_by_stale_heartbeats_or_finish() {
         .expect("acquire")
         .expect("row")
         .fence;
-    assert!(
+    assert_eq!(
         cluster_transcodes::publish_segment(&mut conn, "out-handoff", "pod-a", token, 2, 60_000)
             .await
-            .expect("publish")
+            .expect("publish"),
+        PublishOutcome::Published
     );
     assert!(
         cluster_transcodes::handoff(&mut conn, "out-handoff", "pod-a", token, 2, 60_000)
@@ -158,10 +176,11 @@ async fn a_handoff_state_cannot_be_overwritten_by_stale_heartbeats_or_finish() {
     );
     // Before the release, a concurrent heartbeat/finish must not move the
     // state back to running/finished.
-    assert!(
-        !cluster_transcodes::publish_segment(&mut conn, "out-handoff", "pod-a", token, 3, 60_000)
+    assert_eq!(
+        cluster_transcodes::publish_segment(&mut conn, "out-handoff", "pod-a", token, 3, 60_000)
             .await
             .expect("stale publish"),
+        PublishOutcome::LostFence,
         "publish_segment is fenced on the running state"
     );
     assert!(
@@ -249,7 +268,7 @@ async fn dt_03_stale_owner_commit_is_rejected() {
         .await
         .expect("name generation")
     );
-    assert!(
+    assert_eq!(
         cluster_transcodes::publish_segment(
             &mut conn,
             "out-fence",
@@ -259,11 +278,13 @@ async fn dt_03_stale_owner_commit_is_rejected() {
             60_000
         )
         .await
-        .expect("publish")
+        .expect("publish"),
+        PublishOutcome::Published
     );
-    // A stale owner cannot move the cursor backwards either.
-    assert!(
-        !cluster_transcodes::publish_segment(
+    // A stale owner cannot move the cursor backwards either (same live fence
+    // below cursor = no-op, not a lost fence).
+    assert_eq!(
+        cluster_transcodes::publish_segment(
             &mut conn,
             "out-fence",
             "pod-a",
@@ -273,6 +294,7 @@ async fn dt_03_stale_owner_commit_is_rejected() {
         )
         .await
         .expect("monotonic publish"),
+        PublishOutcome::Noop,
         "CompletedSegment only grows"
     );
     assert_eq!(
@@ -291,8 +313,8 @@ async fn dt_03_stale_owner_commit_is_rejected() {
 
     // The old owner wakes up after the takeover: its fenced updates all match
     // nothing.
-    assert!(
-        !cluster_transcodes::publish_segment(
+    assert_eq!(
+        cluster_transcodes::publish_segment(
             &mut conn,
             "out-fence",
             "pod-a",
@@ -301,7 +323,8 @@ async fn dt_03_stale_owner_commit_is_rejected() {
             60_000
         )
         .await
-        .expect("stale publish")
+        .expect("stale publish"),
+        PublishOutcome::LostFence
     );
     assert!(
         !cluster_transcodes::set_process_id(&mut conn, "out-fence", "pod-a", first.fence, 4242)
@@ -318,7 +341,7 @@ async fn dt_03_stale_owner_commit_is_rejected() {
             .await
             .expect("current process id")
     );
-    assert!(
+    assert_eq!(
         cluster_transcodes::publish_segment(
             &mut conn,
             "out-fence",
@@ -328,7 +351,8 @@ async fn dt_03_stale_owner_commit_is_rejected() {
             60_000
         )
         .await
-        .expect("current publish")
+        .expect("current publish"),
+        PublishOutcome::Published
     );
     let row = cluster_transcodes::by_id(&mut conn, "out-fence")
         .await

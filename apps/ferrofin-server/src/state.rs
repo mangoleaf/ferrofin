@@ -2511,7 +2511,11 @@ pub async fn build_app_state(
     // its role mirrored from the lifecycle controller.
     let presence = (db.backend() == ferrofin_db::sql::Backend::Postgres).then(|| {
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let max_jobs = u32::try_from((cores / 2).max(1)).unwrap_or(1);
+        let max_jobs = if config.max_transcodes > 0 {
+            config.max_transcodes
+        } else {
+            u32::try_from((cores / 2).max(1)).unwrap_or(1)
+        };
         let probe = ferrofin_mediaencoding::transcoding::placement::FfmpegCapabilityProbe::new(
             &ffmpeg.capabilities,
             max_jobs,

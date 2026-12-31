@@ -314,15 +314,28 @@ mod tests {
             "same inputs, same order"
         );
 
-        // Least loaded wins over the id when the score ties.
+        // Least loaded wins over the id when both score and free-slot score tie:
+        // both have 3 free slots (score 30), a has 2 active, b has 1 active.
         let ordered = order_candidates(
             &h264_encode(),
             &[
-                node("a", &["libx264"], 4, 2, 0),
-                node("b", &["libx264"], 4, 0, 0),
+                node("a", &["libx264"], 5, 2, 0),
+                node("b", &["libx264"], 4, 1, 0),
             ],
         );
         assert_eq!(ordered.first().map(String::as_str), Some("b"));
+
+        // Hardware cap: when the node's hardware slots are full it falls back
+        // to its software encoder instead of being filtered out or over-scored.
+        let mut full_hw = node("n100", &["h264_qsv", "libx264"], 4, 1, 1);
+        full_hw.capabilities.max_hw_jobs = 1;
+        let software = node("slow", &["libx264"], 4, 0, 0);
+        let ordered = order_candidates(&h264_encode(), &[full_hw, software]);
+        assert_eq!(
+            ordered.first().map(String::as_str),
+            Some("slow"),
+            "the hw-full node falls back to software and scores below the idle software node"
+        );
     }
 
     /// The N100 example of the design: a 4K HEVC -> H.264 encode prefers the

@@ -55,6 +55,7 @@ impl SegmentTranscoder for TokioSegmentTranscoder {
         let mut child = command
             .spawn()
             .map_err(|e| format!("failed to spawn ffmpeg {}: {e}", req.program))?;
+        let process_id = child.id();
 
         // Open the stderr log, prefixed with the command line (mirrors the C#
         // JobLogger header) so a failed transcode is diagnosable from the log.
@@ -108,6 +109,7 @@ impl SegmentTranscoder for TokioSegmentTranscoder {
             exit_code,
             stdin,
             progress,
+            process_id,
         }))
     }
 }
@@ -119,6 +121,7 @@ struct TokioTranscodeChild {
     exit_code: Arc<Mutex<Option<i32>>>,
     stdin: Arc<Mutex<Option<tokio::process::ChildStdin>>>,
     progress: Arc<std::sync::Mutex<Option<FfmpegProgress>>>,
+    process_id: Option<u32>,
 }
 
 #[async_trait]
@@ -139,6 +142,10 @@ impl TranscodeChild for TokioTranscodeChild {
 
     fn exit_code(&self) -> Option<i32> {
         self.exit_code.try_lock().ok().and_then(|c| *c)
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        self.process_id
     }
 
     async fn wait(&self) -> i32 {

@@ -230,6 +230,7 @@ fn request<'a>(
         hardware_acceleration_type: HardwareAccelerationType::none,
         user_id,
         live_stream: None,
+        enable_hardware_encoding: false,
     }
 }
 

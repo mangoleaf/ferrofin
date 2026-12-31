@@ -31,6 +31,8 @@ pub struct TranscodeJob {
     pub output_kind: String,
     /// Whether the job re-encodes (counts against a placement slot).
     pub encodes: i64,
+    /// Whether the job holds a hardware-encoding slot (0 = software/copy).
+    pub hardware: i64,
     /// The segment container (`ts`, `mp4`, ...).
     pub segment_container: String,
     /// The segment file extension (`.ts`, `.mp4`, ...).
@@ -89,6 +91,18 @@ pub struct TranscodeJob {
     pub updated_at_ms: i64,
 }
 
+/// What a fenced segment publish did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// The cursor advanced to the published segment.
+    Published,
+    /// The same live owner already committed this segment (or a higher one):
+    /// a concurrent publish or a re-acquire below the cursor, not fence loss.
+    Noop,
+    /// The fence is gone (owner/token/state/lease): the caller must stop.
+    LostFence,
+}
+
 /// The fence and resume cursor returned by [`acquire`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcquiredJob {
@@ -103,7 +117,7 @@ pub struct AcquiredJob {
 /// Every column of `FerrofinTranscodeJobs`, in table order.
 macro_rules! columns {
     () => {
-        r#""OutputId", "HashVersion", "OutputKind", "Encodes", "SegmentContainer",
+        r#""OutputId", "HashVersion", "OutputKind", "Encodes", "Hardware", "SegmentContainer",
     "SegmentExtension", "PlaySessionId", "DeviceId", "UserId", "ItemId", "MediaSourceId",
     "LiveStreamId", "OwnerInstanceId", "FencingToken", "State", "LeaseExpiresAtMs",
     "HeartbeatAtMs", "StartedAtMs", "ProcessId", "LastSegmentAtMs", "RunStartSegment",
@@ -130,21 +144,21 @@ pub async fn acquire(
 ) -> Result<Option<AcquiredJob>> {
     const SQL: &str = concat!(
         r#"INSERT INTO "FerrofinTranscodeJobs"
-               ("OutputId", "HashVersion", "OutputKind", "Encodes", "SegmentContainer",
+               ("OutputId", "HashVersion", "OutputKind", "Encodes", "Hardware", "SegmentContainer",
                 "SegmentExtension", "PlaySessionId", "DeviceId", "UserId", "ItemId",
                 "MediaSourceId", "LiveStreamId", "OwnerInstanceId", "FencingToken", "State",
                 "LeaseExpiresAtMs", "HeartbeatAtMs", "StartedAtMs", "ProcessId",
                 "LastSegmentAtMs", "RunStartSegment", "CompletedSegment", "HandoffSegment",
                 "StagingDir", "PlaylistPath", "InitPath", "ArgsHash", "SupersededBy", "Error",
                 "Attempt", "CreatedAtMs", "UpdatedAtMs")
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 'starting',
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1, 'starting',
                    "#,
         now_ms_sql!(),
-        r#" + ?14, "#,
+        r#" + ?15, "#,
         now_ms_sql!(),
         r#", "#,
         now_ms_sql!(),
-        r#", NULL, NULL, 0, -1, NULL, ?15, ?16, ?17, ?18, NULL, NULL, 0, "#,
+        r#", NULL, NULL, 0, -1, NULL, ?16, ?17, ?18, ?19, NULL, NULL, 0, "#,
         now_ms_sql!(),
         r#", "#,
         now_ms_sql!(),
@@ -153,6 +167,7 @@ pub async fn acquire(
                "HashVersion"      = excluded."HashVersion",
                "OutputKind"       = excluded."OutputKind",
                "Encodes"          = excluded."Encodes",
+               "Hardware"         = excluded."Hardware",
                "SegmentContainer" = excluded."SegmentContainer",
                "SegmentExtension" = excluded."SegmentExtension",
                "PlaySessionId"    = excluded."PlaySessionId",
@@ -182,6 +197,7 @@ pub async fn acquire(
                OR "FerrofinTranscodeJobs"."LeaseExpiresAtMs" <= "#,
         now_ms_sql!(),
         r#"
+               OR "FerrofinTranscodeJobs"."State" IN ('finished', 'failed')
            RETURNING "FencingToken", "RunStartSegment", "CompletedSegment""#
     );
     sql::query_as::<AcquiredJobRow>(SQL)
@@ -189,6 +205,7 @@ pub async fn acquire(
         .bind(job.hash_version)
         .bind(&job.output_kind)
         .bind(job.encodes)
+        .bind(job.hardware)
         .bind(&job.segment_container)
         .bind(&job.segment_extension)
         .bind(job.play_session_id.as_deref())
@@ -318,7 +335,7 @@ pub async fn publish_segment(
     token: i64,
     segment: i64,
     ttl_ms: i64,
-) -> Result<bool> {
+) -> Result<PublishOutcome> {
     const SQL: &str = concat!(
         r#"UPDATE "FerrofinTranscodeJobs"
               SET "State" = 'running', "HeartbeatAtMs" = "#,
@@ -337,7 +354,7 @@ pub async fn publish_segment(
         r#"
               AND "CompletedSegment" < ?2"#
     );
-    Ok(sql::query(SQL)
+    let updated = sql::query(SQL)
         .bind(ttl_ms)
         .bind(segment)
         .bind(output_id)
@@ -346,8 +363,30 @@ pub async fn publish_segment(
         .execute(&mut *conn)
         .await
         .map_err(DbError::from)?
-        .rows_affected()
-        == 1)
+        .rows_affected();
+    if updated == 1 {
+        return Ok(PublishOutcome::Published);
+    }
+    // Zero rows has two very different causes: a concurrent publish or a
+    // re-acquire below the cursor (same live fence, cursor already >= segment),
+    // or a genuinely lost fence. Only the latter is a lost fence.
+    let row = by_id(conn, output_id).await?;
+    let now: i64 = sql::query_scalar::<i64>(concat!("SELECT ", now_ms_sql!()))
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(DbError::from)?;
+    match row {
+        Some(row)
+            if row.owner_instance_id.as_deref() == Some(owner)
+                && row.fencing_token == token
+                && matches!(row.state.as_str(), "starting" | "running")
+                && row.lease_expires_at_ms > now
+                && row.completed_segment >= segment =>
+        {
+            Ok(PublishOutcome::Noop)
+        }
+        _ => Ok(PublishOutcome::LostFence),
+    }
 }
 
 /// Records the owner's ffmpeg pid once it has spawned, fenced like every
@@ -398,7 +437,10 @@ pub async fn heartbeat(
     ttl_ms: i64,
 ) -> Result<bool> {
     match completed_segment {
-        Some(segment) => publish_segment(conn, output_id, owner, token, segment, ttl_ms).await,
+        Some(segment) => Ok(
+            publish_segment(conn, output_id, owner, token, segment, ttl_ms).await?
+                != PublishOutcome::LostFence,
+        ),
         None => renew(conn, output_id, owner, token, ttl_ms).await,
     }
 }
@@ -546,6 +588,8 @@ pub struct OwnerLoad {
     pub owner_instance_id: String,
     /// Encode jobs holding a slot.
     pub active_jobs: i64,
+    /// Hardware-encoding jobs holding a hardware slot.
+    pub active_hw_jobs: i64,
 }
 
 /// Every owner's active encode-slot load, for placement (section 6.3).
@@ -554,7 +598,9 @@ pub struct OwnerLoad {
 /// A database error.
 pub async fn active_load(conn: &mut Conn<'_>) -> Result<Vec<OwnerLoad>> {
     const SQL: &str = concat!(
-        r#"SELECT "OwnerInstanceId", SUM(CASE WHEN "Encodes" = 1 THEN 1 ELSE 0 END) AS "ActiveJobs"
+        r#"SELECT "OwnerInstanceId",
+                  SUM(CASE WHEN "Encodes" = 1 THEN 1 ELSE 0 END) AS "ActiveJobs",
+                  SUM(CASE WHEN "Encodes" = 1 AND "Hardware" = 1 THEN 1 ELSE 0 END) AS "ActiveHwJobs"
            FROM "FerrofinTranscodeJobs"
            WHERE "OwnerInstanceId" IS NOT NULL
              AND "State" IN ('starting', 'running', 'handoff')
