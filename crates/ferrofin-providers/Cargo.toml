@@ -42,6 +42,7 @@ secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+percent-encoding.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
 unicode-normalization.workspace = true

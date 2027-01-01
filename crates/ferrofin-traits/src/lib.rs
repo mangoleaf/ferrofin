@@ -45,6 +45,7 @@ pub mod merge_versions;
 pub mod metrics;
 pub mod net;
 pub mod options;
+pub mod page_rules;
 pub mod persistence;
 pub mod plugins;
 pub mod providers;

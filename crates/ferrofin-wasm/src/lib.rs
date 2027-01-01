@@ -25,6 +25,7 @@ pub mod access;
 pub mod bindings;
 pub mod capabilities;
 pub mod contract;
+mod item_links;
 mod media_sources;
 mod page_access;
 mod people;
@@ -57,6 +58,7 @@ use ferrofin_model::extensions::order_by_language_descending;
 use ferrofin_providers::destination::PrivateAllowList;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::events::{EventSubscriber, ITEMS_CHANGED, consumer_done};
+use ferrofin_traits::page_rules::PageRules;
 use ferrofin_traits::plugins::{
     PluginConfigPage, PluginDescriptor, PluginManager, PluginOfferedItemStore, RegisteredPlugin,
 };
@@ -784,10 +786,39 @@ impl WasmPluginHost {
     }
 
     /// Arms the `query-items` / `write-media-segments` host functions with
-    /// their backing managers. Called once by the composition root after the
-    /// managers exist; a guest calling these before that (i.e. during its
-    /// own load) gets a clean error, never a hang. A second call is a no-op.
+    /// their backing managers, and hands over the page rules saved for each
+    /// plugin, so they count before the plugin has run. Called once by the
+    /// composition root after the managers exist; a guest calling these before
+    /// that (i.e. during its own load) gets a clean error, never a hang. A
+    /// second call is a no-op.
     pub fn set_runtime_collaborators(&self, collaborators: capabilities::Collaborators) {
+        if self.collaborators.get().is_some() {
+            return;
+        }
+        for plugin in &self.plugins {
+            if !plugin.may_use("set-item-links") {
+                continue;
+            }
+            let rules = PageRules {
+                item_links: item_links::saved_links(
+                    &plugin.descriptor.name,
+                    plugin.descriptor.id,
+                    &plugin.state_path,
+                ),
+            };
+            // Weak: the plugin's thread holds the collaborators, and with them
+            // this store.
+            let running = Arc::downgrade(plugin);
+            collaborators.page_rules.add_plugin(
+                plugin.descriptor.id,
+                rules,
+                Arc::new(move || {
+                    running
+                        .upgrade()
+                        .is_some_and(|plugin| !plugin.runtime.is_dead())
+                }),
+            );
+        }
         let _ = self.collaborators.set(collaborators);
     }
 
@@ -2088,6 +2119,51 @@ impl WasmMetadataProvider {
     }
 }
 
+/// The most text one metadata answer may hold, in bytes: as much as one value a
+/// plugin saves. It is stored with the item.
+const MAX_ANSWERED_TEXT: usize = 1024 * 1024;
+
+/// `offer`, unless its text is over [`MAX_ANSWERED_TEXT`], which `dropped` is
+/// told of.
+fn of_storable_size(
+    offer: Option<bindings::types::MetadataResult>,
+    dropped: impl Fn(&'static str, &str),
+) -> Option<bindings::types::MetadataResult> {
+    let found = offer?;
+    let single = [
+        &found.name,
+        &found.original_title,
+        &found.sort_name,
+        &found.overview,
+        &found.tagline,
+        &found.official_rating,
+    ];
+    let people = found.people.iter();
+    let ids = people.clone().flat_map(|person| &person.provider_ids);
+    let texts = single
+        .into_iter()
+        .flatten()
+        .chain(found.genres.iter().chain(&found.studios).chain(&found.tags))
+        .chain(
+            people
+                .flat_map(|person| [Some(&person.name), person.role.as_ref(), Some(&person.kind)])
+                .flatten(),
+        )
+        .chain(
+            found
+                .provider_ids
+                .iter()
+                .chain(ids)
+                .flat_map(|(provider, id)| [provider, id]),
+        );
+    // One more for each: a list is stored with a separator, for an empty text too.
+    if texts.map(|text| text.len() + 1).sum::<usize>() > MAX_ANSWERED_TEXT {
+        dropped("answer", "more than 1 MiB of text");
+        return None;
+    }
+    Some(found)
+}
+
 /// The guest's answer as the scanner folds it, without the values that cannot
 /// be used, each of which `dropped` is told of: the field, then why.
 ///
@@ -2312,13 +2388,9 @@ impl ferrofin_traits::providers::DynamicMetadataProvider for WasmMetadataProvide
             .metadata_lookup(metadata_request(item), config)
             .await
             .map_err(ServiceError::backend)?;
-        Ok(offer.map(|found| {
-            answered(
-                found,
-                |host| self.may_name_host(host),
-                |field, why| self.drop_value(Some(&display(item.item_id)), field, why),
-            )
-        }))
+        let dropped = |field, why: &str| self.drop_value(Some(&display(item.item_id)), field, why);
+        Ok(of_storable_size(offer, dropped)
+            .map(|found| answered(found, |host| self.may_name_host(host), dropped)))
     }
 
     fn image_types(&self, kind: &str) -> &[ImageType] {
@@ -3745,6 +3817,45 @@ mod tests {
         );
         assert_eq!(kept[0].language, None);
         assert_eq!(dropped.into_inner(), ["language"]);
+    }
+
+    #[test]
+    fn an_answer_over_1_mib_of_text_is_not_used() {
+        const PART: usize = MAX_ANSWERED_TEXT / 16;
+        let text = |len: usize| "x".repeat(len - 1);
+        // 16 texts, one of each kind: the limit, and `last` more bytes.
+        let answer = |last: usize| crate::bindings::types::MetadataResult {
+            name: Some(text(PART)),
+            original_title: Some(text(PART)),
+            sort_name: Some(text(PART)),
+            overview: Some(text(PART)),
+            tagline: Some(text(PART)),
+            official_rating: Some(text(PART)),
+            genres: vec![text(PART)],
+            studios: vec![text(PART)],
+            tags: vec![text(PART)],
+            provider_ids: vec![(text(PART), text(PART))],
+            people: vec![crate::bindings::types::CreditedPerson {
+                role: Some(text(PART)),
+                kind: text(PART),
+                provider_ids: vec![(text(PART), text(PART + last))],
+                ..credited(&text(PART), None)
+            }],
+            ..found()
+        };
+        let dropped = std::cell::RefCell::new(Vec::new());
+        let used = |offer| {
+            super::of_storable_size(offer, |field, _| dropped.borrow_mut().push(field)).is_some()
+        };
+        assert!(used(Some(answer(0))));
+        assert!(!used(None));
+        assert!(dropped.borrow().is_empty());
+        assert!(!used(Some(answer(1))));
+        assert!(!used(Some(crate::bindings::types::MetadataResult {
+            tags: vec![String::new(); MAX_ANSWERED_TEXT + 1],
+            ..found()
+        })));
+        assert_eq!(dropped.into_inner(), ["answer", "answer"]);
     }
 
     #[test]

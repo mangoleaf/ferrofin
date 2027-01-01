@@ -1844,6 +1844,7 @@ dependencies = [
  "md-5",
  "opentelemetry",
  "opentelemetry_sdk",
+ "percent-encoding",
  "quick-xml",
  "regex",
  "reqwest",

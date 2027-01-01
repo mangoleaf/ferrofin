@@ -42,6 +42,8 @@ use std::collections::HashMap;
 
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::providers::{ExternalIdInfo, ExternalIdMediaType, ExternalUrl};
+use ferrofin_traits::page_rules::{ID_SLOT, ItemLink};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 /// The IMDb site root (C# `ImdbExternalUrlProvider.baseUrl`).
 const IMDB_BASE: &str = "https://www.imdb.com/";
@@ -181,12 +183,58 @@ pub fn external_urls(item: &ExternalIdItem<'_>) -> Vec<ExternalUrl> {
     musicbrainz_urls(item, &mut out);
     audiodb_urls(item, &mut out);
     book_urls(item, &mut out);
-    // Stable, so several links from one provider keep their emitted order.
-    // Case-INSENSITIVE: `OrderBy` uses .NET's culture-aware string comparer,
-    // whose primary weight ignores case, so "TheAudioDb Artist" precedes
-    // "TMDB" there while a byte comparison would reverse them.
-    out.sort_by(|a, b| compare_provider_names(a.name.as_deref(), b.name.as_deref()));
+    sort_by_name(&mut out);
     out
+}
+
+/// Sorts links by their provider's name. Stable, so several links from one
+/// provider keep their emitted order. Case-INSENSITIVE: `OrderBy` uses .NET's
+/// culture-aware string comparer, whose primary weight ignores case, so
+/// "TheAudioDb Artist" precedes "TMDB" there while a byte comparison would
+/// reverse them.
+fn sort_by_name(links: &mut [ExternalUrl]) {
+    links.sort_by(|a, b| compare_provider_names(a.name.as_deref(), b.name.as_deref()));
+}
+
+/// The longest id put into a plugin's link, in bytes. A plugin can also be what
+/// gave the item its id, and a long one would weigh on every page.
+const LINKED_ID_MAX: usize = 512;
+
+/// What is escaped in an id put into a link: everything `Uri.EscapeDataString`
+/// escapes, so an id cannot add a part to the address.
+const ID_ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// Adds the links of one plugin to the [`external_urls`] of `item`, in the
+/// same order by name. An item without the id a link is made of, whatever the
+/// case of the provider's name, or with one too long for a link, does not get
+/// it. Of several links with one name it gets the first it has the id for.
+pub fn add_plugin_links(out: &mut Vec<ExternalUrl>, item: &ExternalIdItem<'_>, links: &[ItemLink]) {
+    let before = out.len();
+    for link in links {
+        let of_the_name = |url: &ExternalUrl| url.name.as_deref() == Some(link.name.as_str());
+        if !link.item_kinds.is_empty() && !link.item_kinds.contains(&item.kind)
+            || out[before..].iter().any(of_the_name)
+        {
+            continue;
+        }
+        let id = item
+            .provider_ids
+            .iter()
+            .find(|(provider, _)| provider.eq_ignore_ascii_case(&link.provider))
+            .map(|(_, id)| id.trim())
+            .filter(|id| !id.is_empty() && id.len() <= LINKED_ID_MAX);
+        if let Some(id) = id {
+            let id = utf8_percent_encode(id, ID_ESCAPED).to_string();
+            push(out, &link.name, link.template.replace(ID_SLOT, &id));
+        }
+    }
+    if out.len() > before {
+        sort_by_name(out);
+    }
 }
 
 /// `ImdbExternalUrlProvider` — a season links its *series*' episode list.
@@ -546,6 +594,79 @@ pub fn external_id_infos(kind: BaseItemKind) -> Vec<ExternalIdInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_links_join_the_built_in_ones_by_name() {
+        let link = |name: &str, kinds: &[BaseItemKind], provider: &str| ItemLink {
+            name: name.to_owned(),
+            item_kinds: kinds.to_vec(),
+            provider: provider.to_owned(),
+            template: "https://example.org/{id}?x=1".to_owned(),
+        };
+        let links = [
+            link("Zebra", &[BaseItemKind::Movie], "hellodb"),
+            link("Any kind", &[], "HelloDb"),
+            link("Series only", &[BaseItemKind::Series], "HelloDb"),
+            link("No such id", &[], "Tvdb"),
+            link("Blank id", &[], "Blank"),
+            link("Long id", &[], "Long"),
+            link("Longest id", &[], "Longest"),
+        ];
+        let ids = HashMap::from([
+            ("Imdb".to_owned(), "tt1".to_owned()),
+            ("HelloDb".to_owned(), " ../a b\"<é>&#1 ".to_owned()),
+            ("Blank".to_owned(), " ".to_owned()),
+            ("Long".to_owned(), "x".repeat(LINKED_ID_MAX + 1)),
+            ("Longest".to_owned(), "x".repeat(LINKED_ID_MAX)),
+        ]);
+        let item = ExternalIdItem::new(BaseItemKind::Movie, &ids);
+        let mut out = external_urls(&item);
+        add_plugin_links(&mut out, &item, &links);
+        let shown: Vec<(&str, &str)> = out
+            .iter()
+            .map(|url| (url.name.as_deref().unwrap(), url.url.as_deref().unwrap()))
+            .collect();
+        // The id keeps its place, whatever is in it.
+        let filled = "https://example.org/..%2Fa%20b%22%3C%C3%A9%3E%26%231?x=1";
+        let longest = format!("https://example.org/{}?x=1", "x".repeat(LINKED_ID_MAX));
+        assert_eq!(
+            shown,
+            [
+                ("Any kind", filled),
+                ("IMDb", "https://www.imdb.com/title/tt1"),
+                ("Longest id", longest.as_str()),
+                ("Zebra", filled),
+            ]
+        );
+    }
+
+    /// `ExternalUrlProvider` of jellyfin-plugin-simkl: one link, made of the
+    /// first id it knows that the item has.
+    #[test]
+    fn a_plugins_links_of_one_name_are_tried_in_order() {
+        let simkl = |provider: &str| ItemLink {
+            name: "Simkl".to_owned(),
+            item_kinds: Vec::new(),
+            provider: provider.to_owned(),
+            template: format!("https://api.simkl.com/redirect?to=Simkl&{provider}={{id}}"),
+        };
+        let links = ["imdb", "tmdb", "tvdb"].map(simkl);
+        let shown = |have: &[(&str, &str)]| {
+            let have = ids(have);
+            let item = ExternalIdItem::new(BaseItemKind::Movie, &have);
+            let mut out = Vec::new();
+            // A second plugin may use the name too.
+            add_plugin_links(&mut out, &item, &links);
+            add_plugin_links(&mut out, &item, &links[1..2]);
+            let urls = out.into_iter().filter_map(|link| link.url);
+            urls.map(|url| url.rsplit('&').next().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&[("Tvdb", "3"), ("Imdb", "tt1")]), ["imdb=tt1"]);
+        assert_eq!(shown(&[("Tvdb", "3"), ("Imdb", " ")]), ["tvdb=3"]);
+        let both = shown(&[("Tvdb", "3"), ("Tmdb", "2"), ("Imdb", "tt1")]);
+        assert_eq!(both, ["imdb=tt1", "tmdb=2"]);
+    }
 
     #[test]
     fn the_identify_fields_are_ordered_by_provider_name() {

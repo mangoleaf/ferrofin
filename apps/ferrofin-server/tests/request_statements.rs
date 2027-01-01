@@ -211,13 +211,16 @@ fn clear_statements(span: &str) {
         .retain(|(recorded, _)| *recorded != span);
 }
 
-/// The statements recorded inside `span`, in order.
+/// The statements recorded inside `span`, in order, without those that open a
+/// connection: a read that finds every open one in use may open another.
 fn statements_in(span: &str) -> Vec<String> {
     STATEMENTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .filter(|(recorded, _)| *recorded == span)
+        .filter(|(recorded, statement)| {
+            *recorded == span && !statement.contains("PRAGMA journal_mode")
+        })
         .map(|(_, statement)| statement.clone())
         .collect()
 }
@@ -2011,9 +2014,7 @@ async fn a_page_makes_each_of_its_reads_once() {
             .await;
         assert_eq!(status, StatusCode::OK, "{name}: {body}");
         assert_eq!(body, warm, "{name} answers as the warm request");
-        let mut statements = statements_in(PAGE_SPAN);
-        // A read that finds every open connection in use may open another.
-        statements.retain(|statement| !statement.contains("PRAGMA journal_mode"));
+        let statements = statements_in(PAGE_SPAN);
         println!("{name}: {statements:#?}");
         counts.push((name.as_str(), statements.len()));
     }
@@ -2149,6 +2150,9 @@ fn plugin_collaborators(harness: &Harness) -> ferrofin_wasm::capabilities::Colla
         similar_items: Arc::clone(&state.similar_items),
         sessions: Arc::clone(&state.sessions),
         images: Arc::clone(state.image_processor.as_ref().expect("an image processor")),
+        page_rules: Arc::new(ferrofin_core::page_rules::FerrofinPageRuleStore::new(
+            Arc::clone(&state.plugins),
+        )),
         extractor: Arc::new(ferrofin_mediaencoding::FfmpegMediaExtractor::new(
             "ffmpeg".to_owned(),
         )),

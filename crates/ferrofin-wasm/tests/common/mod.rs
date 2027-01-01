@@ -2006,6 +2006,13 @@ pub fn image_processor(
     ))
 }
 
+/// The server's own store of page rules, with every plugin enabled.
+pub fn page_rules() -> Arc<dyn ferrofin_traits::page_rules::PageRuleStore> {
+    Arc::new(ferrofin_core::page_rules::FerrofinPageRuleStore::new(
+        Arc::new(EnabledStub(b"{}".to_vec())),
+    ))
+}
+
 /// Collaborators of stubs, on `handle`.
 pub fn armed(handle: tokio::runtime::Handle) -> Collaborators {
     Collaborators {
@@ -2016,6 +2023,7 @@ pub fn armed(handle: tokio::runtime::Handle) -> Collaborators {
         similar_items: Arc::new(StubRelations::default()),
         sessions: Arc::new(StubSessions::default()),
         images: image_processor(std::path::Path::new("/nonexistent")),
+        page_rules: page_rules(),
 
         media_streams: std::sync::Arc::new(StubStreams),
         extractor: std::sync::Arc::new(StubExtractor::default()),

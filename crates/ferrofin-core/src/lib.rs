@@ -232,6 +232,7 @@ pub mod music_manager;
 pub mod named_configuration_files;
 pub mod next_up_service;
 pub mod notify_watcher;
+pub mod page_rules;
 pub mod password_reset;
 pub mod path_manager;
 pub mod people_repository;

@@ -258,6 +258,26 @@ interface types {
         playback-position-ticks: option<s64>,
     }
 
+    /// A link `set-item-links` puts on item pages. Of a plugin's links with the
+    /// same name an item gets only the first it has the id for.
+    record item-link {
+        /// What the link is called: 1 to 40 characters, without `<`, `>`, `"`,
+        /// control characters or any that turn the direction of text.
+        name: string,
+        /// The kinds of item it is for (`Movie`, `Series`, …); empty = all
+        /// kinds.
+        item-kinds: list<string>,
+        /// The external id it is made of, as `item-summary.provider-ids` names
+        /// it (`Tmdb`), at most 40 characters. An item without that id, or
+        /// with one over 512 bytes, does not get the link.
+        provider: string,
+        /// The address, with `{id}` once, where the item's id goes, which the
+        /// host percent-encodes: `https://example.org/movies/{id}`. `https`
+        /// only, on a fixed host (no `{id}` in it), at most 500 bytes of
+        /// ASCII.
+        template: string,
+    }
+
     /// One remote-artwork candidate a provider offers. The HOST downloads
     /// the winning candidate itself, through the plugin's declared egress
     /// (a provider plugin declares its API and image-CDN hosts) — raw
@@ -750,6 +770,8 @@ interface types {
     /// provider's does (a field the user locked is never touched). Image
     /// contribution is deliberately absent from 0.x (the image pipeline is a
     /// bigger contract; it lands when a real plugin needs it).
+    ///
+    /// An answer with more than 1 MiB of text is dropped whole.
     record metadata-result {
         /// Plot/description text.
         overview: option<string>,
@@ -1021,7 +1043,7 @@ interface types {
 /// than its caller may see.
 interface host {
     use types.{log-level, http-request, http-response, item-summary, item-query, item-page,
-        item-scope, item-detail, lyric-line, library-info, user-info, playing-info, user-limits,
+        item-scope, item-detail, item-link, lyric-line, library-info, user-info, playing-info, user-limits,
         media-segment, media-technical-info, audio-window, audio-chunk, frame-request, video-frame, user-data-update};
 
     /// Emits a log line into the server's tracing pipeline, tagged with the
@@ -1176,6 +1198,17 @@ interface host {
     /// Adds/removes items (≤ 1000 each) on a collection THIS PLUGIN owns.
     update-collection: func(collection-id: string, add: list<string>, remove: list<string>) -> result<_, string>;
 
+    /// Puts links on item pages, beside those to TheMovieDb and the others,
+    /// in every client that shows them. The list replaces the one the plugin
+    /// set before; an empty list removes its links. At most 20 links. A list
+    /// with a link that is refused changes nothing and is an error saying why.
+    ///
+    /// The host saves the links and fills them in itself, so the plugin is not
+    /// called when somebody opens a page, and they stay over a restart. They
+    /// are the same for every user, and gone while the plugin is disabled, has
+    /// failed or is uninstalled. Needs `page-rules`.
+    set-item-links: func(links: list<item-link>) -> result<_, string>;
+
     /// Extracts one embedded subtitle stream of a library item as SRT
     /// bytes (≤ 10 MiB by default; operator-tunable). `stream-index` is
     /// the SUBTITLE-relative index
@@ -1186,7 +1219,7 @@ interface host {
     /// Replaces THIS plugin's media segments for an item (other providers'
     /// and user-authored segments are untouched — each plugin writes under
     /// its own provider id, like every segment provider). An empty list
-    /// erases the plugin's segments for the item.
+    /// erases the plugin's segments for the item. At most 10,000.
     write-media-segments: func(item-id: string, segments: list<media-segment>) -> result<_, string>;
 }
 
@@ -1252,7 +1285,7 @@ world plugin {
     /// - `watch-state-write`: `set-user-data`.
     /// - `messages`: no function yet.
     /// - `own-lists`: `create-collection`, `update-collection`.
-    /// - `page-rules`: no function yet.
+    /// - `page-rules`: put links on item pages (`set-item-links`).
     /// - `web-scripts`: change the web client's files (`web-transforms`).
     /// - `media-content`: read what is in the media files (`extract-audio`,
     ///   `extract-frames`, `extract-subtitle-track`) and the pictures of an
