@@ -2361,11 +2361,51 @@ async fn hidden_details_are_in_no_answer() {
         edit_item(&router, &admin, &admin_id, id, (field, text)).await;
     }
     let item: uuid::Uuid = episode.parse().expect("id");
-    save_video_and_audio(&harness.db, &[item]).await;
-    sql::query(r#"UPDATE "MediaStreamInfos" SET "Title" = 'Sour Secret 1080p'"#)
-        .execute(harness.db.writer())
+    let streams = [
+        (MediaStreamType::Video, "Sour Secret 1080p"),
+        (MediaStreamType::Audio, "Sour Secret 1080p"),
+        (MediaStreamType::Subtitle, "Sour Secret (full)"),
+        (MediaStreamType::Subtitle, "Signs"),
+    ];
+    let streams = (0..).zip(streams).map(|(index, (kind, title))| {
+        let subtitle = kind == MediaStreamType::Subtitle;
+        MediaStreamInfoEntity {
+            item_id: ferrofin_db::store::guid_to_db(item),
+            stream_index: index,
+            stream_type: kind.json_value(),
+            codec: subtitle.then(|| "subrip".to_owned()),
+            title: Some(title.to_owned()),
+            ..MediaStreamInfoEntity::default()
+        }
+    });
+    ferrofin_core::FerrofinMediaStreamRepository::new(harness.db.clone())
+        .save_media_streams(item, &streams.collect::<Vec<_>>())
         .await
         .expect("titled streams");
+    // An HLS playlist names the subtitles.
+    let playlist = format!(
+        "/Videos/{episode}/master.m3u8?mediaSourceId={episode}&videoCodec=h264&audioCodec=aac\
+         &enableSubtitlesInManifest=true"
+    );
+    let subtitle_names = async || -> Vec<String> {
+        let request = Request::get(&playlist).header(header::AUTHORIZATION, &admin);
+        let request = request.body(Body::empty()).expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "{playlist}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let text = String::from_utf8(bytes.expect("read body").to_vec()).expect("text");
+        let names = text.split("NAME=\"").skip(1);
+        names
+            .map(|rest| rest.split('"').next().expect("a name").to_owned())
+            .collect()
+    };
+    assert_eq!(
+        subtitle_names().await,
+        [
+            "Sour Secret (full) - Undefined - SUBRIP",
+            "Signs - Undefined - SUBRIP"
+        ]
+    );
     let chapters = [(0, "The Butler Did It"), (1, "Butler's Song")];
     let chapters = chapters.map(|(chapter_index, name)| ChapterEntity {
         item_id: ferrofin_db::store::guid_to_db(item),
@@ -2501,6 +2541,10 @@ async fn hidden_details_are_in_no_answer() {
         assert_eq!(of(&after, field), of(&before, field), "{field}");
     }
     assert_eq!(of(&after, "Name"), ["Version 1", "Version 2"]);
+    assert_eq!(
+        subtitle_names().await,
+        ["Undefined - SUBRIP", "Signs - Undefined - SUBRIP"]
+    );
     // Each sees the same session by their own rules.
     let as_admin = get(&admin, "/Sessions").await.to_string();
     assert!(as_admin.contains(r#""Name":"Episode 2""#), "{as_admin}");

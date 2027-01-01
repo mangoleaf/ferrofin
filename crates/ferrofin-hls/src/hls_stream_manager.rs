@@ -1338,9 +1338,13 @@ where
         // assemble the playlist from it. The trickplay lookup is the one async
         // collaborator the pure builder cannot own; it is skipped exactly when
         // upstream skips it (a live stream, or `enableTrickplay=false`).
-        let (plan, _held) = self
+        let (mut plan, _held) = self
             .plan_with_hold(request, is_audio, None, PlaylistKind::Vod)
             .await?;
+        if let Some(item) = &request.title_hidden_of {
+            let streams = &mut plan.state.media_source.media_streams;
+            ferrofin_traits::page_rules::hide_in_streams(streams, item);
+        }
         // `state.VideoRequest?.EnableTrickplay ?? false`: only a video-route
         // request lists trickplay — the audio master's DTO has no such flag.
         let trickplay_resolutions = if !plan.state.is_segmented_live_stream()

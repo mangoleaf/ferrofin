@@ -375,11 +375,8 @@ async fn get_universal_audio_stream(
             query.audio_codec.clone()
         };
         req.audio_bitrate = query.audio_bit_rate.or(query.max_streaming_bitrate);
-        let playlist = state.hls.master_playlist(&req, true).await?;
-        return Ok(crate::handlers::hls::universal_master_playlist_response(
-            request.method(),
-            playlist,
-        ));
+        return crate::handlers::hls::master_playlist(&state, &auth, request.method(), req, true)
+            .await;
     }
 
     if is_static {
