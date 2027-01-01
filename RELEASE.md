@@ -292,7 +292,8 @@ from.
    commit (never squash or rebase), so the release tag stays reachable from `main`.
 4. The tag push re-triggers the workflow: `docker-image-arch` → `docker-image` → `helm-chart`,
    and beside it `binaries` → `appimage` → `audit-binaries` → `github-release` (which also waits for
-   `docker-image`). `docker-image-arch` has one leg per platform, `linux/amd64` and
+   `docker-image`). `appimage` waits for `docker-image-arch` too: it takes the web client out of the
+   amd64 image. `docker-image-arch` has one leg per platform, `linux/amd64` and
    `linux/arm64`, each on a runner of that architecture: a leg builds the image, audits its
    binary, pushes it by digest with no tag, and boots what it pushed (the amd64 leg also runs
    the upgrade check). `docker-image` then puts the tags on the two digests, after a dry run
@@ -319,11 +320,11 @@ from.
    skill collects every commit and merged PR since the previous final tag, drafts notes by
    area with each PR linked, and on approval edits the Release and publishes it. Do this
    after the verification below and before announcing the release.
-   When `appimage`, which packs the x86_64 tarball's binary, fails, the Release is created all the
-   same, without an AppImage, and the placeholder notes start with a line saying so. To add it while
-   the Release is still a draft, delete the draft first (`gh release delete vX.Y.Z`, which keeps the
-   tag; copy its notes if they are already written), then re-run the failed job: `github-release`
-   runs again after it and creates a new draft.
+   When `appimage`, which packs the x86_64 tarball's binary and the image's web client and then starts
+   the result, fails, the Release is created all the same, without an AppImage, and the placeholder
+   notes start with a line saying so. To add it while the Release is still a draft, delete the draft
+   first (`gh release delete vX.Y.Z`, which keeps the tag; copy its notes if they are already
+   written), then re-run the failed job: `github-release` runs again after it and creates a new draft.
    Otherwise release without it, and keep that line in the real notes.
 5. **Record the results** after the tag, so the record never moves the frozen head: attach
    the benchmark gate's `report.md` files (A/B, scan, endpoints, PostgreSQL and, when it was run, ramp) to the release

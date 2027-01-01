@@ -94,6 +94,8 @@ libjpeg-turbo's, the `blurhash` crate's (a dev-dependency, whose encoder `blur_h
 vendors. `contrib/debian/copyright` lists the last two too. A refresh that brings other releases of
 the editor files rewrites both files, and
 `the_third_party_notices_name_the_vendored_editor_releases` fails until it does.
+The image and the AppImage also carry jellyfin-web, whose build (`Dockerfile`, `ci/web.Dockerfile`)
+adds its `LICENSE` and the address of its source, `SOURCE.txt`, to the directory they serve.
 The AppImage also carries the notices of the AppImage runtime and the libraries linked into it, in
 `contrib/appimage/RUNTIME-NOTICES.txt`, written by hand. Moving the runtime's pin in
 `scripts/appimage.sh` updates it too, as that script's header says, and `scripts/tests/appimage.bats`

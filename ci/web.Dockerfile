@@ -31,6 +31,11 @@ RUN git clone --depth 1 --branch "v${JELLYFIN_WEB_VERSION}" \
     done \
  && JELLYFIN_VERSION="${JELLYFIN_WEB_VERSION}" npm run build:production
 # build:production emits the static client bundle to /web/dist.
+# The client's license, and where its source is, travel with it: every artifact that copies /dist
+# passes them on. Keep this in sync with the root Dockerfile.
+RUN cp LICENSE dist/ \
+ && echo "jellyfin-web ${JELLYFIN_WEB_VERSION}, unmodified: https://github.com/jellyfin/jellyfin-web/tree/v${JELLYFIN_WEB_VERSION}" \
+      > dist/SOURCE.txt
 
 FROM scratch
 COPY --from=build /web/dist /dist

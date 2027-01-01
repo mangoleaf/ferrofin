@@ -42,6 +42,11 @@ RUN git clone --depth 1 --branch "v${JELLYFIN_WEB_VERSION}" \
       echo "npm ci failed, retry $n/5 after 15s"; sleep 15; \
     done \
  && JELLYFIN_VERSION="${JELLYFIN_WEB_VERSION}" npm run build:production
+# The client's license, and where its source is, travel with it: every artifact that copies /dist
+# passes them on. Keep this in sync with ci/web.Dockerfile.
+RUN cp LICENSE dist/ \
+ && echo "jellyfin-web ${JELLYFIN_WEB_VERSION}, unmodified: https://github.com/jellyfin/jellyfin-web/tree/v${JELLYFIN_WEB_VERSION}" \
+      > dist/SOURCE.txt
 FROM scratch AS web-build
 COPY --from=web-source /web/dist /dist
 

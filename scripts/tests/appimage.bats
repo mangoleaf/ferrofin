@@ -1,8 +1,8 @@
 #!/usr/bin/env bats
 # Tests for scripts/appimage.sh. Each test runs the script in a throwaway tree with a fake `curl`,
 # a fake `mksquashfs` and an empty cache, so nothing is downloaded or really packed: what is
-# asserted is what the script refuses, that a refusal leaves nothing behind, and what it hands to
-# mksquashfs and writes when it succeeds.
+# asserted is what the script refuses, that a refusal leaves nothing behind, what it hands to
+# mksquashfs and writes when it succeeds, and how the start script it writes starts the server.
 
 setup() {
   TREE="$BATS_TEST_TMPDIR/tree"
@@ -15,6 +15,12 @@ setup() {
   cp "$REPO/contrib/appimage/RUNTIME-NOTICES.txt" "$TREE/contrib/appimage/"
   cp "$REPO/docs/assets/ferrofin-logo.png" "$TREE/docs/assets/"
   echo "notices" >"$TREE/target/THIRD-PARTY-NOTICES.txt"
+  WEB="$BATS_TEST_TMPDIR/web client"
+  mkdir -p "$WEB/assets"
+  echo "<html>" >"$WEB/index.html"
+  echo "GPL-2.0" >"$WEB/LICENSE"
+  echo "jellyfin-web" >"$WEB/SOURCE.txt"
+  echo "asset" >"$WEB/assets/a.js"
   TAG=$(sed -n 's/^RUNTIME_TAG=//p' "$TREE/scripts/appimage.sh")
   export XDG_CACHE_HOME="$BATS_TEST_TMPDIR/cache"
   export CALLS="$BATS_TEST_TMPDIR/calls"
@@ -79,6 +85,21 @@ serve_runtime() {
   pin RUNTIME_SHA256 "$SERVED/runtime-x86_64"
 }
 
+# Packs, moves the result to $APP, a path with a space, and puts a server in it that says how it was
+# started: its process, the FERROFIN_* variables and each argument.
+started_app() {
+  packable
+  "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
+  APP="$(readlink -f "$BATS_TEST_TMPDIR")/an app"
+  mv "$PACKED" "$APP"
+  cat >"$APP/usr/bin/ferrofin-server" <<'FAKE'
+#!/bin/sh
+echo "pid $$"
+env | grep '^FERROFIN_'
+for arg; do echo "<$arg>"; done
+FAKE
+}
+
 # Moves one of the copied script's pins to a file's checksum.
 pin() {
   sed -i "s/^$1=.*/$1=$(sha256sum "$2" | cut -d' ' -f1)/" "$TREE/scripts/appimage.sh"
@@ -86,7 +107,7 @@ pin() {
 
 @test "the AppImage and the runtime's sources are written, each with its checksum" {
   packable
-  run "$TREE/scripts/appimage.sh" "$BIN" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   [ "$status" -eq 0 ]
   [ "$output" = "$DIST/$NAME" ]
   [ "$(find "$DIST" -type f | wc -l)" -eq 4 ]
@@ -101,13 +122,14 @@ pin() {
   cmp RUNTIME-NOTICES.txt "$REPO/contrib/appimage/RUNTIME-NOTICES.txt"
 }
 
-@test "the AppImage holds the binary, what a desktop needs and every notice" {
+@test "the AppImage holds the binary, the web client, what a desktop needs and every notice" {
   packable
-  run "$TREE/scripts/appimage.sh" "$BIN" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   [ "$status" -eq 0 ]
   cmp "$BIN" "$PACKED/usr/bin/ferrofin-server"
   [ -x "$PACKED/usr/bin/ferrofin-server" ]
-  [ "$PACKED/AppRun" -ef "$PACKED/usr/bin/ferrofin-server" ]
+  [ -x "$PACKED/AppRun" ]
+  diff -r "$WEB" "$PACKED/usr/share/ferrofin/web"
   [ "$PACKED/.DirIcon" -ef "$PACKED/ferrofin.png" ]
   grep -qx "X-AppImage-Version=${VERSION_LINE##* }" "$PACKED/ferrofin.desktop"
   cmp "$REPO/LICENSE" "$PACKED/usr/share/doc/ferrofin/LICENSE"
@@ -116,11 +138,44 @@ pin() {
   cmp "$REPO/contrib/appimage/RUNTIME-NOTICES.txt" "$PACKED/usr/share/doc/ferrofin/RUNTIME-NOTICES.txt"
 }
 
+@test "the start script serves the web client beside it, and sets nothing else" {
+  started_app
+  ln -s "$APP/AppRun" "$BATS_TEST_TMPDIR/ferrofin"
+  for start in "$APP/AppRun" "$BATS_TEST_TMPDIR/ferrofin"; do
+    run env -i PATH="$PATH" "$start"
+    [ "$status" -eq 0 ]
+    [ "${#lines[@]}" -eq 2 ]
+    [ "${lines[1]}" = "FERROFIN_WEB_DIR=$APP/usr/share/ferrofin/web" ]
+  done
+  # Empty is unset, as it is to the server.
+  run env -i PATH="$PATH" FERROFIN_WEB_DIR= "$APP/AppRun"
+  [ "${lines[1]}" = "FERROFIN_WEB_DIR=$APP/usr/share/ferrofin/web" ]
+}
+
+@test "the start script leaves the user's web client and arguments alone" {
+  started_app
+  run env -i PATH="$PATH" FERROFIN_WEB_DIR="/my web" "$APP/AppRun" --data-dir "/my data" "" "*"
+  [ "$status" -eq 0 ]
+  [ "${lines[1]}" = "FERROFIN_WEB_DIR=/my web" ]
+  [ "${lines[2]}" = "<--data-dir>" ]
+  [ "${lines[3]}" = "</my data>" ]
+  [ "${lines[4]}" = "<>" ]
+  [ "${lines[5]}" = "<*>" ]
+  [ "${#lines[@]}" -eq 6 ]
+}
+
+@test "the server replaces the start script, so a signal to the process started reaches it" {
+  started_app
+  # shellcheck disable=SC2016 # expands in the inner shell
+  run env -i PATH="$PATH" sh -c 'echo "pid $$"; exec "$0"' "$APP/AppRun"
+  [ "${lines[0]}" = "${lines[1]}" ]
+}
+
 @test "a second run takes the checked downloads from the cache" {
   packable
-  "$TREE/scripts/appimage.sh" "$BIN" "$DIST"
+  "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   rm "$CALLS"
-  run "$TREE/scripts/appimage.sh" "$BIN" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   [ "$status" -eq 0 ]
   [ ! -e "$CALLS" ]
 }
@@ -129,7 +184,7 @@ pin() {
   packable
   mkdir -p "$XDG_CACHE_HOME/ferrofin-appimage"
   echo "not the runtime" >"$XDG_CACHE_HOME/ferrofin-appimage/runtime-x86_64-$TAG"
-  run "$TREE/scripts/appimage.sh" "$BIN" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   [ "$status" -eq 0 ]
   cat "$SERVED/runtime-x86_64" <(echo squashfs) | cmp - "$DIST/$NAME"
   cmp "$SERVED/runtime-x86_64" "$XDG_CACHE_HOME/ferrofin-appimage/runtime-x86_64-$TAG"
@@ -139,12 +194,12 @@ pin() {
   packable
   # In the order they are fetched: a good one is cached and would not be asked for again.
   echo "tampered" >"$RUNTIME_SOURCE"
-  run "$TREE/scripts/appimage.sh" "$BIN" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   [ "$status" -eq 1 ]
   [[ "$output" == *"/$COMMIT.tar.gz does not have the pinned SHA-256"* ]]
   echo "runtime source" >"$RUNTIME_SOURCE"
   echo "tampered" >"$LIBFUSE"
-  run "$TREE/scripts/appimage.sh" "$BIN" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   [ "$status" -eq 1 ]
   [[ "$output" == *"/${LIBFUSE##*/} does not have the pinned SHA-256"* ]]
   [ ! -e "$PACKED" ]
@@ -155,7 +210,7 @@ pin() {
   packable
   # shellcheck disable=SC2016 # expands when the runtime runs
   serve_runtime 'echo "$VERSION_LINE"' 0000000
-  run "$TREE/scripts/appimage.sh" "$BIN" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   [ "$status" -eq 1 ]
   [[ "$output" == *"was not built from RUNTIME_COMMIT ($COMMIT)"* ]]
   [ ! -e "$DIST" ]
@@ -164,7 +219,7 @@ pin() {
 @test "a failing mksquashfs leaves nothing" {
   packable
   printf '#!/bin/sh\nexit 1\n' >"$BATS_TEST_TMPDIR/bin/mksquashfs"
-  run "$TREE/scripts/appimage.sh" "$BIN" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   [ "$status" -ne 0 ]
   [ ! -e "$DIST" ]
 }
@@ -172,12 +227,12 @@ pin() {
 @test "an AppImage that does not start, or answers another version, leaves nothing" {
   packable
   serve_runtime 'exit 127'
-  run "$TREE/scripts/appimage.sh" "$BIN" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   [ "$status" -eq 1 ]
   [[ "$output" == *"the AppImage does not start"* ]]
   [ ! -e "$DIST" ]
   serve_runtime 'echo ferrofin-server v0.0.0'
-  run "$TREE/scripts/appimage.sh" "$BIN" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   [ "$status" -eq 1 ]
   [[ "$output" == *"answers 'ferrofin-server v0.0.0'"* ]]
   [ ! -e "$DIST" ]
@@ -191,7 +246,7 @@ pin() {
 
 @test "a runtime download with another checksum is refused and nothing is packed" {
   elf "$BATS_TEST_TMPDIR/ferrofin-server" '\076\000'
-  run "$TREE/scripts/appimage.sh" "$BATS_TEST_TMPDIR/ferrofin-server" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BATS_TEST_TMPDIR/ferrofin-server" "$WEB" "$DIST"
   [ "$status" -eq 1 ]
   [[ "$output" == *"does not have the pinned SHA-256"* ]]
   [[ "$(cat "$CALLS")" == *"/releases/download/$TAG/runtime-x86_64" ]]
@@ -202,9 +257,22 @@ pin() {
 
 @test "a binary for another architecture is refused before any download" {
   elf "$BATS_TEST_TMPDIR/ferrofin-server" '\267\000' # aarch64
-  run "$TREE/scripts/appimage.sh" "$BATS_TEST_TMPDIR/ferrofin-server" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BATS_TEST_TMPDIR/ferrofin-server" "$WEB" "$DIST"
   [ "$status" -eq 1 ]
   [[ "$output" == *"is not an x86_64 Linux binary"* ]]
+  [ ! -e "$CALLS" ]
+  [ ! -e "$DIST" ]
+}
+
+@test "a web client without its page, its license or its source address is refused before any download" {
+  elf "$BATS_TEST_TMPDIR/ferrofin-server" '\076\000'
+  for file in index.html LICENSE SOURCE.txt; do
+    mv "$WEB/$file" "$BATS_TEST_TMPDIR/aside"
+    run "$TREE/scripts/appimage.sh" "$BATS_TEST_TMPDIR/ferrofin-server" "$WEB" "$DIST"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"$WEB/$file is missing"* ]]
+    mv "$BATS_TEST_TMPDIR/aside" "$WEB/$file"
+  done
   [ ! -e "$CALLS" ]
   [ ! -e "$DIST" ]
 }
@@ -212,14 +280,14 @@ pin() {
 @test "without the third-party notices nothing is downloaded" {
   elf "$BATS_TEST_TMPDIR/ferrofin-server" '\076\000'
   rm "$TREE/target/THIRD-PARTY-NOTICES.txt"
-  run "$TREE/scripts/appimage.sh" "$BATS_TEST_TMPDIR/ferrofin-server" "$DIST"
+  run "$TREE/scripts/appimage.sh" "$BATS_TEST_TMPDIR/ferrofin-server" "$WEB" "$DIST"
   [ "$status" -eq 1 ]
   [[ "$output" == *"run scripts/third-party-notices.sh first"* ]]
   [ ! -e "$CALLS" ]
 }
 
 @test "a missing argument is refused" {
-  run "$TREE/scripts/appimage.sh" "$BATS_TEST_TMPDIR/ferrofin-server"
+  run "$TREE/scripts/appimage.sh" "$BATS_TEST_TMPDIR/ferrofin-server" "$DIST"
   [ "$status" -eq 1 ]
   [[ "$output" == *usage* ]]
 }
