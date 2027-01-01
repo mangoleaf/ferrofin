@@ -90,13 +90,13 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
-use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
+use ferrofin_db::entities::base_items::{ChapterEntity, MediaStreamInfoEntity};
 use ferrofin_db::sql;
 use ferrofin_model::entities::MediaStreamType;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use ferrofin_traits::library::ScanTrigger;
-use ferrofin_traits::persistence::MediaStreamRepository as _;
+use ferrofin_traits::persistence::{ChapterRepository as _, MediaStreamRepository as _};
 use tower::ServiceExt as _;
 use tracing::Instrument as _;
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
@@ -2196,6 +2196,8 @@ async fn hidden_details_cost_a_page_no_read_and_are_not_saved() {
     let all = HiddenDetails {
         title: true,
         description: true,
+        cast: true,
+        chapters: true,
     };
     let hidden = HiddenItems::from([(series.parse().expect("id"), all), (movie, all)]);
     rules.set_hidden_items(plugin, admin_id.parse().expect("id"), hidden);
@@ -2291,6 +2293,254 @@ async fn hidden_details_cost_a_page_no_read_and_are_not_saved() {
     }
     loaded["Name"] = "Sweet Secret".into();
     assert_eq!(save(&admin, &loaded).await[0], "Sweet Secret");
+}
+
+/// The title, cast and chapter names a plugin hides are in no answer the user it
+/// hides them from gets: not by a search, in a file's name or what someone else
+/// is playing. What plays stays playable, and the one playing it sees it.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn hidden_details_are_in_no_answer() {
+    use ferrofin_traits::page_rules::{HiddenDetails, HiddenItems, PageRules};
+    const SECRETS: [&str; 5] = ["Sour Secret", "Hemlig", "Ada Actor", "Butler", "Heat"];
+    let harness = boot(&[
+        "Heat (1995)/Heat (1995).mkv",
+        "Heat (1995)/Heat (1995) - 4k.mkv",
+        "Heat (1995)/trailers/Heat teaser.mkv",
+        "Ronin (1998)/Ronin (1998).mkv",
+    ])
+    .await;
+    let season_dir = std::path::Path::new(&harness.movies_dir)
+        .with_file_name("shows/Show (2008) [tmdbid-1396] [tvdbid-81189]/Season 01");
+    std::fs::create_dir_all(season_dir.join("extras")).expect("season dir");
+    std::fs::create_dir_all(season_dir.join("../extras")).expect("extras dir");
+    for file in [
+        "Show S01E02 Sour Secret.mkv",
+        "Show S01E02 Sour Secret-thumb.jpg",
+        "extras/After Sour Secret.mkv",
+        "../extras/Before Sour Secret.mkv",
+    ] {
+        std::fs::write(season_dir.join(file), [0u8; 1024]).expect("episode file");
+    }
+    let router = ferrofin_api::create_router(harness.wired.state.clone());
+    let (admin, admin_id) = sign_in_and_scan(&harness, &router).await;
+    let series = scan_a_show(&harness, &router, &admin, &admin_id).await;
+    let limit = ("EnableLiveTvAccess", serde_json::json!(false));
+    let (ben, ben_id) = limited_user(&router, &admin, "ben", limit).await;
+    let get = async |auth: &str, uri: &str| {
+        let (status, body) = send(&router, auth, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        body
+    };
+    let post = async |auth: &str, uri: &str, body: serde_json::Value| {
+        let (status, body) = send(&router, auth, "POST", uri, Some(body)).await;
+        assert!(status.is_success(), "{uri}: {status} {body}");
+        body
+    };
+    let id_of = |dto: &serde_json::Value| dto["Id"].as_str().expect("id").to_owned();
+    let episodes = format!("/Shows/{series}/Episodes?userId={admin_id}");
+    let episode = get(&admin, &episodes).await["Items"][1].clone();
+    let season = episode["SeasonId"].as_str().expect("season").to_owned();
+    let episode = id_of(&episode);
+    let movies =
+        format!("/Items?userId={admin_id}&recursive=true&includeItemTypes=Movie&sortBy=SortName");
+    let movies = get(&admin, &movies).await;
+    let [heat, ronin] = [0, 1].map(|at| id_of(&movies["Items"][at]));
+    for (id, field, text) in [
+        (&episode, "Name", serde_json::json!("Sour Secret")),
+        (&episode, "OriginalTitle", serde_json::json!("Hemlig")),
+        (
+            &episode,
+            "People",
+            serde_json::json!([{ "Name": "Ada Actor", "Type": "Actor", "Role": "The cook" }]),
+        ),
+        (&heat, "Genres", serde_json::json!(["Crime"])),
+        (&ronin, "Genres", serde_json::json!(["Crime"])),
+        (&ronin, "Name", serde_json::json!("Ronin goes Sour")),
+    ] {
+        edit_item(&router, &admin, &admin_id, id, (field, text)).await;
+    }
+    let item: uuid::Uuid = episode.parse().expect("id");
+    save_video_and_audio(&harness.db, &[item]).await;
+    sql::query(r#"UPDATE "MediaStreamInfos" SET "Title" = 'Sour Secret 1080p'"#)
+        .execute(harness.db.writer())
+        .await
+        .expect("titled streams");
+    let chapters = [(0, "The Butler Did It"), (1, "Butler's Song")];
+    let chapters = chapters.map(|(chapter_index, name)| ChapterEntity {
+        item_id: ferrofin_db::store::guid_to_db(item),
+        chapter_index,
+        image_date_modified: None,
+        image_path: None,
+        name: Some(name.to_owned()),
+        start_position_ticks: chapter_index * 600_000_000,
+    });
+    ferrofin_core::FerrofinChapterRepository::new(harness.db.clone())
+        .save_chapters(item, &chapters)
+        .await
+        .expect("chapters");
+    post(
+        &admin,
+        &format!("/UserFavoriteItems/{heat}?userId={admin_id}"),
+        serde_json::json!({}),
+    )
+    .await;
+    let half = serde_json::json!({ "PlaybackPositionTicks": 6_000_000_000_i64 });
+    for id in [&episode, &ronin] {
+        let uri = format!("/UserItems/{id}/UserData?userId={admin_id}");
+        post(&admin, &uri, half.clone()).await;
+    }
+    // Ben plays it, and looks at the film.
+    let playing = serde_json::json!({
+        "ItemId": episode, "MediaSourceId": episode, "PlaySessionId": "ps-1",
+        "PositionTicks": 0, "PlayMethod": "DirectPlay", "CanSeek": true,
+    });
+    post(&ben, "/Sessions/Playing", playing).await;
+    let sessions = get(&ben, "/Sessions").await;
+    let session = id_of(&sessions[0]);
+    post(
+        &ben,
+        &format!("/Sessions/Viewing?itemId={heat}&sessionId={session}"),
+        serde_json::json!({}),
+    )
+    .await;
+
+    let every =
+        "fields=Path,MediaSources,MediaStreams,People,Chapters,OriginalTitle,SortName,Overview";
+    let answers = [
+        format!("/Items/{episode}?userId={admin_id}"),
+        format!("/Items?ids={episode},{heat}&{every}"),
+        format!("/Shows/{series}/Episodes?{every}"),
+        format!("/Items/{episode}/PlaybackInfo?userId={admin_id}"),
+        format!("/Items/{heat}/PlaybackInfo?userId={admin_id}"),
+        format!("/Items/{heat}/LocalTrailers?userId={admin_id}"),
+        format!("/Items/{season}/SpecialFeatures?userId={admin_id}"),
+        format!("/Items/{series}/SpecialFeatures?userId={admin_id}"),
+        format!("/Items/{episode}/Images"),
+        format!("/Persons?appearsInItemId={episode}"),
+        "/Search/Hints?searchTerm=sour".to_owned(),
+        format!("/Search/Hints?searchTerm=heat&userId={admin_id}"),
+        "/Items?searchTerm=sour&recursive=true".to_owned(),
+        "/Items?searchTerm=heat&recursive=true&includeItemTypes=Movie,Trailer".to_owned(),
+        "/UserItems/Resume?searchTerm=sour&limit=2".to_owned(),
+        "/Movies/Recommendations".to_owned(),
+        "/Sessions".to_owned(),
+        "/System/ActivityLog/Entries?hasUserId=true".to_owned(),
+        format!("/Intros/Show/{series}/{season}"),
+    ];
+    let secrets = |body: &serde_json::Value| -> Vec<&str> {
+        let body = body.to_string();
+        SECRETS
+            .into_iter()
+            .filter(|secret| body.contains(secret))
+            .collect()
+    };
+    let mut told = std::collections::BTreeSet::new();
+    let sources = format!("/Items/{heat}/PlaybackInfo?userId={admin_id}");
+    let before = get(&admin, &sources).await;
+    let trailers = format!("/Items/{heat}/LocalTrailers?userId={admin_id}");
+    let trailer_name = get(&admin, &trailers).await[0]["Name"].clone();
+    for uri in &answers {
+        let in_it = secrets(&get(&admin, uri).await);
+        assert!(
+            !in_it.is_empty(),
+            "{uri} says none of it in the first place"
+        );
+        told.extend(in_it);
+    }
+    assert_eq!(told.len(), SECRETS.len(), "{told:?}");
+
+    let rules = harness.wired.state.page_rules.clone().expect("wired");
+    let plugins = harness.wired.state.plugins.list_plugins().await;
+    let plugins = plugins.expect("plugins");
+    let plugin = plugins.iter().find(|plugin| plugin.enabled);
+    let plugin = plugin.expect("one that is on").id;
+    rules.add_plugin(plugin, PageRules::default(), Arc::new(|| true));
+    let all = HiddenDetails {
+        title: true,
+        description: true,
+        cast: true,
+        chapters: true,
+    };
+    let hidden = [&series, &heat].map(|id| (id.parse().expect("id"), all));
+    let admin_user = admin_id.parse().expect("id");
+    rules.set_hidden_items(plugin, admin_user, HiddenItems::from(hidden));
+    let mut leaks = Vec::new();
+    for uri in &answers {
+        let body = get(&admin, uri).await;
+        leaks.extend(secrets(&body).into_iter().map(|secret| (uri, secret)));
+    }
+    assert!(leaks.is_empty(), "{leaks:#?}");
+
+    // What a search leaves out is not counted either, and leaves no hole.
+    let found = |body: &serde_json::Value, list: &str| {
+        let items = body[list].as_array().expect("a list");
+        let names = items
+            .iter()
+            .map(|item| item["Name"].as_str().expect("name").to_owned());
+        (body["TotalRecordCount"].as_i64(), names.collect::<Vec<_>>())
+    };
+    let ronin_alone = (Some(1), vec!["Ronin goes Sour".to_owned()]);
+    for (uri, list) in [
+        ("/Items?searchTerm=sour&recursive=true", "Items"),
+        ("/Items?searchTerm=sour&recursive=true&limit=1", "Items"),
+        ("/UserItems/Resume?searchTerm=sour&limit=1", "Items"),
+        ("/Search/Hints?searchTerm=sour", "SearchHints"),
+    ] {
+        assert_eq!(found(&get(&admin, uri).await, list), ronin_alone, "{uri}");
+    }
+    let second = get(&admin, "/UserItems/Resume?searchTerm=sour&startIndex=1").await;
+    assert_eq!(found(&second, "Items"), (Some(1), Vec::new()));
+    // The versions are still told apart, and played by what they were.
+    let after = get(&admin, &sources).await;
+    let of = |body: &serde_json::Value, field: &str| -> Vec<serde_json::Value> {
+        let sources = body["MediaSources"].as_array().expect("sources");
+        sources.iter().map(|source| source[field].clone()).collect()
+    };
+    for field in ["Id", "Container", "Protocol", "SupportsDirectPlay", "ETag"] {
+        assert_eq!(of(&after, field), of(&before, field), "{field}");
+    }
+    assert_eq!(of(&after, "Name"), ["Version 1", "Version 2"]);
+    // Each sees the same session by their own rules.
+    let as_admin = get(&admin, "/Sessions").await.to_string();
+    assert!(as_admin.contains(r#""Name":"Episode 2""#), "{as_admin}");
+    assert!(as_admin.contains(r#""Name":"Movie""#), "{as_admin}");
+    let as_ben = secrets(&get(&ben, "/Sessions").await);
+    assert_eq!(as_ben, ["Sour Secret", "Hemlig", "Butler", "Heat"]);
+    let log = get(&admin, "/System/ActivityLog/Entries?hasUserId=true").await;
+    assert!(log.to_string().contains("Episode 2"), "{log}");
+    let of_ben = format!("/Items/{episode}?userId={ben_id}");
+    assert_eq!(get(&ben, &of_ben).await["Name"], "Sour Secret");
+
+    // An editor that was shown no cast and "Trailer" keeps both as they were.
+    let trailer = get(&admin, &trailers).await[0].clone();
+    assert_eq!(trailer["Name"], "Trailer");
+    for shown in [
+        &get(&admin, &format!("/Items/{episode}?userId={admin_id}")).await,
+        &trailer,
+    ] {
+        post(&admin, &format!("/Items/{}", id_of(shown)), shown.clone()).await;
+    }
+    rules.set_hidden_items(plugin, admin_user, HiddenItems::new());
+    let people = get(&admin, &format!("/Persons?appearsInItemId={episode}")).await;
+    assert_eq!(people["Items"][0]["Name"], "Ada Actor");
+    assert_eq!(get(&admin, &trailers).await[0]["Name"], trailer_name);
+    // Watched, nothing of it is hidden; its film's trailer neither.
+    rules.set_hidden_items(plugin, admin_user, HiddenItems::from(hidden));
+    for id in [&series, &heat] {
+        post(
+            &admin,
+            &format!("/UserPlayedItems/{id}?userId={admin_id}"),
+            serde_json::json!({}),
+        )
+        .await;
+    }
+    // Those two lists are of what is not watched.
+    let lists = ["/Movies", "/UserItems/Resume"];
+    let others = answers.iter();
+    for uri in others.filter(|uri| !lists.iter().any(|list| uri.starts_with(list))) {
+        assert!(!secrets(&get(&admin, uri).await).is_empty(), "{uri}");
+    }
 }
 
 /// Creates `name` with the policy member `limit.0` set to `limit.1`, through

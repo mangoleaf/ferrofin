@@ -9,7 +9,7 @@ use ferrofin_model::dto::BaseItemDto;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::page_rules::{
     HiddenDetails, HiddenItems, IsRunning, ItemLink, PageRuleStore, PageRules, hidden_details,
-    hidden_season_title, hidden_title,
+    hidden_season_title, hidden_title, hide_in_chapters, hide_in_sources, hide_in_streams,
 };
 use ferrofin_traits::plugins::PluginManager;
 use uuid::Uuid;
@@ -37,6 +37,25 @@ pub(crate) fn hide_details(dto: &mut BaseItemDto, item: &BaseItemEntity, hidden:
         if !by_series {
             dto.name = Some(title);
         }
+        // Files and trailers are mostly called like the item.
+        dto.path = None;
+        if let Some(streams) = &mut dto.media_streams {
+            hide_in_streams(streams, item);
+        }
+        for trailer in dto.remote_trailers.iter_mut().flatten() {
+            trailer.name = Some("Trailer".to_owned());
+        }
+    }
+    if let Some(sources) = &mut dto.media_sources {
+        hide_in_sources(sources, item, hidden);
+    }
+    if let Some(chapters) = &mut dto.chapters {
+        hide_in_chapters(chapters, hidden);
+    }
+    if hidden.cast
+        && let Some(people) = &mut dto.people
+    {
+        people.clear();
     }
     if hidden.description {
         dto.overview = None;
@@ -122,11 +141,15 @@ impl PageRuleStore for FerrofinPageRuleStore {
         });
     }
 
-    fn hidden_from_anyone(&self, item: &BaseItemEntity) -> HiddenDetails {
+    fn hidden_from_anyone(
+        &self,
+        item: &BaseItemEntity,
+        owner: Option<&BaseItemEntity>,
+    ) -> HiddenDetails {
         let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
         let users = entries.iter().flat_map(|entry| entry.rules.hidden.values());
         users
-            .map(|rules| hidden_details(rules, item))
+            .map(|rules| hidden_details(rules, item, owner))
             .fold(HiddenDetails::default(), |all, one| all | one)
     }
 
@@ -225,15 +248,17 @@ mod tests {
         };
         let title = HiddenDetails {
             title: true,
-            description: false,
+            ..HiddenDetails::default()
         };
         let hide = |hidden| HiddenItems::from([(Uuid::from_u128(10), hidden)]);
         let hidden = async || -> Vec<HiddenDetails> {
             let rules = store.in_effect().await.expect("the rules");
             let of_user = rules.iter().filter_map(|rules| rules.hidden.get(&user));
-            of_user.map(|rules| hidden_details(rules, &film)).collect()
+            of_user
+                .map(|rules| hidden_details(rules, &film, None))
+                .collect()
         };
-        assert!(store.hidden_from_anyone(&film).is_empty());
+        assert!(store.hidden_from_anyone(&film, None).is_empty());
         store.set_hidden_items(ids[0], user, hide(title));
         assert_eq!(names().await, ["One", "Two"]);
         store.set_item_links(ids[0], rules("Three").item_links);
@@ -247,8 +272,8 @@ mod tests {
         // Off, it hides nothing; what was loaded before is still not saved.
         plugins.disable_plugin(ids[0]).await.expect("disabled");
         assert_eq!(hidden().await, []);
-        assert_eq!(store.hidden_from_anyone(&film), title);
+        assert_eq!(store.hidden_from_anyone(&film, None), title);
         store.set_hidden_items(ids[0], user, HiddenItems::new());
-        assert!(store.hidden_from_anyone(&film).is_empty());
+        assert!(store.hidden_from_anyone(&film, None).is_empty());
     }
 }

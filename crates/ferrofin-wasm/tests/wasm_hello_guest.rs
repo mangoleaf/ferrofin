@@ -1200,6 +1200,8 @@ async fn a_real_guest_hides_what_its_viewer_has_not_seen() {
     let all = HiddenDetails {
         title: true,
         description: true,
+        cast: true,
+        chapters: true,
     };
     let rules = Arc::new(HiddenItems::from([(series, all)]));
     assert_eq!(hidden().await, Some([(ada, rules)].into()));

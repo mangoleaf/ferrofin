@@ -849,7 +849,7 @@ pub(crate) async fn get_items(
     if let Some(next_up) = next_up_view_result(&state, &internal, &options).await? {
         return Ok(Json(next_up));
     }
-    let mut result = state.library.query_items(&internal).await?;
+    let mut result = query_items(&state, &internal).await?;
     sort_items_by_request(&internal, &mut result.items);
     if let Some(search) = &search {
         return search
@@ -1139,6 +1139,10 @@ impl ProviderSearch {
             }
             None => items,
         };
+        let items = match internal.user.as_deref() {
+            Some(user) => state.dto.with_titles_shown(items, user).await?,
+            None => items,
+        };
         let (total, page) = self.rank_and_page(items);
         // No second pass: visibility was applied above, or there is no user.
         let dtos = state
@@ -1186,6 +1190,36 @@ impl ProviderSearch {
         }
         (total, items)
     }
+}
+
+/// The rows of `query`. A search by name leaves out the items whose title
+/// plugins hide from its user, which finding them would tell; so their count and
+/// page come after that, and the query has neither.
+async fn query_items(
+    state: &AppState,
+    query: &InternalItemsQuery,
+) -> Result<QueryResult<BaseItemEntity>, ApiError> {
+    let (Some(_), Some(user)) = (&query.search_term, query.user.as_deref()) else {
+        return Ok(state.library.query_items(query).await?);
+    };
+    if !crate::hidden::hides_from(state, Some(user)).await? {
+        return Ok(state.library.query_items(query).await?);
+    }
+    let all = InternalItemsQuery {
+        start_index: None,
+        limit: None,
+        ..query.clone()
+    };
+    let found = state.library.query_items(&all).await?.items;
+    let mut shown = state.dto.with_titles_shown(found, user).await?;
+    let total = i32::try_from(shown.len()).unwrap_or(i32::MAX);
+    let start = query.start_index.unwrap_or(0).max(0);
+    shown.drain(..usize::try_from(start).unwrap_or(0).min(shown.len()));
+    // A negative limit is none, as it is to the database.
+    if let Some(limit) = query.limit.and_then(|limit| usize::try_from(limit).ok()) {
+        shown.truncate(limit);
+    }
+    Ok(QueryResult::new(Some(start), Some(total), shown))
 }
 
 /// v12.4 `GetItems`' search-provider step (ItemsController.cs:353-379, 389-390,
@@ -2239,7 +2273,7 @@ async fn get_resume_items(
         internal.parent_id = parent;
     }
 
-    let result = state.library.query_items(&internal).await?;
+    let result = query_items(&state, &internal).await?;
     let dtos = state
         .dto
         .get_base_item_dtos(

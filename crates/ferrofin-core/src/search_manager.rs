@@ -23,6 +23,7 @@ use ferrofin_model::entities::ImageType;
 use ferrofin_model::querying::QueryResult;
 use ferrofin_model::search::{SearchHint, SearchQuery};
 use ferrofin_traits::drawing::ImageProcessor;
+use ferrofin_traits::dto::DtoService;
 use ferrofin_traits::options::ItemImageInfo;
 use ferrofin_util::directory_path::DirectoryPath;
 use uuid::Uuid;
@@ -43,6 +44,9 @@ pub struct FerrofinSearchManager {
     /// The internal metadata directory, the only place a Live TV hint's image
     /// file is opened from.
     metadata_root: Option<DirectoryPath>,
+    /// Knows what plugins hide from a user
+    /// ([`Self::with_hidden_details`]).
+    details: Option<Arc<dyn DtoService>>,
 }
 
 impl std::fmt::Debug for FerrofinSearchManager {
@@ -68,7 +72,16 @@ impl FerrofinSearchManager {
             users,
             images: None,
             metadata_root: None,
+            details: None,
         }
+    }
+
+    /// Attaches the service that knows what plugins hide from a user, so that a
+    /// hint does not tell a hidden title. Without it none is hidden.
+    #[must_use]
+    pub fn with_hidden_details(mut self, details: Arc<dyn DtoService>) -> Self {
+        self.details = Some(details);
+        self
     }
 
     /// Attaches the internal metadata directory, the only place a Live TV
@@ -687,12 +700,15 @@ impl SearchManager for FerrofinSearchManager {
             .items
             .get_item_list(&Self::item_query(
                 query,
-                user.map(Arc::new),
+                user.clone().map(Arc::new),
                 include,
                 exclude,
                 ids,
             ))
             .await?;
+        if let (Some(details), Some(user)) = (&self.details, &user) {
+            items = details.with_titles_shown(items, user).await?;
+        }
         // `OrderByDescending(hint => candidateScores.GetValueOrDefault(id, 0f))`:
         // a stable sort, so rows of one score keep the repository's order.
         let score = |row: &BaseItemEntity| {
