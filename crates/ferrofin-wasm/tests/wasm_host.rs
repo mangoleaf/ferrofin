@@ -890,6 +890,36 @@ async fn a_guest_waiting_on_a_wasi_clock_is_held_to_the_call_deadline() {
     }
 }
 
+/// The ticks that end a call come whenever it began: one that comes early in a
+/// call does not end it.
+#[tokio::test]
+async fn a_call_is_never_cut_short_of_its_time() {
+    let dir = tempfile::tempdir().unwrap();
+    // Calls of 0.2 s, one after the other for 1.6 s. They wait in a loop, as a
+    // guest is stopped only where it loops or enters a function.
+    let nap = "(call $block (call $subscribe-duration (i64.const 10000000)))";
+    let wat = clock_sleeper_wat();
+    assert_eq!(wat.matches(nap).count(), 1);
+    let wat = wat.replace(
+        nap,
+        "(i32.store (i32.const 780) (i32.const 20))
+          (loop $more
+            (call $block (call $subscribe-duration (i64.const 10000000)))
+            (i32.store (i32.const 780) (i32.sub (i32.load (i32.const 780)) (i32.const 1)))
+            (br_if $more (i32.load (i32.const 780))))",
+    );
+    write_fixture(dir.path(), "sleeper", &wat);
+    let path = dir.path().to_path_buf();
+    let host = tokio::task::spawn_blocking(move || WasmPluginHost::load(&path, &tight_settings()))
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..8 {
+        let nap = host.plugins()[0].run_task_for_test("nap!".to_owned());
+        nap.await.expect("a call of 0.2 s has 1 s");
+    }
+}
+
 #[test]
 fn a_descriptor_waiting_on_a_wasi_clock_cannot_hang_loading() {
     let dir = tempfile::tempdir().unwrap();

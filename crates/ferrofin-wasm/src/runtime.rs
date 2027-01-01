@@ -54,7 +54,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use tracing::warn;
-use wasmtime::{Engine, Store, StoreLimitsBuilder};
+use wasmtime::{Engine, Store, StoreLimitsBuilder, UpdateDeadline};
 
 use crate::access::Caller;
 use crate::bindings::{HostState, types};
@@ -85,10 +85,10 @@ pub const TABLE_ELEMENTS_PER_PLUGIN: usize = 500_000;
 /// a handful (main module + WASI adapters); 64 is generous headroom.
 pub const INSTANCES_PER_PLUGIN: usize = 64;
 
-/// How often the epoch ticker advances the engine epoch. One tick is the
-/// resolution of the call deadline; 1 s keeps the ticker negligible while
-/// making `FERROFIN_WASM_CALL_TIMEOUT_SECS` map 1:1 onto ticks.
-pub const EPOCH_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often the epoch ticker advances the engine epoch, which is when a
+/// running guest's deadline is looked at: a call that overruns is interrupted
+/// up to one tick early.
+pub const EPOCH_TICK: Duration = Duration::from_millis(100);
 
 /// How many of a plugin's `queue_capacity` command slots its web requests
 /// may hold at once, queued or running: half, and at least one (owner
@@ -121,10 +121,9 @@ pub struct WebSlot {
 ///
 /// [`InstanceSpec::arm_deadline`] sets it as each guest call (or
 /// instantiation) starts; the runtime thread clears it between calls. A
-/// waiter declares the call lost once it outlives that deadline by the grace,
-/// which must exceed one [`EPOCH_TICK`]: a guest within its budget is
-/// interrupted within a tick of its deadline and every bounded host wait is
-/// held to the deadline, so only a wait that ignores it is ever declared lost.
+/// waiter declares the call lost once it outlives that deadline by the grace:
+/// a running guest is interrupted about at its deadline and every bounded host
+/// wait is held to it, so only a wait that ignores it is ever declared lost.
 #[derive(Debug)]
 pub struct CallWatch {
     deadline: std::sync::Mutex<Option<Instant>>,
@@ -427,8 +426,8 @@ pub struct InstanceSpec {
     pub plugin_id: String,
     /// Linear-memory ceiling in bytes.
     pub memory_limit_bytes: usize,
-    /// Guest-call deadline in epoch ticks (1 tick = [`EPOCH_TICK`]).
-    pub timeout_ticks: u64,
+    /// The time budget of one guest call, in seconds.
+    pub timeout_secs: u32,
     /// Where each guest call's deadline is published for the watchdog.
     pub watch: Arc<CallWatch>,
     /// The blocking HTTP clients behind `http-fetch`, which hold the private
@@ -477,7 +476,7 @@ impl InstanceSpec {
                 .build(),
             memory_limit_bytes: self.memory_limit_bytes,
             http: Arc::clone(&self.http),
-            http_timeout: std::time::Duration::from_secs(self.timeout_ticks),
+            http_timeout: Duration::from_secs(self.timeout_secs.into()),
             state_path: self.state_path.clone(),
             egress: Arc::clone(&self.egress),
             state_total_cap: self.state_total_cap,
@@ -494,6 +493,15 @@ impl InstanceSpec {
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|state| &mut state.limits);
+        // Ticks are not counted: they come whenever the call began.
+        store.epoch_deadline_callback(|call| {
+            let has_time = Instant::now() + EPOCH_TICK < call.data().call_deadline;
+            Ok(if has_time {
+                UpdateDeadline::Continue(1)
+            } else {
+                UpdateDeadline::Interrupt
+            })
+        });
         // Instantiation itself runs guest code (start sections, allocators),
         // so it gets a deadline too. Loading's identity calls share it.
         self.arm_deadline(&mut store);
@@ -501,16 +509,15 @@ impl InstanceSpec {
         Ok((store, guest))
     }
 
-    /// Starts a guest call's time budget of [`timeout_ticks`](Self::timeout_ticks)
-    /// [`EPOCH_TICK`]s: the epoch deadline that interrupts wasm code (to
-    /// within one tick), and the wall-clock instant that caps the guest's
-    /// WASI clock waits and bounded host waits (host code, which epochs never
-    /// interrupt; see [`DeadlineClocks`](crate::bindings::DeadlineClocks)).
+    /// Starts a guest call's time budget of [`timeout_secs`](Self::timeout_secs):
+    /// the instant at which wasm code is interrupted (up to one [`EPOCH_TICK`]
+    /// early; late only if the ticker is) and that caps the guest's WASI clock
+    /// waits and bounded host waits (host code, which epochs never interrupt;
+    /// see [`DeadlineClocks`](crate::bindings::DeadlineClocks)).
     /// The instant is also published on the [`watch`](Self::watch).
     pub fn arm_deadline(&self, store: &mut Store<HostState>) {
-        store.set_epoch_deadline(self.timeout_ticks);
-        let budget =
-            EPOCH_TICK.saturating_mul(u32::try_from(self.timeout_ticks).unwrap_or(u32::MAX));
+        store.set_epoch_deadline(1);
+        let budget = Duration::from_secs(self.timeout_secs.into());
         let now = Instant::now();
         // Unrepresentable only for a budget of centuries; fail closed (no waits).
         let deadline = now.checked_add(budget).unwrap_or(now);

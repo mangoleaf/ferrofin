@@ -2162,10 +2162,9 @@ pub const SESSION_IDLE_HOURS_RANGE: RangeInclusive<u32> = 1..=168;
 pub const WASM_CALL_TIMEOUT_SECS_RANGE: RangeInclusive<u32> = 1..=600;
 
 /// The seconds past a WASM plugin call's deadline before the call is lost
-/// (`wasm_call_grace_secs`): from 2, above the 1 s epoch tick, since a call
-/// within its budget ends within about a tick of its deadline (the ticker
-/// can run late, and the trap and reply take their time); to 600, the
-/// longest a call may run.
+/// (`wasm_call_grace_secs`): from 2, since a call within its budget ends about
+/// at its deadline (the epoch ticker can run late, and the trap and reply take
+/// their time); to 600, the longest a call may run.
 pub const WASM_CALL_GRACE_SECS_RANGE: RangeInclusive<u32> = 2..=600;
 
 /// The MiB of memory one WASM plugin may grow to (`wasm_memory_limit_mb`).
@@ -4967,7 +4966,7 @@ mod tests {
         assert_eq!(cfg.wasm_call_grace_secs, Some(30), "file applies");
         assert_eq!(cfg.wasm_memory_limit_mb, Some(256), "file applies");
 
-        // The grace never drops to the 1 s epoch tick: 1 is clamped to 2.
+        // The grace leaves room for a late interrupt: 1 is clamped to 2.
         let env = FakeEnv::new().with("FERROFIN_WASM_CALL_GRACE_SECS", "1");
         let cfg = Config::load_from(Cli::default(), &env).unwrap();
         assert_eq!(cfg.wasm_call_grace_secs, Some(2));
