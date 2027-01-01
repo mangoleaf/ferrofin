@@ -1,0 +1,7 @@
+-- 0066: nothing on SQLite; on PostgreSQL it adds FerrofinIX_BaseItems_SeriesKeys, the type, series key and library of every item that has a series key, by id.
+--
+-- The PostgreSQL migration of this number says what the index is for there: the join of a user's
+-- UserData rows to the items of a series. SQLite needs no index for it: the statements that make
+-- that join (`next_up_series_keys_sql`, `push_series_date_played`) tell SQLite with a `CROSS JOIN`
+-- to start from the user's rows and read the item of each by its primary key, so it never reads
+-- every episode for them.
