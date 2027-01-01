@@ -521,6 +521,16 @@ jobs:
           esac
           rm -r "dist/$name"
           ls -l dist
+      # The same x86_64 binary as an AppImage too (scripts/appimage.sh: pinned runtime, the
+      # licenses inside). An extra format: when it fails, the tarball and the .deb still ship.
+      - name: AppImage
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -eu
+          sudo apt-get install -y --no-install-recommends squashfs-tools
+          scripts/appimage.sh target/x86_64-unknown-linux-gnu/release/ferrofin-server dist
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ferrofin-${{ matrix.target }}
@@ -559,6 +569,9 @@ jobs:
               *.tar.gz) tar xzf "$f" -C unpacked ;;
               *.zip) unzip -q "$f" -d unpacked ;;
               *.deb) dpkg-deb -x "$f" "unpacked/$(basename "$f" .deb)" ;;
+              # Artifacts lose the exec bit; the AppImage unpacks itself, no FUSE needed.
+              *.AppImage) chmod +x "$f"; mkdir "unpacked/${f##*/}"
+                          (cd "unpacked/${f##*/}" && "$OLDPWD/$f" --appimage-extract > /dev/null) ;;
             esac
           done
           find unpacked -type f \( -name ferrofin-server -o -name ferrofin-server.exe \) -print0 \
