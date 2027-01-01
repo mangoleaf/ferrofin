@@ -3,6 +3,7 @@ python3 -m unittest discover -s scripts/tests -p 'test_*.py'."""
 import importlib.util
 import json
 from pathlib import Path
+import re
 import unittest
 from unittest.mock import patch
 
@@ -197,6 +198,7 @@ class Collect(unittest.TestCase):
         jobs = [job("clippy", "2026-10-20T10:00:09Z", "2026-10-20T10:05:00Z"),
                 job("lint-tests (1)", "2026-10-20T10:00:05Z", "2026-10-20T10:12:00Z"),
                 job("lint-tests (2)", "2026-10-20T10:00:07Z", "2026-10-20T10:14:00Z"),
+                job("postgres (17)", "2026-10-20T10:00:03Z", "2026-10-20T10:03:00Z"),
                 job("lint", "2026-10-20T10:14:04Z", "2026-10-20T10:14:10Z"),
                 job("coverage-shard (core)", "2026-10-20T10:00:02Z", "2026-10-20T10:09:00Z"),
                 job("coverage", "2026-10-20T10:09:03Z", "2026-10-20T10:09:05Z"),
@@ -204,9 +206,16 @@ class Collect(unittest.TestCase):
         run = {"id": 3, "created_at": "2026-10-20T10:00:00Z", "run_started_at": "2026-10-20T10:00:00Z"}
         with patch.object(ci_timings, "gh", return_value=json.dumps({"jobs": jobs})):
             _, samples = ci_timings.collect([run])
-        self.assertEqual(samples["lint"], {"total": [6.0], "span": [845.0]})  # 10:00:05 -> 10:14:10
+        self.assertEqual(samples["lint"], {"total": [6.0], "span": [847.0]})  # 10:00:03 -> 10:14:10
         self.assertEqual(samples["coverage"], {"total": [2.0], "span": [543.0]})  # 10:00:02 -> 10:09:05
         self.assertNotIn("span", samples["coverage-shard (core)"])  # only aggregate checks get one
+
+    def test_groups_are_the_jobs_ci_yml_gates(self):
+        workflow = (Path(__file__).parents[2] / ".github/workflows" / ci_timings.WORKFLOW).read_text()
+        for check, gated in ci_timings.GROUPS.items():
+            needs = re.search(rf"^  {check}:\n(?:    .*\n)*?    needs: \[?(.*?)\]?$", workflow, re.M)
+            self.assertIsNotNone(needs, f"{check} has no `needs:` on one line")
+            self.assertCountEqual(needs[1].split(", "), gated, check)
 
 
 class SuccessfulRuns(unittest.TestCase):

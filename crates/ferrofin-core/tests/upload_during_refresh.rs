@@ -18,11 +18,13 @@ use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinServerApplicationPaths,
     FerrofinServerConfigurationManager, FerrofinVirtualFolderManager, LibraryScanner,
 };
-use ferrofin_db::Database;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
+use ferrofin_db::{Database, sql};
 use ferrofin_model::configuration::{ImageOption, LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
+use ferrofin_model::providers::RemoteImageInfo;
 use ferrofin_providers::image_save::ImageFileSaver;
 use ferrofin_providers::{LocalProviderManager, TmdbClient};
 use ferrofin_traits::error::ServiceError;
@@ -160,17 +162,25 @@ impl DynamicMetadataProvider for Plugin {
         Ok(None)
     }
 
+    fn image_types(&self, _: &str) -> &[ImageType] {
+        std::slice::from_ref(&self.image.0)
+    }
+
     async fn images(
         &self,
         _: &DynamicMetadataLookup,
-        wanted: &[ImageType],
-    ) -> Result<Vec<(ImageType, Vec<u8>)>, ServiceError> {
-        let (image_type, path) = self.image;
-        if !wanted.contains(&image_type) {
-            return Ok(Vec::new());
-        }
+    ) -> Result<Vec<RemoteImageInfo>, ServiceError> {
+        Ok(vec![RemoteImageInfo {
+            type_: self.image.0,
+            url: Some(self.image.1.to_owned()),
+            ..RemoteImageInfo::default()
+        }])
+    }
+
+    async fn download_image(&self, _: &str) -> Result<Option<Vec<u8>>, ServiceError> {
+        let path = self.image.1;
         self.reach(path).await;
-        Ok(vec![(image_type, self.tmdb.image(path).into_bytes())])
+        Ok(Some(self.tmdb.image(path).into_bytes()))
     }
 }
 
@@ -258,8 +268,7 @@ impl Library {
             file.as_path()
         };
         let item = derive_item_id(kind, &path.to_string_lossy()).expect("id");
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let folders: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("default"))
@@ -576,10 +585,10 @@ async fn a_failed_read_of_the_stored_images_makes_no_uploads() {
     library.scanner.scan_all().await.expect("scan");
     // One row that cannot be read fails the read of its whole window.
     let other = derive_item_id(BaseItemKind::Movie, &other.to_string_lossy()).expect("id");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItemImageInfos"
-           ("Id", "ItemId", "ImageType", "Path", "Width", "Height")
-           VALUES (?1, ?2, 0, '/none.jpg', 'unreadable', 0)"#,
+           ("Id", "ItemId", "ImageType", "Path", "DateModified", "Width", "Height")
+           VALUES (?1, ?2, 0, '/none.jpg', 'not a date', 0, 0)"#,
     )
     .bind(guid_to_db(Uuid::new_v4()))
     .bind(guid_to_db(other))

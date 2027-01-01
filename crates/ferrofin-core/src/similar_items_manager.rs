@@ -693,16 +693,16 @@ impl FerrofinSimilarItemsManager {
         } else {
             &options.similar_item_provider_order
         };
-        let mut remote: Vec<Arc<dyn RemoteSimilarItemsProvider>> = candidates
-            .into_iter()
-            .filter(|p| {
-                options
-                    .similar_item_providers
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(p.name()))
-            })
-            .map(Arc::clone)
-            .collect();
+        let mut remote: Vec<Arc<dyn RemoteSimilarItemsProvider>> = Vec::new();
+        for provider in candidates {
+            let ticked = options
+                .similar_item_providers
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(provider.name()));
+            if ticked && provider.is_enabled().await {
+                remote.push(Arc::clone(provider));
+            }
+        }
         remote.sort_by_key(|p| provider_rank(order, p.name()));
         // C# `GetConfiguredSimilarProviderOrder` returns `int.MaxValue` for a
         // provider absent from a non-empty order list, i.e. LAST — not first.
@@ -1083,7 +1083,9 @@ impl FerrofinSimilarItemsManager {
     }
 
     /// `{cache}/{provider}-similar-{type}/{itemId:N}.json`, lowercased exactly
-    /// as C# `GetSimilarItemsCachePath` builds it.
+    /// as C# `GetSimilarItemsCachePath` builds it. A plugin names its provider,
+    /// so what no folder can be called is replaced: the name stays one folder of
+    /// the cache.
     fn cache_path(&self, provider_name: &str, seed: &BaseItemEntity) -> Option<PathBuf> {
         let root = self.cache_dir.as_ref()?;
         let type_name = seed.type_.rsplit('.').next()?;
@@ -1091,7 +1093,7 @@ impl FerrofinSimilarItemsManager {
         Some(
             root.join(format!(
                 "{}-similar-{}",
-                provider_name.to_lowercase(),
+                ferrofin_util::path_helper::get_valid_filename(&provider_name.to_lowercase()),
                 type_name.to_lowercase()
             ))
             .join(format!("{}.json", id.simple())),
@@ -2321,6 +2323,63 @@ mod tests {
         );
     }
 
+    /// Remote matches with the same score come by id, whatever order their rows
+    /// were stored in.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn remote_matches_with_one_score_come_by_id(#[values(false, true)] reversed: bool) {
+        let db = test_db().await;
+        let library = Uuid::from_u128(0x9ab_cde);
+        let seed = Uuid::from_u128(0x921);
+        seed_movie_in(&db, seed, "Alien", "SciFi", Some(library)).await;
+        let mut matches = [0x922, 0x923, 0x924].map(Uuid::from_u128);
+        let references = matches
+            .iter()
+            .map(|id| SimilarItemReference {
+                provider_name: "Tmdb".to_owned(),
+                provider_id: id.simple().to_string(),
+                score: Some(0.5),
+            })
+            .collect();
+        if reversed {
+            matches.reverse();
+        }
+        for id in matches {
+            // No genre overlap, so only the remote provider can surface it.
+            seed_movie_in(&db, id, "Solaris", "Drama", Some(library)).await;
+            FerrofinItemPersistenceService::new(db.clone())
+                .save_provider_id(id, "Tmdb", &id.simple().to_string())
+                .await
+                .expect("save id");
+        }
+        let mgr = manager(&db).with_remote_providers(
+            vec![Arc::new(FakeRemote {
+                name: "TheMovieDb",
+                kind: BaseItemKind::Movie,
+                references,
+                cache: None,
+                calls: Arc::default(),
+            })],
+            Arc::new(FakeFolders {
+                library_id: library,
+                providers: vec!["TheMovieDb".to_owned()],
+            }),
+        );
+        let similar = mgr
+            .get_similar_items(seed, &[], None, &DtoOptions::default(), None)
+            .await
+            .expect("similar")
+            .expect("seed resolves");
+        matches.sort_unstable();
+        assert_eq!(
+            similar.iter().map(|row| &row.id).collect::<Vec<_>>(),
+            matches
+                .map(ferrofin_db::store::guid_to_db)
+                .iter()
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[tokio::test]
     async fn a_failing_local_scorer_is_logged_and_the_remote_matches_still_answer() {
         // C# `GetSimilarItemsAsync` runs each provider inside a catch that logs
@@ -2640,6 +2699,63 @@ mod tests {
                 id.simple()
             )))
         );
+        // A plugin's name, which may be anything, stays one folder in there.
+        assert_eq!(
+            mgr.cache_path("../../Etc", &seed),
+            Some(PathBuf::from(format!(
+                "/cache/.. .. etc-similar-movie/{}.json",
+                id.simple()
+            )))
+        );
+    }
+
+    /// A remote provider of a disabled plugin.
+    struct SwitchedOff;
+
+    #[async_trait]
+    impl RemoteSimilarItemsProvider for SwitchedOff {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn name(&self) -> &str {
+            "Off"
+        }
+        fn supports(&self, _item_kind: BaseItemKind) -> bool {
+            true
+        }
+        async fn is_enabled(&self) -> bool {
+            false
+        }
+        async fn similar_items_page(
+            &self,
+            _seed: &BaseItemEntity,
+            _seed_provider_ids: &HashMap<String, String>,
+            _query: &SimilarItemsQuery,
+            _page: i32,
+        ) -> SimilarItemsPage {
+            panic!("a disabled provider was asked")
+        }
+    }
+
+    /// Upstream never loads a disabled plugin's provider, so what is cached of
+    /// it is not used either: the plan leaves it out.
+    #[tokio::test]
+    async fn a_ticked_provider_that_is_disabled_is_not_planned() {
+        let db = test_db().await;
+        let library = Uuid::from_u128(0x9ab_cea);
+        let mgr = manager(&db).with_remote_providers(
+            vec![Arc::new(SwitchedOff)],
+            Arc::new(FakeFolders {
+                library_id: library,
+                providers: vec!["Off".to_owned(), "Local Genre/Tag".to_owned()],
+            }),
+        );
+        let seed = BaseItemEntity {
+            type_: stored_type_name(BaseItemKind::Movie).unwrap().to_owned(),
+            top_parent_id: Some(ferrofin_db::store::guid_to_db(library)),
+            ..Default::default()
+        };
+        let plan = mgr.similarity_plan(&seed, BaseItemKind::Movie).await;
+        assert!(plan.remote.is_empty());
+        assert_eq!(plan.local_order, 0);
     }
 
     #[tokio::test]

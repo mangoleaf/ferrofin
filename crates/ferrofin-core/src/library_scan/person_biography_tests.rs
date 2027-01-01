@@ -110,6 +110,7 @@ async fn a_person_is_asked_for_a_biography_once_and_only_until_refreshed() {
         id,
         needs_details: true,
         image_url: None,
+        image_from_plugin: false,
         provider_id: tmdb_id,
     };
     // Ada is credited three times (three roles, the first without a TMDB

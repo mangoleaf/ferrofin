@@ -21,11 +21,12 @@ async fn the_port_answers_while_starting_then_serves_the_router() {
         .build()
         .expect("client");
     for _ in 0..boot::BOOT_ATTEMPTS {
-        let config = Config {
+        let config = boot::on_test_database(Config {
             server_name: boot::unique_name("ferrofin-startup"),
             port: boot::free_port(),
             ..Config::test_stub(tmp.path())
-        };
+        })
+        .await;
         let base = format!("http://127.0.0.1:{}", config.port);
         let name = config.server_name.clone();
         let run_config = config.clone();

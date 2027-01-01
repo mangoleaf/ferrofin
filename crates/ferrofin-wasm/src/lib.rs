@@ -21,9 +21,24 @@
 //! deadlines the plugin until restart ([`runtime::BREAKER_LIMIT`]). The
 //! server never goes down with a plugin.
 
+pub mod access;
 pub mod bindings;
 pub mod capabilities;
+pub mod contract;
+mod hidden_details;
+mod item_links;
+mod media_sources;
+pub mod messages;
+mod own_lists;
+mod page_access;
+mod people;
+pub mod rates;
 pub mod runtime;
+mod surroundings;
+mod tasks;
+mod watch_state;
+
+pub use contract::{PLUGIN_ABI, SUPPORTED_ABIS};
 
 /// The hand-written canonical-ABI component implementing the [`PLUGIN_ABI`]
 /// world, as WAT text — the shared test fixture for
@@ -38,25 +53,35 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use tracing::{error, info, warn};
+use tracing::field::display;
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
-use wasmtime::component::{Component, Linker};
+use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config as WasmConfig, Engine};
 
+use ferrofin_model::entities::ImageType;
+use ferrofin_model::extensions::order_by_language_descending;
+use ferrofin_providers::destination::PrivateAllowList;
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::events::{EventSubscriber, ITEMS_CHANGED, consumer_done};
+use ferrofin_traits::events::{
+    AUTHENTICATION_FAILED, EventSubscriber, ITEMS_CHANGED, PENDING_RESTART, PLUGIN_INSTALLED,
+    PLUGIN_UNINSTALLED, PLUGIN_UPDATED, USER_CREATED, USER_DELETED, USER_LOCKED_OUT,
+    USER_PASSWORD_CHANGED, consumer_done,
+};
+use ferrofin_traits::page_rules::PageRules;
 use ferrofin_traits::plugins::{
     PluginConfigPage, PluginDescriptor, PluginManager, PluginOfferedItemStore, RegisteredPlugin,
 };
 use ferrofin_traits::tasks::{ScanCancel, ScheduledTask, TaskProgress};
 
 use crate::bindings::HostState;
+use crate::bindings::types::PageAccess;
+use crate::contract::{Guest, GuestPre, Refused, abi_version, unsupported_reason};
 use crate::runtime::{EPOCH_TICK, InstanceSpec, RuntimeHandle};
 
-/// The domain events forwarded to every enabled plugin's `on-event` export —
-/// exactly the set the server's event manager publishes today. Extend this list
-/// as new publish sites land (plan §3).
-pub const FORWARDED_EVENTS: [&str; 9] = [
+/// The domain events forwarded to every enabled plugin's `on-event` export,
+/// whatever contract it was built for. A new event goes to [`NEWER_EVENTS`].
+pub const FORWARDED_EVENTS: [&str; 10] = [
     "LibraryChanged",
     "RefreshProgress",
     "PlaybackStart",
@@ -65,8 +90,28 @@ pub const FORWARDED_EVENTS: [&str; 9] = [
     "SessionStarted",
     "SessionEnded",
     "AuthenticationSucceeded",
+    "UserUpdated",
     "TaskCompleted",
 ];
+
+/// The events a plugin built for 0.6.0 or later receives as well. An older
+/// one goes on receiving what it was built for.
+pub const NEWER_EVENTS: [&str; 9] = [
+    USER_CREATED,
+    USER_DELETED,
+    USER_PASSWORD_CHANGED,
+    USER_LOCKED_OUT,
+    AUTHENTICATION_FAILED,
+    PLUGIN_INSTALLED,
+    PLUGIN_UPDATED,
+    PLUGIN_UNINSTALLED,
+    PENDING_RESTART,
+];
+
+/// The event for a saved play state, favorite or like, also for plugins built
+/// for 0.6.0 or later. It never crosses the bus: it is built only while a
+/// plugin that may have it is enabled ([`WasmPluginHost::watch_state_listener`]).
+pub const USER_DATA_SAVED: &str = "UserDataSaved";
 
 /// The bus event a [`FORWARDED_EVENTS`] name is delivered from. A plugin's
 /// `LibraryChanged` is every batch of library changes, unfiltered — the
@@ -103,7 +148,8 @@ pub struct WasmSettings {
     /// Per-plugin event queue depth (`FERROFIN_WASM_EVENT_QUEUE_CAPACITY`,
     /// default 256 — inherits the approved bus-capacity setting). Web
     /// requests may hold at most half of it
-    /// ([`runtime::web_request_slots`]).
+    /// ([`runtime::web_request_slots`]), those without a sign-in half of that
+    /// ([`runtime::anonymous_request_slots`]).
     pub event_queue_capacity: u32,
     /// Per-plugin total KV-state cap in MiB
     /// (`FERROFIN_WASM_STATE_LIMIT_MB`, default 8 — settings/cursors fit
@@ -125,9 +171,11 @@ pub struct WasmSettings {
     /// (`FERROFIN_WASM_SUBTITLE_EXTRACT_MB`, default 10 — generous for SRT
     /// text).
     pub subtitle_extract_mb: u32,
-    /// Plugin ids allowed to reach private/loopback HTTP destinations
-    /// (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`: comma-separated plugin UUIDs, or
-    /// `*` for every plugin). Default empty: private destinations denied.
+    /// The private/loopback HTTP destinations plugins may reach
+    /// (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`, comma-separated): `<plugin
+    /// id>=<host, address or network>` for one destination of one plugin, a
+    /// plugin id alone for all of them, or `*` for all of them and every
+    /// plugin. Default empty: private destinations denied.
     /// KNOWN UX DEBT: UUIDs are hard to audit later — accepting plugin
     /// names here too is a planned improvement.
     pub private_http_allow: Vec<String>,
@@ -245,7 +293,8 @@ impl WasmSettings {
         self
     }
 
-    /// Whether the allowlist grants plugin `id` private-HTTP access.
+    /// Whether the allowlist lets plugin `id` reach every destination, private
+    /// or not: it holds the id alone, or `*`.
     #[must_use]
     pub fn allows_private_http(&self, id: Uuid) -> bool {
         self.private_http_allow.iter().any(|entry| {
@@ -253,6 +302,48 @@ impl WasmSettings {
             entry == "*" || Uuid::parse_str(entry).is_ok_and(|u| u == id)
         })
     }
+
+    /// The private destinations the allowlist names for plugin `id`.
+    #[must_use]
+    pub fn private_destinations(&self, id: Uuid) -> PrivateAllowList {
+        let named: Vec<&str> = self
+            .private_http_allow
+            .iter()
+            .filter_map(|entry| entry.split_once('='))
+            .filter(|(plugin, _)| Uuid::parse_str(plugin.trim()).is_ok_and(|u| u == id))
+            .map(|(_, destination)| destination)
+            .collect();
+        PrivateAllowList::parse(&named.join(",")).0
+    }
+}
+
+/// The entries of `raw` (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`) that allow
+/// nothing because they are malformed, each with the reason, for the
+/// configuration to warn about.
+#[must_use]
+pub fn refused_private_http_entries(raw: &str) -> Vec<(String, &'static str)> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && *entry != "*")
+        .filter_map(|entry| {
+            let (plugin, destination) = match entry.split_once('=') {
+                Some((plugin, destination)) => (plugin.trim(), Some(destination.trim())),
+                None => (entry, None),
+            };
+            let reason = if Uuid::parse_str(plugin).is_err() {
+                "does not start with a plugin id (write <plugin id>=<destination> for each \
+                 destination)"
+            } else {
+                match destination {
+                    None => return None,
+                    Some("") => "names no destination after the `=`",
+                    Some("*") => "names every destination; write the plugin id alone for that",
+                    Some(destination) => PrivateAllowList::parse(destination).1.pop()?.1,
+                }
+            };
+            Some((entry.to_owned(), reason))
+        })
+        .collect()
 }
 
 impl WasmSettings {
@@ -295,6 +386,9 @@ impl WasmSettings {
 pub struct LoadedPlugin {
     /// The `/Plugins` descriptor built from the guest's `descriptor` export.
     pub descriptor: PluginDescriptor,
+    /// The contract version the plugin was built for, one of
+    /// [`SUPPORTED_ABIS`].
+    pub abi: &'static str,
     /// The guest's `default-config` JSON (validated as JSON at load).
     pub default_config: Vec<u8>,
     /// The guest's advertised tasks.
@@ -310,6 +404,12 @@ pub struct LoadedPlugin {
     pub scan_targets: Vec<String>,
     /// The plugin's named-provider identity, when it is one.
     pub provider_info: Option<bindings::types::ProviderDescriptor>,
+    /// The image types it can supply for the kinds of its provider identity.
+    image_types: Vec<ImageType>,
+    /// Whether it answers the Identify dialog (the `identify` world).
+    searches: bool,
+    /// Which optional sources it is.
+    sources: contract::Sources,
     /// The `.wasm` file the plugin was loaded from, under whatever name it was
     /// dropped in as; uninstalling the plugin deletes it.
     pub artifact: std::path::PathBuf,
@@ -320,9 +420,16 @@ pub struct LoadedPlugin {
     /// The plugin's parsed declared-egress policy — the artwork-download
     /// path re-checks it host-side (the guest only names URLs).
     egress: Arc<capabilities::EgressPolicy>,
-    /// Whether the admin granted this plugin private-network HTTP (the
+    /// The kinds of access the plugin has (see [`access::Group`]).
+    pub access: access::Groups,
+    /// Who may open which of the plugin's own pages.
+    page_rules: page_access::PageRules,
+    /// Whether the admin granted this plugin all of the private network (the
     /// grant supersedes declared egress, exactly as in `http-fetch`).
     private_http_allowed: bool,
+    /// The HTTP clients this plugin fetches with, for host-side downloads made
+    /// on its behalf (artwork) too.
+    http: Arc<capabilities::GuestHttp>,
     runtime: RuntimeHandle,
     /// Short-lived snapshot of the enabled flag and configuration for the
     /// event fan-out. Events fire often (`PlaybackProgress` per session per
@@ -341,6 +448,43 @@ pub struct LoadedPlugin {
 const EVENT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl LoadedPlugin {
+    /// Whether the plugin has the access group behind `name`, a host function,
+    /// an export or a forwarded event, or `name` needs none.
+    fn may_use(&self, name: &str) -> bool {
+        access::Group::behind(name).is_none_or(|group| self.access.contains(&group))
+    }
+
+    /// Whether the event `name` goes to the plugin.
+    fn receives(&self, name: &str) -> bool {
+        self.may_use(name) && (FORWARDED_EVENTS.contains(&name) || self.abi != contract::ABI_0_5)
+    }
+
+    /// Whether the plugin is enabled, and its configuration, read again once
+    /// they are older than [`EVENT_CACHE_TTL`].
+    async fn event_state(&self, plugin_manager: &dyn PluginManager) -> (bool, Arc<str>) {
+        if let Some(state) = self.cached_event_state() {
+            return state;
+        }
+        let id = self.descriptor.id;
+        let enabled = matches!(
+            plugin_manager.get_plugin(id).await,
+            Ok(Some(descriptor)) if descriptor.enabled
+        );
+        let config: Arc<str> = if enabled {
+            plugin_manager
+                .get_plugin_configuration(id)
+                .await
+                .map_or_else(
+                    |_| Arc::from("{}"),
+                    |bytes| String::from_utf8_lossy(&bytes).into(),
+                )
+        } else {
+            Arc::from("{}")
+        };
+        self.store_event_state(enabled, Arc::clone(&config));
+        (enabled, config)
+    }
+
     /// Drives `run-task` directly with an empty config snapshot, bypassing
     /// the enabled-flag gate — a test seam for exercising containment paths
     /// (traps, deadlines, the limiter, the breaker) that the fixture exposes
@@ -348,7 +492,10 @@ impl LoadedPlugin {
     /// [`ScheduledTask`] adapter.
     #[doc(hidden)]
     pub async fn run_task_for_test(&self, task_id: String) -> Result<(), String> {
-        self.runtime.run_task(task_id, String::from("{}")).await
+        self.runtime
+            .run_task(task_id, None, String::from("{}"))
+            .await
+            .map(|_| ())
     }
 
     /// Drives `handle-request` directly with an empty config — the same
@@ -388,17 +535,15 @@ impl LoadedPlugin {
 /// The loaded plugin set plus the shared engine machinery.
 pub struct WasmPluginHost {
     plugins: Vec<Arc<LoadedPlugin>>,
+    /// The files built for a contract version this build does not speak:
+    /// listed, never started.
+    unsupported: Vec<RegisteredPlugin>,
     /// One cell shared by every plugin's `HostState` (and every rebuild):
     /// filling it arms `query-items`/`write-media-segments` host functions.
     collaborators: Arc<std::sync::OnceLock<capabilities::Collaborators>>,
     /// The resolved host settings — kept for host-side work done outside a
     /// guest store (the artwork download cap/timeout).
     settings: WasmSettings,
-    /// The shared guest HTTP clients, for host-side downloads made on a
-    /// plugin's behalf (artwork) as well as every `HostState`. `None` only
-    /// when no plugin file was found (and for [`WasmPluginHost::empty`]): there
-    /// is no plugin to download for.
-    http: Option<Arc<capabilities::GuestHttp>>,
 }
 
 impl WasmPluginHost {
@@ -406,12 +551,14 @@ impl WasmPluginHost {
     ///
     /// **Blocking** (compilation is CPU-heavy) — call via `spawn_blocking`
     /// from async contexts. A missing directory is an empty host, not an
-    /// error. A component that fails to compile, links against a different
-    /// world version, reports an invalid descriptor, or duplicates an id is
+    /// error. A component that fails to compile, does not match the contract
+    /// it names, reports an invalid descriptor, or duplicates an id is
     /// **skipped with an `error!`** — one bad file never blocks the server
-    /// or the other plugins. With no `*.wasm` file it builds nothing: no
-    /// engine, no epoch-ticker thread, no guest HTTP clients. A file in
-    /// [`WasmSettings::skipped_files`] is not loaded at all.
+    /// or the other plugins. One built for a contract version not in
+    /// [`SUPPORTED_ABIS`] is listed as not supported and never started. With
+    /// no `*.wasm` file it builds nothing: no engine, no epoch-ticker thread,
+    /// no guest HTTP clients. A file in [`WasmSettings::skipped_files`] is not
+    /// loaded at all.
     ///
     /// It also removes the segment cache (`{id}.segments/`) of every plugin
     /// not installed, unless the directory could not be listed or a file
@@ -468,20 +615,28 @@ impl WasmPluginHost {
         let (engine, linker) = build_runtime_parts(settings)?;
         // load() runs on a blocking thread (spawn_blocking at the composition
         // root), so eager client construction is safe here.
-        let http = build_guest_http_client(settings)?;
+        let http = build_guest_http_client(settings, PrivateAllowList::default())?;
         let collaborators: Arc<std::sync::OnceLock<capabilities::Collaborators>> =
             Arc::new(std::sync::OnceLock::new());
 
         let mut plugins: Vec<Arc<LoadedPlugin>> = Vec::new();
+        let mut unsupported: Vec<RegisteredPlugin> = Vec::new();
         // Every file's id, the refused ones' too: their caches stay.
         let mut ids: Vec<Uuid> = Vec::new();
         for path in paths {
-            let Some(mut loaded) =
-                load_one_guarded(&engine, &linker, &path, settings, &http, &collaborators)
-            else {
-                all_ids_read = false;
-                continue;
-            };
+            let mut loaded =
+                match load_one_guarded(&engine, &linker, &path, settings, &http, &collaborators) {
+                    LoadOutcome::Loaded(loaded) => *loaded,
+                    LoadOutcome::Unsupported(abi) => {
+                        unsupported.push(unsupported_plugin(&path, &abi));
+                        all_ids_read = false;
+                        continue;
+                    }
+                    LoadOutcome::Skipped => {
+                        all_ids_read = false;
+                        continue;
+                    }
+                };
             ids.push(loaded.descriptor.id);
             if settings.reserved_ids.contains(&loaded.descriptor.id) {
                 error!(
@@ -516,7 +671,7 @@ impl WasmPluginHost {
                 let taken = plugins.iter().any(|p| {
                     p.provider_info
                         .as_ref()
-                        .is_some_and(|i| i.name.eq_ignore_ascii_case(&info.name))
+                        .is_some_and(|i| provider_key(&i.name) == provider_key(&info.name))
                 });
                 let violation = provider_name_violation(&info.name)
                     .or_else(|| taken.then(|| "is already taken".to_owned()));
@@ -535,6 +690,8 @@ impl WasmPluginHost {
                 plugin = loaded.descriptor.name,
                 plugin_id = %loaded.descriptor.id,
                 version = loaded.descriptor.version,
+                abi = loaded.abi,
+                access = ?loaded.access,
                 tasks = loaded.tasks.len(),
                 path = %path.display(),
                 "loaded wasm plugin"
@@ -547,9 +704,9 @@ impl WasmPluginHost {
 
         Ok(Self {
             plugins,
+            unsupported,
             collaborators,
             settings: settings.clone(),
-            http: Some(http),
         })
     }
 
@@ -558,9 +715,9 @@ impl WasmPluginHost {
     pub fn empty() -> Self {
         Self {
             plugins: Vec::new(),
+            unsupported: Vec::new(),
             collaborators: Arc::new(std::sync::OnceLock::new()),
             settings: WasmSettings::default(),
-            http: None,
         }
     }
 
@@ -577,25 +734,86 @@ impl WasmPluginHost {
     pub fn metadata_providers(
         &self,
     ) -> Vec<Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>> {
-        // Only the empty host has no clients, and it has no plugins either.
-        let Some(http) = &self.http else {
-            return Vec::new();
-        };
         self.plugins
             .iter()
+            // The library options are the administrator's say over a named
+            // provider; any other is handed every item, which needs its group.
+            .filter(|plugin| plugin.provider_info.is_some() || plugin.may_use("metadata-lookup"))
             .map(|plugin| {
-                Arc::new(WasmMetadataProvider {
-                    plugin: Arc::clone(plugin),
-                    http: Arc::clone(http),
-                    collaborators: Arc::clone(&self.collaborators),
-                    gate_cache: std::sync::Mutex::new(None),
-                    image_download_cap: self.settings.image_download_mb as usize * 1024 * 1024,
-                    image_download_timeout: std::time::Duration::from_secs(u64::from(
-                        self.settings.image_timeout_secs,
-                    )),
-                }) as Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>
+                Arc::new(self.provider(plugin))
+                    as Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>
             })
             .collect()
+    }
+
+    /// The plugins that answer the Identify dialog, as search providers. Inert
+    /// under the same conditions as [`metadata_providers`](Self::metadata_providers).
+    #[must_use]
+    pub fn remote_search_providers(
+        &self,
+    ) -> Vec<Arc<dyn ferrofin_providers::RemoteSearchProvider>> {
+        self.plugins
+            .iter()
+            .filter(|plugin| plugin.searches)
+            .map(|plugin| {
+                Arc::new(self.provider(plugin)) as Arc<dyn ferrofin_providers::RemoteSearchProvider>
+            })
+            .collect()
+    }
+
+    /// The plugins that find subtitles, as the subtitle manager's providers.
+    /// Inert under the same conditions as
+    /// [`metadata_providers`](Self::metadata_providers), as the next two are.
+    #[must_use]
+    pub fn subtitle_providers(&self) -> Vec<Arc<dyn ferrofin_traits::subtitles::SubtitleProvider>> {
+        self.sources(|sources| sources.subtitles)
+            .map(|source| Arc::new(source) as Arc<_>)
+            .collect()
+    }
+
+    /// The plugins that find lyrics, as the lyrics manager's providers.
+    #[must_use]
+    pub fn lyric_providers(&self) -> Vec<Arc<dyn ferrofin_traits::stubs::LyricProvider>> {
+        self.sources(|sources| sources.lyrics)
+            .map(|source| Arc::new(source) as Arc<_>)
+            .collect()
+    }
+
+    /// The plugins that name similar titles, as the similar-items manager's
+    /// providers.
+    #[must_use]
+    pub fn similar_providers(
+        &self,
+    ) -> Vec<Arc<dyn ferrofin_traits::library::RemoteSimilarItemsProvider>> {
+        self.sources(|sources| sources.similar)
+            .map(|source| Arc::new(media_sources::SimilarSource::new(source)) as Arc<_>)
+            .collect()
+    }
+
+    /// The plugins that are the source `offers` tells, under the name of their
+    /// `provider-info`: one without it is listed nowhere, so it is none.
+    fn sources(
+        &self,
+        offers: fn(&contract::Sources) -> bool,
+    ) -> impl Iterator<Item = WasmMetadataProvider> {
+        self.plugins
+            .iter()
+            .filter(move |plugin| plugin.provider_info.is_some() && offers(&plugin.sources))
+            .map(|plugin| self.provider(plugin))
+    }
+
+    fn provider(&self, plugin: &Arc<LoadedPlugin>) -> WasmMetadataProvider {
+        WasmMetadataProvider {
+            plugin: Arc::clone(plugin),
+            collaborators: Arc::clone(&self.collaborators),
+            gate_cache: std::sync::Mutex::new(None),
+            dropped: std::sync::Mutex::default(),
+            image_download_cap: self.settings.image_download_mb as usize * 1024 * 1024,
+            image_download_timeout: std::time::Duration::from_secs(u64::from(
+                self.settings.image_timeout_secs,
+            )),
+            content_cap: self.settings.write_content_mb as usize * 1024 * 1024,
+        }
     }
 
     /// Actual loaded producers proven by their own persisted output/identity.
@@ -630,10 +848,37 @@ impl WasmPluginHost {
     }
 
     /// Arms the `query-items` / `write-media-segments` host functions with
-    /// their backing managers. Called once by the composition root after the
-    /// managers exist; a guest calling these before that (i.e. during its
-    /// own load) gets a clean error, never a hang. A second call is a no-op.
+    /// their backing managers, and hands over the page rules saved for each
+    /// plugin, so they count before the plugin has run. Called once by the
+    /// composition root after the managers exist; a guest calling these before
+    /// that (i.e. during its own load) gets a clean error, never a hang. A
+    /// second call is a no-op.
     pub fn set_runtime_collaborators(&self, collaborators: capabilities::Collaborators) {
+        if self.collaborators.get().is_some() {
+            return;
+        }
+        for plugin in &self.plugins {
+            if !plugin.may_use("set-item-links") {
+                continue;
+            }
+            let (name, id) = (&plugin.descriptor.name, plugin.descriptor.id);
+            let rules = PageRules {
+                item_links: item_links::saved_links(name, id, &plugin.state_path),
+                hidden: hidden_details::saved(name, id, &plugin.state_path),
+            };
+            // Weak: the plugin's thread holds the collaborators, and with them
+            // this store.
+            let running = Arc::downgrade(plugin);
+            collaborators.page_rules.add_plugin(
+                plugin.descriptor.id,
+                rules,
+                Arc::new(move || {
+                    running
+                        .upgrade()
+                        .is_some_and(|plugin| !plugin.runtime.is_dead())
+                }),
+            );
+        }
         let _ = self.collaborators.set(collaborators);
     }
 
@@ -645,13 +890,22 @@ impl WasmPluginHost {
 
     /// Projects every loaded plugin into a [`RegisteredPlugin`] for the
     /// shared `/Plugins` registry — the same projection
-    /// `ferrofin_extensions::registered_plugins` does for Tier 1a.
+    /// `ferrofin_extensions::registered_plugins` does for Tier 1a. Each
+    /// description ends with the contract version the plugin was built for.
+    /// The unsupported files come last, so a loaded plugin keeps its id.
     #[must_use]
     pub fn registered_plugins(&self) -> Vec<RegisteredPlugin> {
         self.plugins
             .iter()
             .map(|p| {
-                let mut registered = RegisteredPlugin::new(p.descriptor.clone(), None)
+                let mut descriptor = p.descriptor.clone();
+                let interface = format!("(plugin interface {})", abi_version(p.abi));
+                descriptor.description = if descriptor.description.is_empty() {
+                    interface
+                } else {
+                    format!("{} {interface}", descriptor.description)
+                };
+                let mut registered = RegisteredPlugin::new(descriptor, None)
                     .with_default_config(p.default_config.clone())
                     .with_artifact(p.artifact.clone());
                 for page in config_pages_for(&p.descriptor, &p.config_pages) {
@@ -659,6 +913,7 @@ impl WasmPluginHost {
                 }
                 registered
             })
+            .chain(self.unsupported.iter().cloned())
             .collect()
     }
 
@@ -673,19 +928,15 @@ impl WasmPluginHost {
         let mut out: Vec<Arc<dyn ScheduledTask>> = Vec::new();
         for plugin in &self.plugins {
             for task in &plugin.tasks {
-                out.push(Arc::new(WasmTask {
-                    key: format!("wasm-{}-{}", plugin.descriptor.id, task.id),
-                    plugin: Arc::clone(plugin),
-                    task: task.clone(),
-                    plugin_manager: Arc::clone(plugin_manager),
-                }));
+                out.push(Arc::new(tasks::WasmTask::new(plugin, task, plugin_manager)));
             }
         }
         out
     }
 
-    /// Subscribes every loaded plugin to the [`FORWARDED_EVENTS`] on the
-    /// event manager (`LibraryChanged` from the notifier's batches, see
+    /// Subscribes every loaded plugin to the [`FORWARDED_EVENTS`] and, built
+    /// for a newer contract than 0.5.0, to the [`NEWER_EVENTS`] on the event
+    /// manager (`LibraryChanged` from the notifier's batches, see
     /// `bus_event`). Delivery follows the composition root's established
     /// non-blocking pattern: the consumer spawns, checks the enabled flag,
     /// and `try_send`s into the plugin's bounded queue — publication never
@@ -695,8 +946,8 @@ impl WasmPluginHost {
         events: &dyn EventSubscriber,
         plugin_manager: &Arc<dyn PluginManager>,
     ) {
-        for event_name in FORWARDED_EVENTS {
-            for plugin in &self.plugins {
+        for event_name in FORWARDED_EVENTS.into_iter().chain(NEWER_EVENTS) {
+            for plugin in self.plugins.iter().filter(|p| p.receives(event_name)) {
                 let plugin = Arc::clone(plugin);
                 let plugin_manager = Arc::clone(plugin_manager);
                 events.subscribe(
@@ -715,29 +966,15 @@ impl WasmPluginHost {
                             return consumer_done();
                         }
                         // Slow path (once per TTL): refresh the snapshot
-                        // off-thread (the manager calls are async), cache it,
-                        // then deliver.
+                        // off-thread (the manager calls are async), then
+                        // deliver.
                         let plugin = Arc::clone(&plugin);
                         let plugin_manager = Arc::clone(&plugin_manager);
                         let payload = payload.to_owned();
                         tokio::spawn(async move {
-                            let enabled = matches!(
-                                plugin_manager.get_plugin(plugin.descriptor.id).await,
-                                Ok(Some(descriptor)) if descriptor.enabled
-                            );
-                            let config: Arc<str> = if enabled {
-                                plugin_manager
-                                    .get_plugin_configuration(plugin.descriptor.id)
-                                    .await
-                                    .map_or_else(
-                                        |_| Arc::from("{}"),
-                                        |bytes| String::from_utf8_lossy(&bytes).into(),
-                                    )
-                            } else {
-                                Arc::from("{}")
-                            };
-                            plugin.store_event_state(enabled, Arc::clone(&config));
-                            if enabled {
+                            if let (true, config) =
+                                plugin.event_state(plugin_manager.as_ref()).await
+                            {
                                 plugin.runtime.deliver_event(event_name, &payload, config);
                             }
                         });
@@ -748,6 +985,27 @@ impl WasmPluginHost {
                 );
             }
         }
+    }
+
+    /// Sends [`USER_DATA_SAVED`] to the plugins that may have it, for each
+    /// save the user-data manager reports to the answer.
+    #[must_use]
+    pub fn watch_state_listener(
+        &self,
+        plugin_manager: &Arc<dyn PluginManager>,
+        user_data: &Arc<dyn ferrofin_traits::library::UserDataManager>,
+    ) -> Arc<dyn ferrofin_traits::library::UserDataSaveListener> {
+        Arc::new(watch_state::WatchStateListener {
+            plugins: self
+                .plugins
+                .iter()
+                .filter(|plugin| plugin.receives(USER_DATA_SAVED))
+                .cloned()
+                .collect(),
+            plugin_manager: Arc::clone(plugin_manager),
+            user_data: Arc::clone(user_data),
+            turn: tokio::sync::Mutex::default(),
+        })
     }
 }
 
@@ -874,6 +1132,13 @@ fn display_name_violation(name: &str) -> Option<String> {
     None
 }
 
+/// What a provider is known by where its name is not shown: the ids of its
+/// subtitles and lyrics and the folder of its cached similar items are made of
+/// the name in lower case, the folder without what no folder can be called.
+fn provider_key(name: &str) -> String {
+    ferrofin_util::path_helper::get_valid_filename(&name.to_lowercase())
+}
+
 /// Why a (trimmed) declared provider name is unacceptable regardless of
 /// what else is loaded: unnameable, oversized, or impersonating a built-in
 /// fetcher. `None` = acceptable. The "already taken by another plugin" half
@@ -882,9 +1147,12 @@ fn provider_name_violation(name: &str) -> Option<String> {
     if let Some(why) = display_name_violation(name) {
         return Some(why);
     }
+    if name.contains(['<', '>', '"']) {
+        return Some("contains markup, which the image dialog would not escape".to_owned());
+    }
     if ferrofin_providers::library_options::fetcher_names::ALL
         .iter()
-        .any(|r| r.eq_ignore_ascii_case(name))
+        .any(|r| provider_key(r) == provider_key(name))
     {
         return Some("collides with a built-in fetcher".to_owned());
     }
@@ -901,7 +1169,11 @@ struct Interrogated {
     web_transforms: Vec<bindings::types::WebTransform>,
     scan_targets: Vec<String>,
     provider_info: Option<bindings::types::ProviderDescriptor>,
+    searches: bool,
+    sources: contract::Sources,
     declared_egress: Vec<String>,
+    access: access::Groups,
+    page_rules: page_access::PageRules,
 }
 
 /// Calls every identity export of a fresh instance and refuses what it says
@@ -916,10 +1188,10 @@ struct Interrogated {
 /// Validation passes `None` and stays stateless.
 fn interrogate(
     store: &mut wasmtime::Store<HostState>,
-    instance: &bindings::Plugin,
+    guest: &Guest,
     artifact: Option<&Path>,
 ) -> Result<Interrogated, wasmtime::Error> {
-    let wire = instance.call_descriptor(&mut *store)?;
+    let wire = guest.call_descriptor(store)?;
     let id: Uuid = wire.id.parse().map_err(|_| {
         wasmtime::Error::msg(format!(
             "plugin descriptor id `{}` is not a valid UUID",
@@ -935,21 +1207,103 @@ fn interrogate(
     if let Some(path) = artifact {
         store.data_mut().state_path = Some(path.with_file_name(format!("{id}.state.json")));
     }
-    let default_config = instance.call_default_config(&mut *store)?;
+    let default_config = guest.call_default_config(store)?;
     serde_json::from_str::<serde_json::Value>(&default_config).map_err(|e| {
         wasmtime::Error::msg(format!("plugin default-config is not valid JSON: {e}"))
     })?;
+    let web_transforms = guest.call_web_transforms(store)?;
+    let scan_targets = guest.call_scan_targets(store)?;
+    let provider_info = guest.call_provider_info(store)?;
+    let mut in_use = Vec::new();
+    if !web_transforms.is_empty() {
+        in_use.push("web-transforms");
+    }
+    if !scan_targets.is_empty() {
+        in_use.push("scan-targets");
+    }
+    let access = if let Some(names) = guest.call_declared_access(store)? {
+        access_declared(&names, &in_use).map_err(wasmtime::Error::msg)?
+    } else {
+        if provider_info.is_none() {
+            in_use.push("metadata-lookup");
+        }
+        access_worked_out(guest.imported_functions(), &in_use)
+    };
+    let page_rules = page_access::PageRules::new(&guest.call_web_access(store)?)
+        .map_err(wasmtime::Error::msg)?;
     Ok(Interrogated {
         id,
         wire,
         default_config,
-        tasks: instance.call_tasks(&mut *store)?,
-        config_pages: instance.call_config_pages(&mut *store)?,
-        web_transforms: instance.call_web_transforms(&mut *store)?,
-        scan_targets: instance.call_scan_targets(&mut *store)?,
-        provider_info: instance.call_provider_info(&mut *store)?,
-        declared_egress: instance.call_declared_egress(&mut *store)?,
+        tasks: guest.call_tasks(store)?,
+        config_pages: guest.call_config_pages(store)?,
+        web_transforms,
+        scan_targets,
+        provider_info,
+        searches: guest.remote_search(store)?.is_some(),
+        sources: guest.sources(store)?,
+        declared_egress: guest.call_declared_egress(store)?,
+        access,
+        page_rules,
     })
+}
+
+/// The access a plugin declares by `names`, refused when an export it has
+/// `in_use` is not covered.
+fn access_declared(names: &[String], in_use: &[&str]) -> Result<access::Groups, String> {
+    let groups = access::declared(names)?;
+    let missing = in_use
+        .iter()
+        .filter_map(|used| access::Group::behind(used).map(|group| (*used, group)))
+        .find(|(_, group)| !groups.contains(group));
+    match missing {
+        Some((used, group)) => Err(access::undeclared(used, group)),
+        None => Ok(groups),
+    }
+}
+
+/// The access of a plugin whose contract had no declaration: whatever lies
+/// behind the host functions it imports, the exports it has `in_use`, and the
+/// events, which every such plugin receives. So nothing it does is refused.
+fn access_worked_out(imports: &[String], in_use: &[&str]) -> access::Groups {
+    imports
+        .iter()
+        .map(String::as_str)
+        .chain(in_use.iter().copied())
+        .chain(FORWARDED_EVENTS)
+        .filter_map(access::Group::behind)
+        .collect()
+}
+
+/// What became of one plugin file.
+enum LoadOutcome {
+    Loaded(Box<LoadedPlugin>),
+    /// Built for this contract version, which the build does not speak.
+    Unsupported(String),
+    /// Not loadable; the reason is logged.
+    Skipped,
+}
+
+/// How the plugin list shows a file built for the unsupported contract `abi`.
+/// Its name and id are inside a component that is never started, so both come
+/// from the file name, which is the id for a plugin installed from a
+/// repository. That id also lets the "Update Plugins" task replace the file.
+fn unsupported_plugin(path: &Path, abi: &str) -> RegisteredPlugin {
+    let name = path
+        .file_stem()
+        .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+    let descriptor = PluginDescriptor {
+        id: name
+            .parse()
+            .unwrap_or_else(|_| ferrofin_common::extensions::get_md5(&name)),
+        name,
+        version: "0.0.0.0".to_owned(),
+        description: format!("{}.", unsupported_reason(abi)),
+        enabled: true,
+        not_supported: true,
+        ..PluginDescriptor::default()
+    };
+    RegisteredPlugin::new(descriptor, None).with_artifact(path.to_path_buf())
 }
 
 /// [`load_one`] on a thread of its own under a [`runtime::CallWatch`],
@@ -967,7 +1321,7 @@ fn load_one_guarded(
     settings: &WasmSettings,
     http: &Arc<capabilities::GuestHttp>,
     collaborators: &Arc<std::sync::OnceLock<capabilities::Collaborators>>,
-) -> Option<LoadedPlugin> {
+) -> LoadOutcome {
     let watch = settings.call_watch();
     let outcome = runtime::run_watched(&watch, {
         let (engine, linker, path) = (engine.clone(), Arc::clone(linker), path.to_path_buf());
@@ -986,15 +1340,22 @@ fn load_one_guarded(
         }
     });
     match outcome {
-        Ok(Ok(loaded)) => Some(loaded),
-        Ok(Err(err)) => {
+        Ok(Ok(loaded)) => return LoadOutcome::Loaded(Box::new(loaded)),
+        Ok(Err(Refused::Unsupported(abi))) => {
+            error!(
+                path = %path.display(),
+                reason = unsupported_reason(&abi),
+                "wasm plugin not started"
+            );
+            return LoadOutcome::Unsupported(abi);
+        }
+        Ok(Err(Refused::Broken(err))) => {
             error!(
                 path = %path.display(),
                 error = format!("{err:#}"),
-                "failed to load wasm plugin (expected a ferrofin:plugin@0.5.0 \
-                 component); skipping this file"
+                supported = ?SUPPORTED_ABIS,
+                "failed to load wasm plugin; skipping this file"
             );
-            None
         }
         Err(runtime::Unwatched::Lost) => {
             error!(
@@ -1003,14 +1364,12 @@ fn load_one_guarded(
                 "wasm plugin did not finish loading within its call deadline plus the \
                  grace; skipping this file and abandoning its thread"
             );
-            None
         }
         Err(runtime::Unwatched::Panicked) => {
             error!(
                 path = %path.display(),
                 "loading this wasm plugin panicked; skipping this file"
             );
-            None
         }
         Err(runtime::Unwatched::NoThread(err)) => {
             error!(
@@ -1018,8 +1377,25 @@ fn load_one_guarded(
                 error = %err,
                 "no thread to load this wasm plugin on; skipping this file"
             );
-            None
         }
+    }
+    LoadOutcome::Skipped
+}
+
+/// Tells the administrator which internet hosts a plugin may contact.
+fn log_egress(path: &Path, egress: &capabilities::EgressPolicy, declared: &[String]) {
+    if egress.allow_any {
+        warn!(
+            plugin = %path.display(),
+            "plugin declares UNRESTRICTED public egress (`*`) — it may contact \
+             any internet host; install only if you trust it"
+        );
+    } else if !declared.is_empty() {
+        info!(
+            plugin = %path.display(),
+            hosts = ?declared,
+            "plugin declared public-egress allowlist"
+        );
     }
 }
 
@@ -1032,12 +1408,13 @@ fn load_one(
     http: &Arc<capabilities::GuestHttp>,
     collaborators: &Arc<std::sync::OnceLock<capabilities::Collaborators>>,
     watch: Arc<runtime::CallWatch>,
-) -> Result<LoadedPlugin, wasmtime::Error> {
+) -> Result<LoadedPlugin, Refused> {
     let component = Component::from_file(engine, path)?;
+    let guest = GuestPre::new(engine, linker, &component)?;
+    let abi = guest.abi();
     let spec = InstanceSpec {
         engine: engine.clone(),
-        component,
-        linker: Arc::clone(linker),
+        guest,
         plugin_name: path.file_stem().map_or_else(
             || "unknown".to_owned(),
             |s| s.to_string_lossy().into_owned(),
@@ -1054,12 +1431,14 @@ fn load_one(
         state_path: None, // id-derived; set below once the descriptor is read
         // Load-time calls can't fetch at all; the real policy is read below.
         egress: Arc::new(capabilities::EgressPolicy::default()),
+        groups: access::Groups::new(), // likewise
+        rates: Arc::default(),
         state_total_cap: settings.state_limit_mb as usize * 1024 * 1024,
         write_content_cap: settings.write_content_mb as usize * 1024 * 1024,
         subtitle_extract_cap: settings.subtitle_extract_mb as usize * 1024 * 1024,
     };
 
-    let (mut store, instance) = spec.instantiate(String::from("{}"))?;
+    let (mut store, guest) = spec.instantiate(String::from("{}"))?;
     let Interrogated {
         id,
         wire,
@@ -1069,23 +1448,15 @@ fn load_one(
         web_transforms,
         scan_targets,
         provider_info,
+        searches,
+        sources,
         declared_egress,
-    } = interrogate(&mut store, &instance, Some(path))?;
+        access,
+        page_rules,
+    } = interrogate(&mut store, &guest, Some(path))?;
     let state_path = path.with_file_name(format!("{id}.state.json"));
     let egress = Arc::new(capabilities::EgressPolicy::parse(&declared_egress));
-    if egress.allow_any {
-        warn!(
-            plugin = %path.display(),
-            "plugin declares UNRESTRICTED public egress (`*`) — it may contact \
-             any internet host; install only if you trust it"
-        );
-    } else if !declared_egress.is_empty() {
-        info!(
-            plugin = %path.display(),
-            hosts = ?declared_egress,
-            "plugin declared public-egress allowlist"
-        );
-    }
+    log_egress(path, &egress, &declared_egress);
 
     let descriptor = PluginDescriptor {
         id,
@@ -1096,16 +1467,21 @@ fn load_one(
         has_image: false,
         can_uninstall: false,
         configuration_file_name: None,
+        not_supported: false,
     };
+
+    let http = http_client_for(settings, id, spec.http)?;
 
     // Re-tag the spec with the real identity + its private-HTTP grant, then
     // hand the warm instance to its runtime thread.
     let spec = InstanceSpec {
         plugin_name: wire.name,
         plugin_id: id.to_string(),
+        http: Arc::clone(&http),
         private_http_allowed: settings.allows_private_http(id),
         state_path: Some(state_path.clone()),
         egress: Arc::clone(&egress),
+        groups: access.clone(),
         ..spec
     };
     // The already-made calls used the placeholder identity in HostState; fix
@@ -1113,29 +1489,37 @@ fn load_one(
     // the real network grant.
     store.data_mut().plugin_name.clone_from(&spec.plugin_name);
     store.data_mut().plugin_id.clone_from(&spec.plugin_id);
+    store.data_mut().http = Arc::clone(&http);
     store.data_mut().private_http_allowed = spec.private_http_allowed;
     store.data_mut().egress = Arc::clone(&egress);
+    store.data_mut().groups.clone_from(&access);
     let private_http_allowed = spec.private_http_allowed;
 
-    let runtime = runtime::spawn(
-        spec,
-        store,
-        instance,
-        settings.event_queue_capacity as usize,
-    );
+    let runtime = runtime::spawn(spec, store, guest, settings.event_queue_capacity as usize);
+
+    let image_types = provider_info
+        .as_ref()
+        .map_or_default(|info| declared_image_types(&descriptor, &info.image_types));
 
     Ok(LoadedPlugin {
         descriptor,
+        abi,
         default_config: default_config.into_bytes(),
         tasks,
         config_pages,
         web_transforms,
         scan_targets,
         provider_info,
+        image_types,
+        searches,
+        sources,
         artifact: path.to_path_buf(),
         state_path,
         egress,
+        access,
+        page_rules,
         private_http_allowed,
+        http,
         runtime,
         event_cache: std::sync::Mutex::new(None),
     })
@@ -1198,12 +1582,16 @@ fn build_runtime_parts(
             .expect("spawning the wasm epoch ticker cannot fail");
     }
 
+    // Each version's interfaces have their own name, so they never collide.
     let mut linker: Linker<HostState> = Linker::new(&engine);
-    bindings::Plugin::add_to_linker::<HostState, wasmtime::component::HasSelf<HostState>>(
-        &mut linker,
-        |state| state,
-    )
-    .map_err(|e| ServiceError::backend(format!("wasm linker setup failed: {e:#}")))?;
+    bindings::Plugin::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)
+        .and_then(|()| {
+            bindings::v0_5::Plugin::add_to_linker::<HostState, HasSelf<HostState>>(
+                &mut linker,
+                |state| state,
+            )
+        })
+        .map_err(|e| ServiceError::backend(format!("wasm linker setup failed: {e:#}")))?;
     // Locked-down WASI so std guests link (the ctx grants nothing — see
     // HostState).
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
@@ -1222,16 +1610,33 @@ fn build_runtime_parts(
     Ok((engine, linker))
 }
 
-/// The shared guest HTTP clients ([`capabilities::GuestHttp`]): call-timeout
-/// bound, redirects off, private destinations vetted at connect time. MUST be
+/// The HTTP clients of plugin `id`: its own when the admin listed private
+/// destinations for it, else the `shared` ones. MUST run on a blocking thread
+/// ([`build_guest_http_client`]).
+fn http_client_for(
+    settings: &WasmSettings,
+    id: Uuid,
+    shared: Arc<capabilities::GuestHttp>,
+) -> Result<Arc<capabilities::GuestHttp>, wasmtime::Error> {
+    let private = settings.private_destinations(id);
+    if private.is_empty() {
+        return Ok(shared);
+    }
+    Ok(build_guest_http_client(settings, private)?)
+}
+
+/// The guest HTTP clients ([`capabilities::GuestHttp`]): call-timeout bound,
+/// redirects off, private destinations but `private` refused. MUST be
 /// built on a blocking thread — `reqwest::blocking::Client` construction (and
 /// drop) panics inside an async runtime context.
 fn build_guest_http_client(
     settings: &WasmSettings,
+    private: PrivateAllowList,
 ) -> Result<Arc<capabilities::GuestHttp>, ServiceError> {
-    capabilities::GuestHttp::new(std::time::Duration::from_secs(u64::from(
-        settings.call_timeout_secs,
-    )))
+    capabilities::GuestHttp::new(
+        std::time::Duration::from_secs(u64::from(settings.call_timeout_secs)),
+        private,
+    )
     .map(Arc::new)
     .map_err(|e| ServiceError::backend(format!("wasm http client init: {e}")))
 }
@@ -1370,11 +1775,6 @@ fn escape_html(text: &str) -> String {
     out
 }
 
-/// The plugin ABI this build of Ferrofin supports — the `ferrofin:plugin`
-/// world version from `wit/ferrofin-plugin.wit` (a test guards against
-/// drift). Repository manifests must declare this exact `targetAbi` at 0.x.
-pub const PLUGIN_ABI: &str = "ferrofin:plugin@0.5.0";
-
 /// The install-time artifact validator: proves a downloaded `.wasm` is a
 /// loadable `ferrofin:plugin` component and reports its self-declared id,
 /// in a throwaway store with the standard limits. The store's capability
@@ -1406,8 +1806,8 @@ impl WasmArtifactValidator {
 
 #[async_trait]
 impl ferrofin_traits::plugins::PluginArtifactValidator for WasmArtifactValidator {
-    fn supported_abi(&self) -> &str {
-        PLUGIN_ABI
+    fn supported_abis(&self) -> &[&str] {
+        &SUPPORTED_ABIS
     }
 
     async fn validate(
@@ -1467,19 +1867,27 @@ fn validate_on_this_thread(
     let http = if let Some(client) = http_cell.get() {
         Arc::clone(client)
     } else {
-        let client = build_guest_http_client(settings)?;
+        let client = build_guest_http_client(settings, PrivateAllowList::default())?;
         let _ = http_cell.set(Arc::clone(&client));
         client
     };
     let component = Component::new(&engine, bytes).map_err(|e| {
         ServiceError::invalid_input(format!(
-            "artifact is not a valid WebAssembly component for {PLUGIN_ABI}: {e:#}"
+            "artifact is not a valid WebAssembly component: {e:#}"
         ))
+    })?;
+    let does_not_instantiate = |e: wasmtime::Error| {
+        ServiceError::invalid_input(format!(
+            "artifact does not instantiate as a ferrofin:plugin component: {e:#}"
+        ))
+    };
+    let guest = GuestPre::new(&engine, &linker, &component).map_err(|refused| match refused {
+        Refused::Unsupported(abi) => ServiceError::invalid_input(unsupported_reason(&abi)),
+        Refused::Broken(e) => does_not_instantiate(e),
     })?;
     let spec = InstanceSpec {
         engine,
-        component,
-        linker,
+        guest,
         plugin_name: "install-validation".to_owned(),
         plugin_id: String::new(),
         memory_limit_bytes: settings.memory_limit_mb as usize * 1024 * 1024,
@@ -1489,6 +1897,8 @@ fn validate_on_this_thread(
         private_http_allowed: false,
         state_path: None, // validation is throwaway — no persistence
         egress: Arc::new(capabilities::EgressPolicy::default()),
+        groups: access::Groups::new(),
+        rates: Arc::default(),
         state_total_cap: settings.state_limit_mb as usize * 1024 * 1024,
         write_content_cap: settings.write_content_mb as usize * 1024 * 1024,
         subtitle_extract_cap: settings.subtitle_extract_mb as usize * 1024 * 1024,
@@ -1496,17 +1906,16 @@ fn validate_on_this_thread(
         // all refuse during validation.
         collaborators: Arc::new(std::sync::OnceLock::new()),
     };
-    let (mut store, instance) = spec.instantiate(String::from("{}")).map_err(|e| {
-        ServiceError::invalid_input(format!(
-            "artifact does not instantiate as a {PLUGIN_ABI} plugin: {e:#}"
-        ))
-    })?;
+    let (mut store, guest) = spec
+        .instantiate(String::from("{}"))
+        .map_err(does_not_instantiate)?;
     let Interrogated {
         id,
         declared_egress,
         provider_info,
+        access,
         ..
-    } = interrogate(&mut store, &instance, None).map_err(|e| {
+    } = interrogate(&mut store, &guest, None).map_err(|e| {
         ServiceError::invalid_input(format!("artifact interrogation failed: {e:#}"))
     })?;
     // Refuse an unacceptable provider name AT INSTALL, not at the
@@ -1525,6 +1934,7 @@ fn validate_on_this_thread(
     Ok(ferrofin_traits::plugins::ValidatedArtifact {
         id,
         declared_egress,
+        access: access.iter().map(|group| group.name().to_owned()).collect(),
     })
 }
 
@@ -1534,17 +1944,21 @@ fn validate_on_this_thread(
 /// [`DynamicMetadataProvider`]: ferrofin_traits::providers::DynamicMetadataProvider
 struct WasmMetadataProvider {
     plugin: Arc<LoadedPlugin>,
-    /// The shared guest HTTP clients the artwork downloads go through.
-    http: Arc<capabilities::GuestHttp>,
     collaborators: Arc<std::sync::OnceLock<capabilities::Collaborators>>,
     /// Short-lived (enabled, config) snapshot so a 100k-item scan does one
     /// flag/config read per interval instead of two per item. The TTL only
     /// delays a mid-scan dashboard toggle taking effect — never correctness.
     gate_cache: std::sync::Mutex<Option<(std::time::Instant, bool, String)>>,
+    /// The answer fields a value was dropped from since the start
+    /// ([`Self::drop_value`]).
+    dropped: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     /// Operator cap on one artwork candidate (`FERROFIN_WASM_IMAGE_DOWNLOAD_MB`).
     image_download_cap: usize,
     /// Operator bound on one artwork GET (`FERROFIN_WASM_IMAGE_TIMEOUT_SECS`).
     image_download_timeout: std::time::Duration,
+    /// Operator cap on one subtitle or lyrics file, in bytes
+    /// (`FERROFIN_WASM_WRITE_CONTENT_MB`).
+    content_cap: usize,
 }
 
 /// How long a [`WasmMetadataProvider`] trusts its (enabled, config)
@@ -1552,7 +1966,151 @@ struct WasmMetadataProvider {
 /// ≪ human toggle latency works; not worth a setting.
 const METADATA_GATE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The most people one [`WasmMetadataProvider`] answer credits, as
+/// `metadata-result.people` tells plugins: each is a row and maybe a photo
+/// download, and TheMovieDb's longest casts are cut far shorter.
+const MAX_CREDITED_PEOPLE: usize = 200;
+
+/// The most external ids it takes of one of those people, each a row, and of
+/// one search result.
+const MAX_LISTED_IDS: usize = 50;
+
+/// The most results one Identify search takes from a plugin, as
+/// `remote-search` tells plugins: an administrator picks one by eye.
+const MAX_SEARCH_RESULTS: usize = 50;
+
+/// The most images of one type one `remote-images` answer offers, as the export
+/// tells plugins: the library takes the first that fits.
+const MAX_OFFERED_IMAGES: usize = 50;
+
+/// The image types a provider supplies: upstream's `_singularImages`
+/// (`ItemImageProvider.cs`) and backdrops. A chapter's comes from its video.
+const PROVIDED_IMAGE_TYPES: [ImageType; 10] = [
+    ImageType::Primary,
+    ImageType::Art,
+    ImageType::Backdrop,
+    ImageType::Banner,
+    ImageType::Logo,
+    ImageType::Thumb,
+    ImageType::Disc,
+    ImageType::Box,
+    ImageType::BoxRear,
+    ImageType::Menu,
+];
+
+/// The image types `plugin` declares by `names`, each once and without the
+/// names of no such type.
+fn declared_image_types(plugin: &PluginDescriptor, names: &[String]) -> Vec<ImageType> {
+    let mut types = Vec::new();
+    let mut unknown = names.iter().filter(|name| {
+        let kind = PROVIDED_IMAGE_TYPES
+            .into_iter()
+            .find(|kind| format!("{kind:?}") == **name);
+        types.extend(kind.filter(|kind| !types.contains(kind)));
+        kind.is_none()
+    });
+    let first_unknown = unknown.next();
+    let others = unknown.count();
+    if let Some(name) = first_unknown {
+        warn!(
+            plugin = plugin.name,
+            plugin_id = %plugin.id,
+            name,
+            others,
+            "wasm plugin declares image types no provider supplies; ignoring them"
+        );
+    }
+    types
+}
+
+/// The images a guest offers of the `types` its plugin declares, without those
+/// that cannot be used (see [`answered`]), in the order every provider's are
+/// taken for a library in `language` (upstream's `ProviderManager.GetImages`).
+fn offered_images(
+    offered: Vec<bindings::types::ImageCandidate>,
+    types: &[ImageType],
+    language: &str,
+    may_name_host: impl Fn(&str) -> bool,
+    dropped: impl Fn(&'static str, &str),
+) -> Vec<ferrofin_model::providers::RemoteImageInfo> {
+    let mut images: Vec<ferrofin_model::providers::RemoteImageInfo> = Vec::new();
+    for image in offered {
+        let Some(kind) = types
+            .iter()
+            .copied()
+            .find(|kind| format!("{kind:?}") == image.kind)
+        else {
+            dropped("kind", "an image type the plugin does not declare");
+            continue;
+        };
+        if images.iter().filter(|other| other.type_ == kind).count() >= MAX_OFFERED_IMAGES {
+            dropped("remote-images", "more than 50 images of a type");
+            continue;
+        }
+        let Some(url) = answered_image("url", Some(image.url), &may_name_host, &dropped) else {
+            continue;
+        };
+        images.push(ferrofin_model::providers::RemoteImageInfo {
+            type_: kind,
+            url: Some(url.into()),
+            width: image.width.and_then(|width| i32::try_from(width).ok()),
+            height: image.height.and_then(|height| i32::try_from(height).ok()),
+            language: image.language.filter(|language| {
+                let code = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+                let is_code = language.chars().all(code);
+                if !is_code {
+                    dropped("language", "not a language code");
+                }
+                is_code
+            }),
+            ..Default::default()
+        });
+    }
+    order_by_language_descending(&mut images, language, |image| {
+        (image.language.as_deref(), None, None)
+    });
+    images
+}
+
+/// A date of a plugin's answer: a full RFC 3339 time, or a plain `YYYY-MM-DD`,
+/// midnight UTC as every provider's plain date. The year is one a .NET client's
+/// `DateTime` holds.
+pub(crate) fn answered_date(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{DateTime, Datelike as _};
+    let text = text.trim();
+    DateTime::parse_from_rfc3339(text)
+        .or_else(|_| DateTime::parse_from_rfc3339(&format!("{text}T00:00:00Z")))
+        .map(|date| date.to_utc())
+        .ok()
+        .filter(|date| (1..=9999).contains(&date.year()))
+}
+
+/// The date of a plugin's answer in `field`, with one that is no date told to
+/// `dropped`.
+fn answered_day(
+    field: &'static str,
+    text: Option<String>,
+    dropped: impl Fn(&'static str, &str),
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let text = text.filter(|text| !text.trim().is_empty())?;
+    let date = answered_date(&text);
+    if date.is_none() {
+        dropped(field, "not a YYYY-MM-DD or RFC 3339 date");
+    }
+    date
+}
+
 impl WasmMetadataProvider {
+    /// Whether the plugin may contact `host` itself.
+    fn may_name_host(&self, host: &str) -> bool {
+        capabilities::may_name_host(
+            &self.plugin.http,
+            self.plugin.private_http_allowed,
+            &self.plugin.egress,
+            host,
+        )
+    }
+
     /// The shared per-item gate: `None` while the collaborators are unarmed
     /// or the plugin is disabled, otherwise the fresh config JSON to hand
     /// the guest. Snapshot-cached per [`METADATA_GATE_CACHE_TTL`].
@@ -1588,14 +2146,211 @@ impl WasmMetadataProvider {
         };
         Ok(enabled.then_some(config))
     }
+
+    /// Whether the plugin takes part: it is enabled, as far as that can be told.
+    async fn takes_part(&self) -> bool {
+        matches!(self.gate().await, Ok(Some(_)))
+    }
+
+    /// Whether items of `kind` are among those it is a provider for.
+    fn serves(&self, kind: ferrofin_model::data::BaseItemKind) -> bool {
+        self.plugin.provider_info.as_ref().is_some_and(|info| {
+            let kind = format!("{kind:?}");
+            info.supported_kinds.contains(&kind)
+        })
+    }
+
+    /// Logs that a value of the guest's answer cannot be used: a warning the
+    /// first time for each `field`, then `debug`, as a plugin that gets one
+    /// wrong gets it wrong for every item of a scan.
+    fn drop_value(
+        &self,
+        item_id: Option<&tracing::field::DisplayValue<Uuid>>,
+        field: &'static str,
+        why: &str,
+    ) {
+        let plugin = self.plugin.descriptor.id;
+        let name = &self.plugin.descriptor.name;
+        let first = self
+            .dropped
+            .lock()
+            .expect("dropped fields lock poisoned")
+            .insert(field);
+        if first {
+            warn!(%plugin, name, item_id, field, why, "part of a wasm plugin's answer cannot be used; more for this field goes to debug");
+        } else {
+            debug!(%plugin, name, item_id, field, why, "part of a wasm plugin's answer cannot be used");
+        }
+    }
+}
+
+/// The most text one metadata answer may hold, in bytes: as much as one value a
+/// plugin saves. It is stored with the item.
+const MAX_ANSWERED_TEXT: usize = 1024 * 1024;
+
+/// `offer`, unless its text is over [`MAX_ANSWERED_TEXT`], which `dropped` is
+/// told of.
+fn of_storable_size(
+    offer: Option<bindings::types::MetadataResult>,
+    dropped: impl Fn(&'static str, &str),
+) -> Option<bindings::types::MetadataResult> {
+    let found = offer?;
+    let single = [
+        &found.name,
+        &found.original_title,
+        &found.sort_name,
+        &found.overview,
+        &found.tagline,
+        &found.official_rating,
+    ];
+    let people = found.people.iter();
+    let ids = people.clone().flat_map(|person| &person.provider_ids);
+    let texts = single
+        .into_iter()
+        .flatten()
+        .chain(found.genres.iter().chain(&found.studios).chain(&found.tags))
+        .chain(
+            people
+                .flat_map(|person| [Some(&person.name), person.role.as_ref(), Some(&person.kind)])
+                .flatten(),
+        )
+        .chain(
+            found
+                .provider_ids
+                .iter()
+                .chain(ids)
+                .flat_map(|(provider, id)| [provider, id]),
+        );
+    // One more for each: a list is stored with a separator, for an empty text too.
+    if texts.map(|text| text.len() + 1).sum::<usize>() > MAX_ANSWERED_TEXT {
+        dropped("answer", "more than 1 MiB of text");
+        return None;
+    }
+    Some(found)
+}
+
+/// The guest's answer as the scanner folds it, without the values that cannot
+/// be used, each of which `dropped` is told of: the field, then why.
+///
+/// `may_name_host` says whether the plugin may contact a host itself. The
+/// server downloads a person's photo on the plugin's word, so only from there,
+/// and any text but an `http(s)` address would be read as a file on this
+/// machine.
+fn answered(
+    found: bindings::types::MetadataResult,
+    may_name_host: impl Fn(&str) -> bool,
+    dropped: impl Fn(&'static str, &str),
+) -> ferrofin_traits::providers::DynamicMetadataResult {
+    let date = |field, text| answered_day(field, text, &dropped);
+    if found.people.len() > MAX_CREDITED_PEOPLE {
+        dropped("people", "more than 200 people");
+    }
+    ferrofin_traits::providers::DynamicMetadataResult {
+        name: found.name,
+        original_title: found.original_title,
+        sort_name: found.sort_name,
+        overview: found.overview,
+        tagline: found.tagline,
+        production_year: found.production_year,
+        premiere_date: date("premiere-date", found.premiere_date),
+        end_date: date("end-date", found.end_date),
+        community_rating: found.community_rating,
+        critic_rating: found.critic_rating,
+        official_rating: found.official_rating,
+        genres: found.genres,
+        studios: found.studios,
+        tags: found.tags,
+        provider_ids: found.provider_ids,
+        people: found
+            .people
+            .into_iter()
+            .take(MAX_CREDITED_PEOPLE)
+            .map(|person| ferrofin_traits::providers::DynamicPerson {
+                name: person.name,
+                role: person.role,
+                kind: person.kind,
+                provider_ids: person
+                    .provider_ids
+                    .into_iter()
+                    .take(MAX_LISTED_IDS)
+                    .collect(),
+                image_url: answered_image("image-url", person.image_url, &may_name_host, &dropped)
+                    .map(String::from),
+            })
+            .collect(),
+    }
+}
+
+/// The image address in `field` of a plugin's answer: `http` or `https`, on a
+/// host `may_name_host` allows the plugin.
+fn answered_image(
+    field: &'static str,
+    text: Option<String>,
+    may_name_host: impl Fn(&str) -> bool,
+    dropped: impl Fn(&'static str, &str),
+) -> Option<reqwest::Url> {
+    let text = text.filter(|text| !text.trim().is_empty())?;
+    let url = reqwest::Url::parse(&text)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"));
+    let Some(url) = url else {
+        dropped(field, "not an http or https address");
+        return None;
+    };
+    if !url.host_str().is_some_and(may_name_host) {
+        dropped(field, "on a host the plugin does not declare");
+        return None;
+    }
+    Some(url)
+}
+
+/// The guest's search results as the Identify dialog lists them, without the
+/// values that cannot be used (see [`answered`]).
+fn search_results(
+    found: Vec<bindings::types::SearchResult>,
+    may_name_host: impl Fn(&str) -> bool,
+    dropped: impl Fn(&'static str, &str),
+) -> Vec<ferrofin_model::providers::RemoteSearchResult> {
+    if found.len() > MAX_SEARCH_RESULTS {
+        dropped("results", "more than 50 results");
+    }
+    found
+        .into_iter()
+        .take(MAX_SEARCH_RESULTS)
+        .filter(|result| {
+            let named = !result.name.trim().is_empty();
+            if !named {
+                dropped("name", "a search result without a title");
+            }
+            named
+        })
+        .map(|result| ferrofin_model::providers::RemoteSearchResult {
+            name: Some(result.name),
+            production_year: result.production_year,
+            overview: result.overview,
+            premiere_date: answered_day("premiere-date", result.premiere_date, &dropped),
+            image_url: answered_image("image-url", result.image_url, &may_name_host, &dropped)
+                .and_then(|url| ferrofin_util::source_url::page_address(url.as_str())),
+            provider_ids: Some(
+                result
+                    .provider_ids
+                    .into_iter()
+                    .take(MAX_LISTED_IDS)
+                    .collect(),
+            ),
+            ..Default::default()
+        })
+        .collect()
 }
 
 /// Projects a scanner lookup into the wire [`ItemSummary`] a scan offer
-/// carries — identity only; the plugin queries for anything richer, and
-/// per-user fields never apply to a scan.
+/// carries — what identifies the item only; the plugin queries for anything
+/// richer, and per-user fields never apply to a scan.
 fn scan_wire_item(
     item: &ferrofin_traits::providers::DynamicMetadataLookup,
 ) -> bindings::types::ItemSummary {
+    let mut provider_ids = item.provider_ids.clone();
+    provider_ids.sort();
     bindings::types::ItemSummary {
         id: item.item_id.to_string(),
         name: item.name.clone(),
@@ -1607,11 +2362,48 @@ fn scan_wire_item(
         premiere_date: None,
         date_created: None,
         community_rating: None,
-        production_year: None,
+        production_year: item.production_year,
         is_folder: false,
         played: None,
         is_favorite: None,
         playback_position_ticks: None,
+        play_count: None,
+        last_played_date: None,
+        likes: None,
+        artists: Vec::new(),
+        album_artists: Vec::new(),
+        album: None,
+        index_number: item.index_number,
+        index_number_end: item.index_number_end,
+        parent_index_number: item.parent_index_number,
+        tags: Vec::new(),
+        provider_ids,
+        media_type: None,
+        overview: None,
+        tagline: None,
+        official_rating: None,
+        critic_rating: None,
+        original_title: None,
+        sort_name: None,
+        studios: Vec::new(),
+        series_id: None,
+        series_name: None,
+        season_id: None,
+        season_name: None,
+        episode_title: None,
+        is_missing: false,
+    }
+}
+
+/// What `metadata-lookup` and `remote-images` are asked about `item`.
+fn metadata_request(
+    item: &ferrofin_traits::providers::DynamicMetadataLookup,
+) -> bindings::types::MetadataRequest {
+    bindings::types::MetadataRequest {
+        item: scan_wire_item(item),
+        language: item.language.to_lowercase(),
+        country: item.country.to_uppercase(),
+        series_provider_ids: item.series_provider_ids.clone(),
     }
 }
 
@@ -1655,91 +2447,155 @@ impl ferrofin_traits::providers::DynamicMetadataProvider for WasmMetadataProvide
         let Some(config) = self.gate().await? else {
             return Ok(None);
         };
-        let wire_item = scan_wire_item(item);
         let offer = self
             .plugin
             .runtime
-            .metadata_lookup(wire_item, item.provider_ids.clone(), config)
+            .metadata_lookup(metadata_request(item), config)
             .await
             .map_err(ServiceError::backend)?;
+        let dropped = |field, why: &str| self.drop_value(Some(&display(item.item_id)), field, why);
+        Ok(of_storable_size(offer, dropped)
+            .map(|found| answered(found, |host| self.may_name_host(host), dropped)))
+    }
 
-        Ok(
-            offer.map(|m| ferrofin_traits::providers::DynamicMetadataResult {
-                tagline: m.tagline,
-                studios: m.studios,
-                tags: m.tags,
-                official_rating: m.official_rating,
-                end_date: m.end_date,
-                overview: m.overview,
-                production_year: m.production_year,
-                community_rating: m.community_rating,
-                genres: m.genres,
-                provider_ids: m.provider_ids,
-            }),
-        )
+    fn image_types(&self, kind: &str) -> &[ImageType] {
+        let serves = self
+            .plugin
+            .provider_info
+            .as_ref()
+            .is_some_and(|info| info.supported_kinds.iter().any(|k| k == kind));
+        if serves {
+            &self.plugin.image_types
+        } else {
+            &[]
+        }
     }
 
     async fn images(
         &self,
         item: &ferrofin_traits::providers::DynamicMetadataLookup,
-        wanted: &[ferrofin_model::entities::ImageType],
-    ) -> Result<Vec<(ferrofin_model::entities::ImageType, Vec<u8>)>, ServiceError> {
-        if wanted.is_empty() {
-            return Ok(Vec::new());
-        }
+    ) -> Result<Vec<ferrofin_model::providers::RemoteImageInfo>, ServiceError> {
         let Some(config) = self.gate().await? else {
             return Ok(Vec::new());
         };
-        let candidates = self
+        let offered = self
             .plugin
             .runtime
-            .remote_images(scan_wire_item(item), config)
+            .remote_images(metadata_request(item), config)
             .await
             .map_err(ServiceError::backend)?;
+        Ok(offered_images(
+            offered,
+            &self.plugin.image_types,
+            &item.language,
+            |host| self.may_name_host(host),
+            |field, why| self.drop_value(Some(&display(item.item_id)), field, why),
+        ))
+    }
 
-        let mut out = Vec::new();
-        for kind in wanted {
-            // Candidate kinds arrive as strings; parse against the model
-            // enum's serde names so unknown kinds are skipped, not errors.
-            let Some(candidate) = candidates.iter().find(|c| {
-                serde_json::from_value::<ferrofin_model::entities::ImageType>(
-                    serde_json::Value::String(c.kind.clone()),
-                )
-                .is_ok_and(|parsed| parsed == *kind)
-            }) else {
-                continue;
+    fn answer_limit(&self) -> std::time::Duration {
+        self.plugin.runtime.call_limit()
+    }
+
+    async fn download_image(&self, url: &str) -> Result<Option<Vec<u8>>, ServiceError> {
+        let plugin = Arc::clone(&self.plugin);
+        let (cap, timeout) = (self.image_download_cap, self.image_download_timeout);
+        let from = ferrofin_util::source_url::redact_url(url);
+        let url = url.to_owned();
+        tokio::task::spawn_blocking(move || {
+            capabilities::download_image(
+                &plugin.http,
+                &plugin.descriptor.name,
+                plugin.private_http_allowed,
+                &plugin.egress,
+                cap,
+                timeout,
+                &url,
+            )
+        })
+        .await
+        .map_err(|e| ServiceError::backend(format!("image download task failed: {e}")))?
+        .or_else(|error| {
+            let item_id = ferrofin_providers::rate_limit::request_item();
+            let drop = |field, why: &str| {
+                self.drop_value(item_id.as_ref(), field, &format!("{from}: {why}"));
             };
-            let plugin = Arc::clone(&self.plugin);
-            let http = Arc::clone(&self.http);
-            let url = candidate.url.clone();
-            let (cap, timeout) = (self.image_download_cap, self.image_download_timeout);
-            let downloaded = tokio::task::spawn_blocking(move || {
-                capabilities::download_image(
-                    &http,
-                    &plugin.descriptor.name,
-                    plugin.private_http_allowed,
-                    &plugin.egress,
-                    cap,
-                    timeout,
-                    &url,
-                )
-            })
-            .await
-            .map_err(|e| ServiceError::backend(format!("image download task failed: {e}")))?;
-            match downloaded {
-                Ok(bytes) => out.push((*kind, bytes)),
-                // A refused/failed candidate loses its slot but never the
-                // scan — same rule as every other plugin offer.
-                Err(reason) => warn!(
-                    plugin = %self.plugin.descriptor.id,
-                    item_id = %item.item_id,
-                    kind = ?kind,
-                    reason,
-                    "wasm plugin artwork candidate refused/failed; skipping"
+            match error {
+                capabilities::FetchError::Refused(why) => drop("refused image address", &why),
+                capabilities::FetchError::TooLarge(cap) => drop(
+                    "image size",
+                    &format!("over FERROFIN_WASM_IMAGE_DOWNLOAD_MB ({cap} bytes)"),
                 ),
+                capabilities::FetchError::Failed(why) => {
+                    drop("image download", &why);
+                    return Err(ServiceError::backend(why));
+                }
             }
-        }
-        Ok(out)
+            Ok(None)
+        })
+    }
+}
+
+#[async_trait]
+impl ferrofin_providers::RemoteSearchProvider for WasmMetadataProvider {
+    fn name(&self) -> &str {
+        ferrofin_traits::providers::DynamicMetadataProvider::name(self)
+    }
+
+    fn supports(&self, item_kind: ferrofin_model::data::BaseItemKind) -> bool {
+        self.serves(item_kind)
+    }
+
+    /// The plugin reads the library in this call as in the background, for
+    /// nobody, so what it finds is not held to what a user may see.
+    fn administrators_only(&self) -> bool {
+        true
+    }
+
+    async fn get_search_results(
+        &self,
+        request: &ferrofin_traits::providers::RemoteSearchRequest,
+    ) -> Result<Vec<ferrofin_model::providers::RemoteSearchResult>, ServiceError> {
+        let Some(config) = self.gate().await? else {
+            return Ok(Vec::new());
+        };
+        let info = &request.search_info;
+        let mut provider_ids: Vec<_> = info
+            .provider_ids
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        provider_ids.sort();
+        let asked = bindings::types::SearchRequest {
+            kind: format!("{:?}", request.item_kind),
+            name: info.name.clone().unwrap_or_default(),
+            production_year: info.year,
+            language: info
+                .metadata_language
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase(),
+            country: info
+                .metadata_country_code
+                .as_deref()
+                .unwrap_or_default()
+                .to_uppercase(),
+            index_number: info.index_number,
+            parent_index_number: info.parent_index_number,
+            provider_ids,
+        };
+        let found = self
+            .plugin
+            .runtime
+            .remote_search(asked, config)
+            .await
+            .map_err(ServiceError::backend)?;
+        Ok(search_results(
+            found,
+            |host| self.may_name_host(host),
+            |field, why| self.drop_value(Some(&display(request.item_id)), field, why),
+        ))
     }
 }
 
@@ -2246,6 +3102,11 @@ impl WasmMediaAnalysisTask {
             .await
             .map_err(|e| ServiceError::backend(format!("analysis item page: {e}")))?;
         page.sort_by_key(|entity| entity.date_created);
+        let mut external_ids = cx
+            .library
+            .provider_ids_for_items(page_ids)
+            .await
+            .map_err(|e| ServiceError::backend(format!("analysis item provider ids: {e}")))?;
         let provider_id = format!("wasm:{}", plugin.descriptor.id);
         for entity in page {
             let item_id = Uuid::parse_str(&entity.id)
@@ -2262,7 +3123,8 @@ impl WasmMediaAnalysisTask {
             {
                 continue;
             }
-            let item = capabilities::summarize(&entity, None);
+            let external_ids = external_ids.remove(&item_id).unwrap_or_default();
+            let item = capabilities::summarize(&entity, None, external_ids);
             let call = plugin.runtime.scan_media(item, config.to_owned());
             let Some(answer) = stop.unless_cancelled(call).await else {
                 break;
@@ -2306,14 +3168,22 @@ impl WasmMediaAnalysisTask {
 
 impl WasmPluginHost {
     /// The named-provider identities of every loaded plugin that declares
-    /// one, as (name, supported kinds) — surfaced in the dashboard's
-    /// library-options fetcher lists.
+    /// one — surfaced in the dashboard's library-options fetcher lists.
     #[must_use]
-    pub fn provider_names(&self) -> Vec<(String, Vec<String>)> {
+    pub fn provider_names(&self) -> Vec<ferrofin_providers::library_options::PluginFetcher> {
         self.plugins
             .iter()
-            .filter_map(|p| p.provider_info.as_ref())
-            .map(|info| (info.name.clone(), info.supported_kinds.clone()))
+            .filter_map(|p| {
+                let info = p.provider_info.as_ref()?;
+                Some(ferrofin_providers::library_options::PluginFetcher {
+                    name: info.name.clone(),
+                    kinds: info.supported_kinds.clone(),
+                    image_types: p.image_types.clone(),
+                    subtitles: p.sources.subtitles,
+                    lyrics: p.sources.lyrics,
+                    similar: p.sources.similar,
+                })
+            })
             .collect()
     }
 
@@ -2387,6 +3257,16 @@ impl ferrofin_traits::plugins::PluginRequestHandler for WasmRequestDispatcher {
         if !enabled {
             return Ok(None);
         }
+        // Before a slot is taken and before the guest runs.
+        let required = plugin.page_rules.required(&request.path);
+        if required != PageAccess::Anonymous && !request.is_authenticated {
+            return Err(ServiceError::unauthorized("sign in to open this page"));
+        }
+        if required == PageAccess::Administrator && !request.is_admin {
+            return Err(ServiceError::Forbidden(
+                "this page is for administrators".to_owned(),
+            ));
+        }
         let config = self
             .plugin_manager
             .get_plugin_configuration(plugin_id)
@@ -2419,67 +3299,6 @@ impl ferrofin_traits::plugins::PluginRequestHandler for WasmRequestDispatcher {
             headers: response.headers,
             body: response.body,
         }))
-    }
-}
-
-struct WasmTask {
-    /// Registry key: `wasm-{plugin-uuid}-{task-id}` (stable across restarts).
-    key: String,
-    plugin: Arc<LoadedPlugin>,
-    task: bindings::types::TaskDescriptor,
-    plugin_manager: Arc<dyn PluginManager>,
-}
-
-#[async_trait]
-impl ScheduledTask for WasmTask {
-    fn key(&self) -> &str {
-        &self.key
-    }
-
-    fn name(&self) -> &str {
-        &self.task.name
-    }
-
-    fn description(&self) -> &str {
-        &self.task.description
-    }
-
-    fn category(&self) -> &str {
-        &self.task.category
-    }
-
-    async fn execute(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
-        // Self-gate on the enabled flag, like every Tier-1a extension task.
-        let enabled = self
-            .plugin_manager
-            .get_plugin(self.plugin.descriptor.id)
-            .await?
-            .is_some_and(|d| d.enabled);
-        if !enabled {
-            warn!(
-                plugin = self.plugin.descriptor.name,
-                task = self.task.name,
-                "wasm plugin task skipped: plugin is disabled"
-            );
-            return Ok(());
-        }
-        let config = self
-            .plugin_manager
-            .get_plugin_configuration(self.plugin.descriptor.id)
-            .await
-            .map_or_else(
-                |_| String::from("{}"),
-                |bytes| String::from_utf8_lossy(&bytes).into_owned(),
-            );
-
-        // The run's one guest call. A stop ends the wait for it: one still
-        // queued is then not made, one in progress goes on to its end.
-        let call = self.plugin.runtime.run_task(self.task.id.clone(), config);
-        let Some(answer) = progress.cancel_token().unless_cancelled(call).await else {
-            progress.stopped();
-            return Ok(());
-        };
-        answer.map_err(ServiceError::backend)
     }
 }
 
@@ -2591,6 +3410,7 @@ mod tests {
             has_image: false,
             can_uninstall: false,
             configuration_file_name: None,
+            not_supported: false,
         }
     }
 
@@ -2640,13 +3460,28 @@ mod tests {
                 .unwrap()
                 .contains("built-in fetcher")
         );
+        // An id a search gives out finds its provider by this name.
+        for source in [
+            "open subtitles",
+            "LrcLib Lyrics",
+            "ListenBrainz",
+            "Local Genre/Tag",
+            // As its folder is called.
+            "Local Genre Tag",
+        ] {
+            assert!(provider_name_violation(source).is_some(), "{source}");
+        }
         assert!(
             provider_name_violation(&"x".repeat(PROVIDER_NAME_MAX + 1))
                 .unwrap()
                 .contains("exceeds")
         );
+        for markup in ["<b>Db", "Db\"", "Db>"] {
+            let why = provider_name_violation(markup).expect(markup);
+            assert!(why.contains("markup"), "{why}");
+        }
         // A distinct, right-sized name is accepted.
-        assert!(provider_name_violation("AcmeDb").is_none());
+        assert!(provider_name_violation("Bob's & Ann's Db").is_none());
         assert!(provider_name_violation(&"x".repeat(PROVIDER_NAME_MAX)).is_none());
     }
 
@@ -2707,5 +3542,354 @@ mod tests {
         assert!(!html.contains("<img"), "unescaped guest name: {html}");
         assert!(html.contains("&lt;img"), "{html}");
         assert!(html.contains("&amp;"), "{html}");
+    }
+
+    fn found() -> crate::bindings::types::MetadataResult {
+        crate::bindings::types::MetadataResult {
+            overview: None,
+            production_year: None,
+            community_rating: None,
+            genres: Vec::new(),
+            provider_ids: Vec::new(),
+            tagline: None,
+            studios: Vec::new(),
+            tags: Vec::new(),
+            official_rating: None,
+            end_date: None,
+            name: None,
+            original_title: None,
+            sort_name: None,
+            premiere_date: None,
+            critic_rating: None,
+            people: Vec::new(),
+        }
+    }
+
+    /// [`super::answered`] for a plugin that may contact `photos.example`, with
+    /// the fields a value was dropped from.
+    fn answered(
+        found: crate::bindings::types::MetadataResult,
+    ) -> (
+        ferrofin_traits::providers::DynamicMetadataResult,
+        Vec<&'static str>,
+    ) {
+        let dropped = std::cell::RefCell::new(Vec::new());
+        let answer = super::answered(
+            found,
+            |host| host == "photos.example",
+            |field, _| dropped.borrow_mut().push(field),
+        );
+        (answer, dropped.into_inner())
+    }
+
+    #[rstest::rstest]
+    #[case("1999-03-30", Some("1999-03-30T00:00:00Z"))]
+    #[case(" 1999-03-30 ", Some("1999-03-30T00:00:00Z"))]
+    #[case("1999-03-30T22:00:00-04:00", Some("1999-03-31T02:00:00Z"))]
+    #[case("1999-02-30", None)]
+    #[case("30/03/1999", None)]
+    #[case("1999", None)]
+    #[case("99-1-2", None)]
+    #[case("+20000-01-01", None)]
+    #[case("-0044-03-15", None)]
+    #[case("0000-01-01", None)]
+    #[case("9999-12-31T23:00:00-04:00", None)]
+    #[case("0001-01-01", Some("0001-01-01T00:00:00Z"))]
+    fn an_answered_date_is_plain_or_rfc_3339(#[case] text: &str, #[case] stored: Option<&str>) {
+        let (answer, dropped) = answered(crate::bindings::types::MetadataResult {
+            premiere_date: Some(text.to_owned()),
+            end_date: Some(text.to_owned()),
+            ..found()
+        });
+        let stored = stored.map(|text| text.parse::<chrono::DateTime<chrono::Utc>>().unwrap());
+        assert_eq!((answer.premiere_date, answer.end_date), (stored, stored));
+        let expected: &[&str] = match stored {
+            Some(_) => &[],
+            None => &["premiere-date", "end-date"],
+        };
+        assert_eq!(dropped, expected);
+    }
+
+    /// A date or a photo left blank is one the plugin does not have, not one
+    /// it got wrong.
+    #[test]
+    fn a_blank_value_is_dropped_silently() {
+        let (answer, dropped) = answered(crate::bindings::types::MetadataResult {
+            premiere_date: Some(String::new()),
+            people: vec![credited("A", Some(" "))],
+            ..found()
+        });
+        assert_eq!(answer.premiere_date, None);
+        assert_eq!(answer.people[0].image_url, None);
+        assert_eq!(dropped, [""; 0]);
+    }
+
+    fn credited(name: &str, image_url: Option<&str>) -> crate::bindings::types::CreditedPerson {
+        crate::bindings::types::CreditedPerson {
+            name: name.to_owned(),
+            role: None,
+            kind: "Actor".to_owned(),
+            provider_ids: Vec::new(),
+            image_url: image_url.map(str::to_owned),
+        }
+    }
+
+    /// The server fetches a photo for the plugin, so only from where the
+    /// plugin may fetch itself; a path would be read as a file here. The person
+    /// is credited either way.
+    #[rstest::rstest]
+    #[case("https://photos.example/a.jpg", Some("https://photos.example/a.jpg"))]
+    #[case("HTTP://Photos.Example/a.jpg", Some("http://photos.example/a.jpg"))]
+    #[case("https://elsewhere.example/a.jpg", None)]
+    #[case("https://photos.example@elsewhere.example/a.jpg", None)]
+    #[case("http://127.0.0.1/a.jpg", None)]
+    #[case("file://photos.example/etc/passwd", None)]
+    #[case("/etc/passwd", None)]
+    #[case("photos.example/a.jpg", None)]
+    fn a_photo_comes_from_a_host_the_plugin_may_contact(
+        #[case] url: &str,
+        #[case] kept: Option<&str>,
+    ) {
+        let (answer, dropped) = answered(crate::bindings::types::MetadataResult {
+            people: vec![credited("A", Some(url))],
+            ..found()
+        });
+        assert_eq!(answer.people[0].name, "A");
+        assert_eq!(answer.people[0].image_url.as_deref(), kept);
+        assert_eq!(dropped.len(), usize::from(kept.is_none()));
+    }
+
+    fn searched(name: &str, image_url: Option<&str>) -> crate::bindings::types::SearchResult {
+        crate::bindings::types::SearchResult {
+            name: name.to_owned(),
+            production_year: None,
+            overview: None,
+            premiere_date: None,
+            image_url: image_url.map(str::to_owned),
+            provider_ids: Vec::new(),
+        }
+    }
+
+    /// jellyfin-web writes a result's poster into
+    /// `style="background-image:url('…')"` and `<img src="…">` as it is, so
+    /// nothing in it may end the attribute or the string.
+    #[rstest::rstest]
+    #[case::plain(
+        "https://a.example/p/x.jpg?w=1&h=2",
+        Some("https://a.example/p/x.jpg?w=1&h=2")
+    )]
+    #[case::attribute(
+        "https://a.example/x\"onerror=\"alert(1)",
+        Some("https://a.example/x%22onerror=%22alert(1)")
+    )]
+    #[case::css_string(
+        "https://a.example/x');position:fixed;y:url('",
+        Some("https://a.example/x%27)%3Bposition:fixed%3By:url(%27")
+    )]
+    #[case::numeric_reference(
+        "https://a.example/x?a=&#39;);position:fixed",
+        Some("https://a.example/x?a=&")
+    )]
+    #[case::named_reference(
+        "https://a.example/x?a=&apos;)&quot;",
+        Some("https://a.example/x?a=&apos%3B)&quot%3B")
+    )]
+    #[case::escaped_end("https://a.example/x?a\\", Some("https://a.example/x?a%5C"))]
+    #[case::host(
+        "https://x\"onerror=\"alert(1).a.example/",
+        Some("https://x%22onerror=%22alert(1).a.example/")
+    )]
+    #[case::script("javascript:alert(1)//a.example", None)]
+    #[case::inline("data:image/svg+xml,<svg onload=alert(1)>", None)]
+    #[case::a_file("file://a.example/etc/passwd", None)]
+    #[case::elsewhere("https://b.example/x.jpg", None)]
+    fn a_searchs_poster_cannot_leave_its_place_in_the_page(
+        #[case] url: &str,
+        #[case] kept: Option<&str>,
+    ) {
+        let dropped = std::cell::RefCell::new(Vec::new());
+        let results = search_results(
+            vec![searched("A", Some(url))],
+            |host| host.ends_with("a.example"),
+            |field, _| dropped.borrow_mut().push(field),
+        );
+        assert_eq!(results[0].name.as_deref(), Some("A"));
+        assert_eq!(results[0].image_url.as_deref(), kept);
+        assert_eq!(dropped.into_inner().len(), usize::from(kept.is_none()));
+    }
+
+    #[test]
+    fn a_search_gives_at_most_50_titled_results() {
+        let search = |results| {
+            let dropped = std::cell::RefCell::new(Vec::new());
+            let kept = search_results(
+                results,
+                |_| true,
+                |field, _| dropped.borrow_mut().push(field),
+            );
+            (kept, dropped.into_inner())
+        };
+        let titled = |n: usize| (0..n).map(|i| searched(&i.to_string(), None)).collect();
+        let (kept, dropped) = search(titled(50));
+        assert_eq!((kept.len(), dropped.len()), (50, 0));
+        let (kept, dropped) = search(titled(51));
+        assert_eq!((kept.len(), dropped), (50, vec!["results"]));
+        assert_eq!(kept[49].name.as_deref(), Some("49"), "the first 50");
+
+        let mut many = searched("A", None);
+        many.provider_ids = (0..51).map(|i| (i.to_string(), "1".to_owned())).collect();
+        many.premiere_date = Some("soon".to_owned());
+        let (kept, dropped) = search(vec![searched(" \t", None), many]);
+        assert_eq!(kept.len(), 1, "a result without a title is left out");
+        assert_eq!(kept[0].provider_ids.as_ref().unwrap().len(), 50);
+        assert_eq!(kept[0].premiere_date, None);
+        assert_eq!(dropped, ["name", "premiere-date"]);
+    }
+
+    #[test]
+    fn an_offer_gives_at_most_50_images_of_a_type() {
+        use crate::bindings::types::ImageCandidate;
+        let image = |kind: &str, n: usize| ImageCandidate {
+            kind: kind.to_owned(),
+            url: format!("https://a.example/{n}"),
+            width: Some(u32::MAX),
+            height: None,
+            language: None,
+        };
+        let dropped = std::cell::RefCell::new(Vec::new());
+        let kept = offered_images(
+            (0..51)
+                .map(|n| image("Logo", n))
+                .chain([image("Banner", 51)])
+                .collect(),
+            &[ImageType::Logo, ImageType::Banner],
+            "",
+            |_| true,
+            |field, _| dropped.borrow_mut().push(field),
+        );
+        let addresses: Vec<_> = kept.iter().filter_map(|image| image.url.clone()).collect();
+        let first_50_and_the_banner: Vec<_> = (0..50)
+            .chain([51])
+            .map(|n| format!("https://a.example/{n}"))
+            .collect();
+        assert_eq!(addresses, first_50_and_the_banner);
+        assert_eq!(dropped.into_inner(), ["remote-images"]);
+        assert_eq!(kept[0].width, None, "wider than any image is not known");
+    }
+
+    /// An image in the library's language goes first, then an English one, then
+    /// one without a language; within a language the plugin's order stands.
+    #[test]
+    fn an_offer_goes_by_the_librarys_language() {
+        let offered = [Some("de"), None, Some("en"), Some("fr"), Some("FR")]
+            .into_iter()
+            .enumerate()
+            .map(|(n, language)| crate::bindings::types::ImageCandidate {
+                kind: "Logo".to_owned(),
+                url: format!("https://a.example/{n}"),
+                width: None,
+                height: None,
+                language: language.map(str::to_owned),
+            })
+            .collect();
+        let kept = offered_images(offered, &[ImageType::Logo], "fr", |_| true, |_, _| {});
+        let languages: Vec<_> = kept.iter().map(|image| image.language.as_deref()).collect();
+        assert_eq!(
+            languages,
+            [Some("fr"), Some("FR"), Some("en"), None, Some("de")]
+        );
+    }
+
+    /// jellyfin-web's image dialog puts an image's language into the page as
+    /// it is.
+    #[test]
+    fn an_offered_language_holds_no_markup() {
+        let offered = vec![crate::bindings::types::ImageCandidate {
+            kind: "Logo".to_owned(),
+            url: "https://a.example/logo.png".to_owned(),
+            width: None,
+            height: None,
+            language: Some("en\"><script>".to_owned()),
+        }];
+        let dropped = std::cell::RefCell::new(Vec::new());
+        let kept = offered_images(
+            offered,
+            &[ImageType::Logo],
+            "",
+            |_| true,
+            |field, _| dropped.borrow_mut().push(field),
+        );
+        assert_eq!(kept[0].language, None);
+        assert_eq!(dropped.into_inner(), ["language"]);
+    }
+
+    #[test]
+    fn an_answer_over_1_mib_of_text_is_not_used() {
+        const PART: usize = MAX_ANSWERED_TEXT / 16;
+        let text = |len: usize| "x".repeat(len - 1);
+        // 16 texts, one of each kind: the limit, and `last` more bytes.
+        let answer = |last: usize| crate::bindings::types::MetadataResult {
+            name: Some(text(PART)),
+            original_title: Some(text(PART)),
+            sort_name: Some(text(PART)),
+            overview: Some(text(PART)),
+            tagline: Some(text(PART)),
+            official_rating: Some(text(PART)),
+            genres: vec![text(PART)],
+            studios: vec![text(PART)],
+            tags: vec![text(PART)],
+            provider_ids: vec![(text(PART), text(PART))],
+            people: vec![crate::bindings::types::CreditedPerson {
+                role: Some(text(PART)),
+                kind: text(PART),
+                provider_ids: vec![(text(PART), text(PART + last))],
+                ..credited(&text(PART), None)
+            }],
+            ..found()
+        };
+        let dropped = std::cell::RefCell::new(Vec::new());
+        let used = |offer| {
+            super::of_storable_size(offer, |field, _| dropped.borrow_mut().push(field)).is_some()
+        };
+        assert!(used(Some(answer(0))));
+        assert!(!used(None));
+        assert!(dropped.borrow().is_empty());
+        assert!(!used(Some(answer(1))));
+        assert!(!used(Some(crate::bindings::types::MetadataResult {
+            tags: vec![String::new(); MAX_ANSWERED_TEXT + 1],
+            ..found()
+        })));
+        assert_eq!(dropped.into_inner(), ["answer", "answer"]);
+    }
+
+    #[test]
+    fn an_answer_credits_at_most_200_people() {
+        let people = |n: usize| crate::bindings::types::MetadataResult {
+            people: (0..n).map(|i| credited(&i.to_string(), None)).collect(),
+            ..found()
+        };
+        let (answer, dropped) = answered(people(200));
+        assert_eq!((answer.people.len(), dropped.len()), (200, 0));
+        let (answer, dropped) = answered(people(201));
+        assert_eq!((answer.people.len(), dropped), (200, vec!["people"]));
+        assert_eq!(answer.people[199].name, "199", "the first 200");
+
+        let mut person = credited("A", None);
+        person.provider_ids = (0..51).map(|i| (i.to_string(), "1".to_owned())).collect();
+        let (answer, _) = answered(crate::bindings::types::MetadataResult {
+            people: vec![person],
+            ..found()
+        });
+        assert_eq!(answer.people[0].provider_ids.len(), 50);
+    }
+
+    #[test]
+    fn a_scanned_item_is_offered_its_ids_sorted_by_provider() {
+        let known = |provider: &str| (provider.to_owned(), "1".to_owned());
+        let item = super::scan_wire_item(&ferrofin_traits::providers::DynamicMetadataLookup {
+            provider_ids: vec![known("Tmdb"), known("Imdb")],
+            ..Default::default()
+        });
+        assert_eq!(item.provider_ids, [known("Imdb"), known("Tmdb")]);
     }
 }

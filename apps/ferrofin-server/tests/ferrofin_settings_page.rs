@@ -10,14 +10,17 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
-use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
 use ferrofin_extensions::ferrofin_settings::EXTENSION_ID;
-use ferrofin_server::config::Config;
+use ferrofin_model::secret::Secret;
+use ferrofin_server::config::{Config, DatabaseSettings};
 use ferrofin_server::state::build_app_state;
 use tower::ServiceExt as _;
 
 const ADMIN_USER: &str = "admin";
 const ADMIN_PASSWORD: &str = "settings-page-pw";
+const DATABASE_PASSWORD: &str = "settings-page-db-pw";
+const DATABASE_PASSWORD_FILE: &str = "/run/settings-page-db-pw-file";
 
 const CLIENT_AUTH: &str = "MediaBrowser Client=\"settings-page-test\", Device=\"test\", \
                            DeviceId=\"settings-page-test-1\", Version=\"1.0\"";
@@ -56,15 +59,18 @@ async fn the_settings_page_is_listed_served_without_values_and_hidden_with_its_p
         server_name: "ferrofin-settings-page-test".to_owned(),
         admin_user: ADMIN_USER.to_owned(),
         admin_password: ADMIN_PASSWORD.to_owned(),
+        // No start takes these on SQLite; here they show what the routes give.
+        database: DatabaseSettings {
+            password: Some(Secret::from(DATABASE_PASSWORD)),
+            password_file: Some(DATABASE_PASSWORD_FILE.into()),
+            ..DatabaseSettings::default()
+        },
         ..Config::test_stub(temp.path())
     };
     for dir in [&config.config_dir, &config.data_dir, &config.cache_dir] {
         std::fs::create_dir_all(dir).expect("dir");
     }
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: std::path::PathBuf::from("ffmpeg"),
@@ -156,6 +162,13 @@ async fn the_settings_page_is_listed_served_without_values_and_hidden_with_its_p
             .is_empty(),
         "{settings}"
     );
+    let database_password = settings["Settings"]
+        .as_array()
+        .expect("settings list")
+        .iter()
+        .find(|setting| setting["Key"] == "database.password")
+        .expect("a row");
+    assert_eq!(database_password["Value"], "set, not shown");
 
     // `log_format` is a choice, stored in `config.toml`, each option with
     // its note.
@@ -201,6 +214,14 @@ async fn the_settings_page_is_listed_served_without_values_and_hidden_with_its_p
         .await
     };
     let before = system_configuration().await;
+    // The database password and the path of its file are in neither answer.
+    for body in [
+        settings.to_string(),
+        String::from_utf8_lossy(&before).into_owned(),
+    ] {
+        assert!(!body.contains(DATABASE_PASSWORD), "{body}");
+        assert!(!body.contains(DATABASE_PASSWORD_FILE), "{body}");
+    }
     let saved = router
         .clone()
         .oneshot(

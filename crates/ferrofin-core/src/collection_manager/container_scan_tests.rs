@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::library::{LibraryManager as _, ScanTrigger};
-use ferrofin_traits::providers::ProviderManager;
+use ferrofin_traits::providers::{MetadataRefreshOptions, ProviderManager};
 use futures_util::FutureExt as _;
 use rstest::rstest;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::container_refresh_tests::{
-    Change, FRIEND, Lab, RefreshBeforeSave, UNHINDERED, bounded, default_refresh, media_library,
+    Change, FRIEND, Lab, RefreshBeforeSave, UNHINDERED, bounded, default_refresh, full_refresh,
+    killed_before_the_file, media_library, replace_all,
 };
 use super::item_data;
 use crate::file_system::FerrofinFileSystem;
@@ -46,7 +47,7 @@ impl Stop {
 
 impl RefreshBeforeSave {
     /// The real provider manager, stopping at `at` ([`Stop`]).
-    fn stopping(lab: &Lab, item: Uuid, at: usize) -> Arc<Self> {
+    pub(super) fn stopping(lab: &Lab, item: Uuid, at: usize) -> Arc<Self> {
         let stop = Stop {
             item,
             at,
@@ -57,7 +58,7 @@ impl RefreshBeforeSave {
         Self::with_stop(lab, default_refresh(), Some(stop))
     }
 
-    async fn stopped(&self) {
+    pub(super) async fn stopped(&self) {
         bounded(self.stop.as_ref().expect("stop").here.notified()).await;
     }
 
@@ -134,14 +135,19 @@ impl Lab {
     /// The library manager over a real scanner of the media library, which
     /// locks and saves through `providers`.
     fn scanning(&self, providers: Arc<dyn ProviderManager>) -> Arc<FerrofinLibraryManager> {
-        let scanner = LibraryScanner::new(
+        let scanner = Arc::new(self.scanner(providers));
+        Arc::new(concrete_library_manager_over(self.db.clone()).with_scanner(scanner))
+    }
+
+    /// The scanner of [`scanning`](Self::scanning).
+    pub(super) fn scanner(&self, providers: Arc<dyn ProviderManager>) -> LibraryScanner {
+        LibraryScanner::new(
             Arc::clone(&self.folders),
             Arc::new(FerrofinFileSystem::new()),
             self.persistence.clone(),
         )
         .with_items(item_repository_over(self.db.clone()))
-        .with_metadata_savers(providers);
-        Arc::new(concrete_library_manager_over(self.db.clone()).with_scanner(Arc::new(scanner)))
+        .with_metadata_savers(providers)
     }
 }
 
@@ -253,6 +259,53 @@ async fn a_share_taken_away_while_a_scan_merges_the_file_stays_away() {
         Err(_) => bounded(changed).await,
     }
     .expect("change");
+    bounded(scanning).await.expect("scan");
+
+    mix.is(Change::Revoke).await;
+}
+
+/// The server was killed before it wrote the file of a change (gl-2318): a
+/// scan writes the file and does not read it, whatever it is asked for.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_writes_a_file_that_was_never_written(
+    #[values(Change::Grant, Change::Revoke, Change::Rename)] change: Change,
+    #[values(default_refresh(), full_refresh(), replace_all())] options: MetadataRefreshOptions,
+) {
+    let mix = ScannedMix::new(true).await;
+    let (lab, id) = (&mix.lab, mix.id);
+    killed_before_the_file(lab, id, change).await;
+
+    let row = lab.row(id).await;
+    let scan = lab.scanning(lab.providers.clone());
+    let scanned = scan.refresh_item_metadata(&row, &options);
+    assert!(bounded(scanned).await.expect("scan"), "scanned to its end");
+
+    mix.is(change).await;
+    let file = lab.read_file(id).await;
+    let shares: Vec<(Uuid, bool)> = file
+        .shares
+        .iter()
+        .map(|share| (share.user_id, share.can_edit))
+        .collect();
+    let expected = change.outcome();
+    assert_eq!(file.item.item.name, Some(expected.name));
+    assert_eq!(shares, expected.shares);
+}
+
+/// The same when the change is stored after the scan has looked for one and
+/// read the file: the merge of its members and shares looks again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_share_whose_removal_was_never_written_stays_away_from_a_running_scan() {
+    let mix = ScannedMix::new(true).await;
+    let (lab, id) = (&mix.lab, mix.id);
+    let providers = RefreshBeforeSave::stopping(lab, id, 2);
+    let library = lab.scanning(providers.clone());
+    let scanning = scan_beside(&library);
+    providers.stopped().await;
+
+    killed_before_the_file(lab, id, Change::Revoke).await;
+    providers.go_on();
     bounded(scanning).await.expect("scan");
 
     mix.is(Change::Revoke).await;

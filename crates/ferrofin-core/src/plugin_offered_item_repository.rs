@@ -11,6 +11,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
@@ -54,7 +55,7 @@ impl PluginOfferedItemStore for FerrofinPluginOfferedItemStore {
         if item_ids.is_empty() {
             return Ok(());
         }
-        sqlx::query(
+        sql::query(
             r#"INSERT OR IGNORE INTO "FerrofinPluginOfferedItems" ("PluginId", "ItemId", "OfferedAt")
                SELECT ?1, bi."Id", ?2 FROM "BaseItems" AS bi
                WHERE bi."Id" IN (SELECT value FROM json_each(?3))"#,
@@ -87,7 +88,7 @@ impl PluginOfferedItemStore for FerrofinPluginOfferedItemStore {
         }
         // One statement, so it holds the write lock for one pass over the
         // items of these kinds and no longer.
-        let done = sqlx::query(
+        let done = sql::query(
             r#"INSERT OR IGNORE INTO "FerrofinPluginOfferedItems" ("PluginId", "ItemId", "OfferedAt")
                SELECT ?1, bi."Id", ?2 FROM "BaseItems" AS bi
                WHERE bi."Type" IN (SELECT value FROM json_each(?3))
@@ -109,7 +110,7 @@ impl PluginOfferedItemStore for FerrofinPluginOfferedItemStore {
     }
 
     async fn forget_plugin(&self, plugin_id: Uuid) -> Result<(), ServiceError> {
-        sqlx::query(r#"DELETE FROM "FerrofinPluginOfferedItems" WHERE "PluginId" = ?1"#)
+        sql::query(r#"DELETE FROM "FerrofinPluginOfferedItems" WHERE "PluginId" = ?1"#)
             .bind(guid_to_db(plugin_id))
             .execute(self.db.writer())
             .await
@@ -125,7 +126,6 @@ mod tests {
     use ferrofin_db::entities::base_items::BaseItemEntity;
     use ferrofin_traits::options::InternalItemsQuery;
     use ferrofin_traits::persistence::{ItemPersistenceService, ItemRepository};
-    use sqlx::{Execute, Row};
 
     const PLUGIN: Uuid = Uuid::from_u128(0xA11A);
     const OTHER_PLUGIN: Uuid = Uuid::from_u128(0xB22B);
@@ -153,7 +153,7 @@ mod tests {
 
     /// The ids recorded for `plugin`, sorted.
     async fn offered(db: &Database, plugin: Uuid) -> Vec<Uuid> {
-        let ids: Vec<String> = sqlx::query_scalar(
+        let ids: Vec<String> = sql::query_scalar(
             r#"SELECT "ItemId" FROM "FerrofinPluginOfferedItems" WHERE "PluginId" = ?1
                ORDER BY "ItemId""#,
         )
@@ -238,12 +238,10 @@ mod tests {
         let store = FerrofinPluginOfferedItemStore::new(db.clone());
         store.mark_offered(PLUGIN, &ids(&[1])).await.expect("mark");
         let at = || async {
-            sqlx::query_scalar::<_, String>(
-                r#"SELECT "OfferedAt" FROM "FerrofinPluginOfferedItems""#,
-            )
-            .fetch_one(db.pool())
-            .await
-            .expect("offered at")
+            sql::query_scalar::<String>(r#"SELECT "OfferedAt" FROM "FerrofinPluginOfferedItems""#)
+                .fetch_one(db.pool())
+                .await
+                .expect("offered at")
         };
         let first = at().await;
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -364,7 +362,7 @@ mod tests {
     #[tokio::test]
     async fn not_offered_items_probe_the_offered_key() {
         let db = test_db().await;
-        let mut builder = crate::translate_query::build_query(
+        let builder = crate::translate_query::build_query(
             &InternalItemsQuery {
                 order_by: vec![(
                     ferrofin_model::live_tv::ItemSortBy::DateCreated,
@@ -374,10 +372,10 @@ mod tests {
             },
             crate::translate_query::QueryShape::IdsOnly,
         );
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan: Vec<String> = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain query plan")
@@ -403,7 +401,7 @@ mod tests {
             .mark_offered(PLUGIN, &ids(&[1, 2]))
             .await
             .expect("mark");
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(Uuid::from_u128(ITEMS + 1)))
             .execute(db.writer())
             .await

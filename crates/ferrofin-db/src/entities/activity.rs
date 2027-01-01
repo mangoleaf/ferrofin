@@ -15,6 +15,7 @@ pub struct ActivityLogEntity {
     /// Surrogate primary key (`Id`).
     pub id: i64,
     /// When the entry was created (`DateCreated`).
+    #[sqlx(try_from = "crate::entities::date_time_text::NotNullDateTimeText")]
     pub date_created: DateTime<Utc>,
     /// The associated item id, hyphen-free `Guid` string if present (`ItemId`).
     pub item_id: Option<String>,

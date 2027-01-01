@@ -40,6 +40,7 @@ use ferrofin_model::dto::{DayOfWeek, MetadataEditorInfo, NameGuidPair, NameValue
 use ferrofin_model::entities::{MetadataField, SeriesStatus, Video3DFormat};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::InternalItemsQuery;
+use ferrofin_traits::page_rules::{HiddenDetails, hidden_title};
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 use ferrofin_util::finite::finite_or_none;
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
@@ -72,7 +73,7 @@ pub(crate) async fn update_item(
     State(state): State<AppState>,
     RequireAdmin(auth): RequireAdmin,
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
-    JsonBody(request): JsonBody<Box<UpdateItemRequest>>,
+    JsonBody(mut request): JsonBody<Box<UpdateItemRequest>>,
 ) -> Result<StatusCode, ApiError> {
     if item_id.is_nil() {
         return Err(ServiceError::invalid_input("Guid can't be empty").into());
@@ -110,17 +111,38 @@ pub(crate) async fn update_item(
     if is_series {
         parse_series_status(request.status.as_deref()).map_err(ServiceError::InvalidInput)?;
     }
-    // "Do this first so that metadata savers can pull the updates from the
-    // database" (`ItemUpdateController.cs:93-103`).
-    if let Some(people) = &request.people {
-        let people: Vec<PeopleEntity> = people.iter().filter_map(PersonRequest::entity).collect();
-        state.library.update_people(&item, &people).await?;
-    }
     // `item.IsLocked = request.LockData ?? false` (`ItemUpdateController.cs:
     // 422`) — exactly, inside `apply_update`. Editing a field never locks the
     // row: the scan merges onto the stored row and honours `LockedFields`,
     // so an unlocked edit survives a rescan that runs no provider.
+    if let Some(page_rules) = &state.page_rules {
+        keep_hidden(&mut request, &item, page_rules.hidden_from_anyone(&item));
+    }
     apply_update(&mut item, &request, &*state.localization);
+    let people: Option<Vec<PeopleEntity>> = request
+        .people
+        .as_ref()
+        .map(|people| people.iter().filter_map(PersonRequest::entity).collect());
+    // Checked before anything is written, so that no part of the edit is stored.
+    let too_long = state.library.texts_too_long(
+        &item,
+        people.as_deref().unwrap_or_default(),
+        request
+            .provider_ids
+            .as_ref()
+            .map_or(&[], |ProviderIdPairs(pairs)| pairs.as_slice()),
+    );
+    if !too_long.is_empty() {
+        let fields = too_long.join(", ");
+        return Err(ApiError::BadRequest(format!(
+            "too long for the database to store: {fields}"
+        )));
+    }
+    // "Do this first so that metadata savers can pull the updates from the
+    // database" (`ItemUpdateController.cs:93-103`).
+    if let Some(people) = &people {
+        state.library.update_people(&item, people).await?;
+    }
     state
         .library
         .update_items(std::slice::from_ref(&item), None)
@@ -386,7 +408,8 @@ impl PersonRequest {
             ),
             role: self.role.clone(),
             primary_image_url: None,
-            provider_id: None,
+            image_from_plugin: false,
+            provider_ids: Vec::new(),
             sort_order: None,
         })
     }
@@ -433,6 +456,34 @@ fn opt_metadata_fields<'de, D: serde::Deserializer<'de>>(
     Option::<Vec<MetadataField>>::deserialize(d).map(|fields| {
         fields.map(|values| values.into_iter().map(MetadataField::json_value).collect())
     })
+}
+
+/// Puts the stored text of `item` back into `request` where that has only what
+/// is shown instead of a `hidden` one. An editor loads an item and posts all of
+/// it back, and may load it for a user it is hidden from. Whoever saves: a
+/// tool reads with a user's id and saves with an API key.
+fn keep_hidden(request: &mut UpdateItemRequest, item: &BaseItemEntity, hidden: HiddenDetails) {
+    let keep = |posted: &mut Option<String>, stored: &Option<String>| {
+        if non_blank(posted.as_deref()).is_none() {
+            posted.clone_from(stored);
+        }
+    };
+    if hidden.title {
+        if request.name.as_deref() == Some(&hidden_title(item)) {
+            request.name.clone_from(&item.name);
+        }
+        keep(&mut request.original_title, &item.original_title);
+        keep(&mut request.forced_sort_name, &item.forced_sort_name);
+    }
+    if hidden.description {
+        keep(&mut request.overview, &item.overview);
+        // An absent list changes nothing.
+        if let Some(taglines) = &mut request.taglines
+            && taglines.iter().all(|line| line.trim().is_empty())
+        {
+            *taglines = item.tagline.iter().cloned().collect();
+        }
+    }
 }
 
 /// Applies the editable fields of `request` onto `item`. Mirrors the scalar and
@@ -708,6 +759,7 @@ async fn recursive_children(
         .get_item_list(&InternalItemsQuery {
             ancestor_ids: vec![folder],
             recursive: true,
+            drive_from_parent_subtree: true,
             ..InternalItemsQuery::default()
         })
         .await?;
@@ -826,6 +878,7 @@ async fn season_episodes_of(
             ancestor_ids: vec![season],
             include_item_types: vec![BaseItemKind::Episode],
             recursive: true,
+            drive_from_parent_subtree: true,
             ..InternalItemsQuery::default()
         })
         .await?)

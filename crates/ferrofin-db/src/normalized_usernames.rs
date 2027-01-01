@@ -1,11 +1,10 @@
 //! Unicode username data backfill. Migration 0030 owns the schema; this module
 //! only validates and updates values before requests can reach the database.
 
+use crate::repair_markers::NORMALIZED_USERNAMES as MARKER;
 use crate::{DbError, Result};
 use ferrofin_util::string_extensions::upper_invariant;
 use sqlx::{Connection, SqliteConnection};
-
-const MARKER: &str = "normalized_usernames_icu_v1";
 
 fn validate_users(users: &[(String, String)]) -> Result<()> {
     let mut keys = std::collections::HashMap::new();

@@ -28,9 +28,9 @@ ignore = [
     # signs with a throwaway key that guards nothing.) Remove this once an openidconnect
     # release takes rsa 0.10 or later and the workspace moves to it (gl-1906).
     { id = "RUSTSEC-2023-0071", reason = "rsa: fixed in 0.10, which openidconnect 4.1 cannot take; Ferrofin only verifies with public keys" },
-    # chrono handles the workspace's dates (13 crates, and sqlx through its `chrono`
-    # feature). RustSec marks every version unmaintained and no fixed release exists. That is
-    # no known vulnerability. It cannot leave the graph yet: openidconnect 4.1 and oauth2 5.0
+    # chrono handles the workspace's dates (13 crates). RustSec marks every version
+    # unmaintained and no fixed release exists. That is no known vulnerability. It cannot
+    # leave the graph yet: openidconnect 4.1 and oauth2 5.0
     # (Single Sign-On) depend on it and have no chrono-free release. gl-1860 tracks moving
     # the workspace off chrono and removing this exception once they move too.
     { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, no fixed release; openidconnect 4.1 and oauth2 5.0 depend on it with no chrono-free release; removal tracked in gl-1860" },

@@ -114,15 +114,19 @@ impl Harness {
             .expect("linked")
     }
 
-    /// Waits up to five seconds for the account's picture to be `bytes`.
+    /// Waits up to five seconds for the account's picture to be `bytes`, with its
+    /// hash on the link.
     async fn picture_becomes(&self, user_id: Uuid, bytes: &[u8]) {
         let waited = tokio::time::timeout(Duration::from_secs(5), async {
-            while self.picture(user_id).await.as_deref() != Some(bytes) {
+            // The hash is recorded after the picture is stored.
+            while self.picture(user_id).await.as_deref() != Some(bytes)
+                || self.link().await.avatar_hash != Some(avatar_hash(bytes))
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await;
-        assert!(waited.is_ok(), "the picture was never stored");
+        assert!(waited.is_ok(), "the picture or its hash was never stored");
     }
 }
 

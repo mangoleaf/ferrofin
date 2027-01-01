@@ -456,10 +456,7 @@ mod tests {
     /// The context, and its user manager as the concrete type the composition
     /// root registers providers with.
     async fn context_with_users() -> (ExtensionContext, Arc<FerrofinUserManager>) {
-        let db = ferrofin_db::Database::connect_in_memory()
-            .await
-            .expect("connect");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::test_db().await;
         let users = Arc::new(FerrofinUserManager::new(db.clone()));
         let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
             Arc::new(ferrofin_core::item_type_lookup::ItemTypeLookup::new());
@@ -501,9 +498,7 @@ mod tests {
             paths: None,
             users: Arc::clone(&users) as Arc<dyn UserManager>,
             external_identities: Arc::new(
-                ferrofin_core::external_identity_repository::FerrofinExternalIdentityStore::new(
-                    db.clone(),
-                ),
+                ferrofin_core::external_identity_repository::FerrofinExternalIdentityStore::new(db),
             ),
             remote_images: Arc::new(
                 crate::ldap_auth::provider::profile_image::FakeImages::default(),

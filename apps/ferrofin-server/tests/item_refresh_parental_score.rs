@@ -22,7 +22,7 @@ use axum::http::{Request, StatusCode, header};
 use ferrofin_core::item_persistence_service::FerrofinItemPersistenceService;
 use ferrofin_core::item_repository::FerrofinItemRepository;
 use ferrofin_core::item_type_lookup::ItemTypeLookup;
-use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
@@ -60,10 +60,7 @@ async fn boot(temp: tempfile::TempDir) -> Harness {
         ..Config::test_stub(temp.path())
     };
     std::fs::create_dir_all(&config.data_dir).expect("data dir");
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: std::path::PathBuf::from("ffmpeg"),

@@ -15,3 +15,6 @@ docker_cmd() { timeout --kill-after="$KILL_GRACE_S" "$HTTP_TIMEOUT_S" docker "$@
 stop_container() {   # stop_container NAME: a graceful stop, so the database is closed cleanly before it is copied
   timeout --kill-after="$KILL_GRACE_S" "$((CLEANUP_TIMEOUT_S + HTTP_TIMEOUT_S))" docker stop --time "$CLEANUP_TIMEOUT_S" "$1" >/dev/null
 }
+
+# A command in the PostgreSQL container of `run.sh --databases`: it copies a whole database, so it has the readiness bound.
+database_exec() { timeout --kill-after="$KILL_GRACE_S" "$READY_TIMEOUT_S" docker exec parity-database "$@"; }

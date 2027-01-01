@@ -84,7 +84,8 @@ enumerable at review time:
 
 - Allowed: route template, HTTP method (the standard methods, else `_OTHER`),
   status code, controller/action derived from the vendored spec, `PlayMethod`,
-  `BaseItemKind`, pool name (`read`/`write`).
+  `BaseItemKind`, pool name (`read`/`write`), part of a request's database time
+  (`query`/`connection_wait`).
 - **Forbidden**: user IDs, item IDs, device IDs, session/play-session IDs, raw URL
   paths, filenames, client-supplied strings of any kind, tokens.
 - The HTTP `endpoint` label comes from axum's `MatchedPath` (else `""`,
@@ -158,6 +159,12 @@ enumerable at review time:
     negative;
   - export a `pub const METRIC_NAMES` list; the module's tests assert it equals
     what it exports, and the dashboard lint test checks the dashboards against it.
+- **A task that a request spawns and waits for, and that runs statements, is spawned as
+  `ferrofin_db::request_time::inherited(work)`.** `tokio::spawn` does not carry the request's
+  clock over, and without it those statements are missing from
+  `ferrofin_http_request_database_seconds`. `run_detached` (`ferrofin-api`) does it already, and
+  futures joined in the request's own task (`try_join!`, `buffered`) need nothing. Work that goes
+  on without the request is spawned as it is: it is not the request's time.
 - Do not confuse this system with the `PlaybackMetrics` trait
   (`ferrofin-traits/src/metrics.rs`) — that is the DB-backed playback-decision log,
   a different track entirely. They stay separate.

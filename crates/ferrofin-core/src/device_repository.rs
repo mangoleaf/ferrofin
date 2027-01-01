@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use ferrofin_db::Database;
 use ferrofin_db::entities::security::{DeviceEntity, DeviceOptionsEntity};
-use sqlx::{QueryBuilder, Sqlite};
+use ferrofin_db::sql::{self, QueryBuilder};
 
 use ferrofin_traits::error::ServiceError;
 
@@ -33,12 +33,13 @@ impl DeviceRepository {
         Self { db }
     }
 
-    /// Every device row, most recently active first (C# `GetDevices` ordering),
-    /// with an ordinal `DeviceId` tiebreak; the device manager's
-    /// `sort_by_activity` then breaks ties in the current culture, as C# does.
+    /// Every device row, most recently active first (C# `GetDevicesForUser`),
+    /// with an ordinal `DeviceId` tiebreak, then the oldest row; the device
+    /// manager's `sort_by_activity` then breaks ties in the current culture, as
+    /// C# does.
     pub(crate) async fn all_by_last_activity(&self) -> Result<Vec<DeviceEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceEntity>(
-            r#"SELECT * FROM "Devices" ORDER BY "DateLastActivity" DESC, "DeviceId""#,
+        sql::query_as::<DeviceEntity>(
+            r#"SELECT * FROM "Devices" ORDER BY "DateLastActivity" DESC, "DeviceId", "Id""#,
         )
         .fetch_all(self.db.pool())
         .await
@@ -73,11 +74,11 @@ impl DeviceRepository {
         device_ids: &[&str],
     ) -> Result<HashMap<String, DeviceOptionsEntity>, ServiceError> {
         let mut out: HashMap<String, DeviceOptionsEntity> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(device_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(device_ids, self.db.backend().list_max()) {
             let mut sql = String::from(r#"SELECT * FROM "DeviceOptions" WHERE "DeviceId" IN ("#);
             push_placeholders(&mut sql, chunk.len());
             sql.push(')');
-            let mut query = sqlx::query_as::<_, DeviceOptionsEntity>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<DeviceOptionsEntity>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(*id);
             }
@@ -99,11 +100,11 @@ impl DeviceRepository {
         user_ids: &[&str],
     ) -> Result<HashMap<String, String>, ServiceError> {
         let mut out: HashMap<String, String> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(user_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(user_ids, self.db.backend().list_max()) {
             let mut sql = String::from(r#"SELECT "Id", "Username" FROM "Users" WHERE "Id" IN ("#);
             push_placeholders(&mut sql, chunk.len());
             sql.push(')');
-            let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(*id);
             }
@@ -116,7 +117,7 @@ impl DeviceRepository {
 }
 
 /// The statement behind [`DeviceRepository::matching`].
-fn matching_statement(user_id: Option<&str>, device_id: Option<&str>) -> QueryBuilder<Sqlite> {
+fn matching_statement(user_id: Option<&str>, device_id: Option<&str>) -> QueryBuilder<'static> {
     let mut query = QueryBuilder::new(r#"SELECT * FROM "Devices" WHERE 1"#);
     if let Some(user_id) = user_id {
         query

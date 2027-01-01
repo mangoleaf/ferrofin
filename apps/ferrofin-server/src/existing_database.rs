@@ -11,20 +11,25 @@
 //! Jellyfin runs the check when `IsStartupWizardCompleted` is true, the start
 //! mode is `MediaServer` and no `--restore-archive` is pending. Ferrofin has no
 //! start modes — every start is a media-server start — so that condition always
-//! holds. It has no `--restore-archive` either: its only restore is the one
-//! `POST /Backup/Restore` schedules, which [`crate::serve_once`] applies before
+//! holds. It has no `--restore-archive` either: the only restore at a start is the
+//! one `POST /Backup/Restore` schedules, which [`crate::serve_once`] applies before
 //! this check runs. Jellyfin skips the check for a pending restore only because
 //! the restore replaces the database later in its startup; here it already has,
 //! so the check reads the restored database instead of being skipped. A
 //! restore that brought a database back passes it; one that did not refuses,
 //! just as a Jellyfin restore that fails never reaches the media server.
+//!
+//! On PostgreSQL the database is empty when it holds no user, whatever a SQLite
+//! file in the data directory holds: the server creates its tables before anything
+//! else, and a copy that failed leaves them without rows, so tables and a migration
+//! history prove nothing there.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use ferrofin_db::MigrationHistory;
 
-use crate::config::Config;
+use crate::config::{Config, DatabaseBackend};
 
 /// Why the database of a server that has been set up cannot be used, in
 /// Jellyfin's wording; `None` when it records at least one migration.
@@ -53,7 +58,6 @@ fn refusal(
         return None;
     }
     let problem = database_problem(history)?;
-    let files = join_paths(completed_in, " and ");
     // A missing database resolves to `ferrofin.db`, but one adopted from
     // Jellyfin was opened where it lay, so restoring it there works as well. A
     // file that exists is the one the server opens and the place to restore to.
@@ -66,19 +70,59 @@ fn refusal(
     } else {
         database.display().to_string()
     };
-    Some(format!(
+    Some(refusal_message(
+        completed_in,
+        &format!("{problem} ({})", database.display()),
+        &format!("restore the previous database to {restore_to}"),
+        data_dir,
+    ))
+}
+
+/// The refusal for a server whose configuration files `completed_in` record
+/// setup as completed: its database's `problem`, and the three ways out, the
+/// first of them `recover`.
+fn refusal_message(
+    completed_in: &[PathBuf],
+    problem: &str,
+    recover: &str,
+    data_dir: &Path,
+) -> String {
+    let files = join_paths(completed_in, " and ");
+    format!(
         "This server has been set up before (IsStartupWizardCompleted is true in {files}), but \
-         {problem} ({database}). Ferrofin will not start an existing server with an empty \
-         database. To continue, either restore the previous database to {restore_to}; or start \
+         {problem}. Ferrofin will not start an existing server with an empty \
+         database. To continue, either {recover}; or start \
          over and keep this server's settings by setting IsStartupWizardCompleted to false in \
          {files} (users, watch history and everything else stored in the database will not come \
          back); or set up a new server with empty configuration and data directories (the data \
          directory is {data_dir}, set by --data-dir, FERROFIN_DATA_DIR or data_dir in \
          config.toml; the configuration directory by FERROFIN_CONFIG_DIR or config_dir in \
          config.toml).",
-        database = database.display(),
         data_dir = data_dir.display(),
-    ))
+    )
+}
+
+/// The refusal for a set-up server on a PostgreSQL database without a user. It
+/// names the host and the database, which the server has answered to: neither
+/// is a connection URL pasted into the wrong setting, which would hold the
+/// password.
+fn postgres_refusal(completed_in: &[PathBuf], config: &Config) -> String {
+    let database = &config.database;
+    refusal_message(
+        completed_in,
+        &format!(
+            "the PostgreSQL database `{}` on `{}` holds no user",
+            database.name.as_deref().unwrap_or_default(),
+            database.host.as_deref().unwrap_or_default(),
+        ),
+        &format!(
+            "name the database this server used in {}; or fill this one with this server's SQLite \
+             database (`ferrofin-server database copy`) or with a backup (`ferrofin-server \
+             database restore <archive>`)",
+            ferrofin_db::postgres::setting("name")
+        ),
+        &config.data_dir,
+    )
 }
 
 /// The displayed `paths`, joined by `separator`.
@@ -92,8 +136,9 @@ fn join_paths(paths: &[PathBuf], separator: &str) -> String {
 
 /// Fails when the persisted configuration says setup was completed but the
 /// database [`Config::database_path`] resolves to is missing or has no
-/// recorded migrations. Must run before the database is opened, which would
-/// create and migrate an empty one; reads both without writing anything.
+/// recorded migrations, or the PostgreSQL one holds no user. Must run before the
+/// database is opened, which would create and migrate an empty one; reads both
+/// without writing anything.
 ///
 /// # Errors
 ///
@@ -104,6 +149,11 @@ pub(crate) async fn ensure_existing_database(config: &Config) -> anyhow::Result<
         ferrofin_core::configuration_manager::startup_wizard_completed_files(&config.config_dir)
             .context("failed to read whether the startup wizard was completed")?;
     if completed_in.is_empty() {
+        return Ok(());
+    }
+    if config.database.backend == DatabaseBackend::Postgres {
+        let held = ferrofin_db::postgres::has_users(&config.database.postgres()?).await?;
+        anyhow::ensure!(held, postgres_refusal(&completed_in, config));
         return Ok(());
     }
     let database = config.database_path();
@@ -127,6 +177,7 @@ pub(crate) async fn ensure_existing_database(config: &Config) -> anyhow::Result<
 mod tests {
     use super::{MigrationHistory, ensure_existing_database, refusal};
     use crate::config::Config;
+    use ferrofin_db::test_support::create_sqlite_file;
     use std::path::{Path, PathBuf};
 
     fn system_json(root: &Path) -> PathBuf {
@@ -319,24 +370,15 @@ mod tests {
     /// Upstream `CheckFirstTimeRunOrMigration_SetUpServerWithEmptyHistory_Throws`.
     #[tokio::test]
     async fn set_up_server_with_empty_history_refuses() {
-        use sqlx::ConnectOptions as _;
         let tmp = tempfile::tempdir().expect("tempdir");
         let config = Config::test_stub(tmp.path());
         write_wizard_flag(tmp.path(), true);
         std::fs::create_dir_all(&config.data_dir).expect("data dir");
-        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(config.database_path())
-            .create_if_missing(true)
-            .connect()
-            .await
-            .expect("create");
-        sqlx::raw_sql(
+        create_sqlite_file(
+            &config.database_path(),
             r#"CREATE TABLE "__EFMigrationsHistory" ("MigrationId" TEXT, "ProductVersion" TEXT)"#,
         )
-        .execute(&mut conn)
-        .await
-        .expect("history table");
-        sqlx::Connection::close(conn).await.expect("close");
+        .await;
 
         let error = ensure_existing_database(&config)
             .await
@@ -397,7 +439,6 @@ mod tests {
     /// `system.xml`; its adopted database passes, a missing one refuses.
     #[tokio::test]
     async fn adopted_jellyfin_config_is_checked_against_its_database() {
-        use sqlx::ConnectOptions as _;
         let tmp = tempfile::tempdir().expect("tempdir");
         let config = Config::test_stub(tmp.path());
         std::fs::create_dir_all(&config.config_dir).expect("config dir");
@@ -423,24 +464,91 @@ mod tests {
 
         let jellyfin_db = config.data_dir.join("data").join("jellyfin.db");
         std::fs::create_dir_all(jellyfin_db.parent().expect("parent")).expect("data dir");
-        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&jellyfin_db)
-            .create_if_missing(true)
-            .connect()
-            .await
-            .expect("create");
-        sqlx::raw_sql(
+        create_sqlite_file(
+            &jellyfin_db,
             r#"CREATE TABLE "__EFMigrationsHistory" ("MigrationId" TEXT, "ProductVersion" TEXT);
                INSERT INTO "__EFMigrationsHistory" VALUES ('20250000000000_Initial', '9.0.0');"#,
         )
-        .execute(&mut conn)
-        .await
-        .expect("history");
-        sqlx::Connection::close(conn).await.expect("close");
+        .await;
         assert_eq!(config.database_path(), jellyfin_db);
 
         ensure_existing_database(&config)
             .await
             .expect("the adopted database passes");
+    }
+
+    mod postgres {
+        use ferrofin_db::test_support::create_sqlite_file;
+        use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
+
+        use super::super::ensure_existing_database;
+        use super::write_wizard_flag;
+        use crate::config::{Config, DatabaseBackend, DatabaseSettings};
+
+        fn config_on(root: &std::path::Path, database: &TestDatabase) -> Config {
+            let settings = &database.settings;
+            Config {
+                database: DatabaseSettings {
+                    backend: DatabaseBackend::Postgres,
+                    host: Some(settings.host.clone()),
+                    port: settings.port,
+                    user: Some(settings.user.clone()),
+                    name: Some(settings.name.clone()),
+                    password: settings.password.clone(),
+                    ..DatabaseSettings::default()
+                },
+                ..Config::test_stub(root)
+            }
+        }
+
+        /// A set-up server needs a user in the PostgreSQL database: neither the
+        /// tables nor the SQLite file it ran on before will do. The refusal names
+        /// both ways to fill the database, and the check writes nothing to it.
+        #[tokio::test]
+        async fn a_set_up_server_needs_a_user() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            for database in [server.create("").await, server.migrated().await] {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let config = config_on(tmp.path(), &database);
+                ensure_existing_database(&config)
+                    .await
+                    .expect("a server never set up starts");
+                write_wizard_flag(tmp.path(), true);
+                std::fs::create_dir_all(&config.data_dir).expect("data dir");
+                create_sqlite_file(
+                    &config.database_path(),
+                    r#"CREATE TABLE "_sqlx_migrations" ("version" INTEGER);
+                       INSERT INTO "_sqlx_migrations" VALUES (1);"#,
+                )
+                .await;
+                ensure_existing_database(&Config::test_stub(tmp.path()))
+                    .await
+                    .expect("on SQLite the server would start");
+                let before = database.table_hashes().await;
+
+                let message = format!(
+                    "{:#}",
+                    ensure_existing_database(&config)
+                        .await
+                        .expect_err("refused")
+                );
+                for part in [
+                    &format!("`{}`", database.settings.name),
+                    "holds no user",
+                    "`ferrofin-server database copy`",
+                    "`ferrofin-server database restore <archive>`",
+                    "setting IsStartupWizardCompleted to false",
+                ] {
+                    assert!(message.contains(part), "no {part:?} in {message}");
+                }
+                assert!(
+                    !message.contains(&config.database_path().display().to_string()),
+                    "{message}"
+                );
+                assert_eq!(database.table_hashes().await, before);
+            }
+        }
     }
 }

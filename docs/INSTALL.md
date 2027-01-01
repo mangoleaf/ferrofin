@@ -10,7 +10,7 @@ Jellyfin's own apt repository.
 | `/usr/bin/ferrofin-server` | the binary (the `.deb` puts it here) |
 | `/etc/ferrofin/config.toml` | configuration ([`docs/CONFIG.md`](CONFIG.md)); a conffile, never overwritten on upgrade |
 | `/lib/systemd/system/ferrofin.service` | the unit ([`contrib/systemd/ferrofin.service`](../contrib/systemd/ferrofin.service)) |
-| `/var/lib/ferrofin` | `jellyfin.db`, `cache/` (transcodes), `log/`, `plugins/`, `config/` |
+| `/var/lib/ferrofin` | the database (`ferrofin.db`, or the `jellyfin.db` you brought from Jellyfin), `cache/` (transcodes), `log/`, `plugins/`, `config/` |
 | `/usr/lib/jellyfin-ffmpeg/` | jellyfin-ffmpeg (`ffmpeg`, `ffprobe`), from the `jellyfin-ffmpeg8` package |
 | `/usr/share/jellyfin/web/` | jellyfin-web's built client, from the `jellyfin-web` package, served at `/web` |
 
@@ -90,6 +90,59 @@ fresh-install or migration procedure below before starting it.
 
 To check an installed binary, from the package or the tarball, for known vulnerabilities, see
 [`SECURITY.md`](../SECURITY.md#checking-a-binary-for-known-vulnerabilities).
+
+### Without installing: the AppImage
+
+For a quick try on an x86_64 desktop, releases from v1.7.0 also carry an AppImage: the whole server in
+one file of about 154 MB, with the same binary, the web client the Docker image serves and Jellyfin's
+ffmpeg. It needs glibc 2.34 or later (Ubuntu 22.04, Debian 12) and runs as you, with its data in
+`~/.local/share/ferrofin`. Covers of RAR comics need `7z` or `bsdtar` on the machine
+([RAR comics](#rar-comics)).
+
+```sh
+V=$(curl -fsSL https://api.github.com/repos/mangoleaf/ferrofin/releases/latest \
+  | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+curl -fsSLO "https://github.com/mangoleaf/ferrofin/releases/download/$V/ferrofin-$V-x86_64.AppImage"
+curl -fsSLO "https://github.com/mangoleaf/ferrofin/releases/download/$V/ferrofin-$V-x86_64.AppImage.sha256"
+sha256sum -c "ferrofin-$V-x86_64.AppImage.sha256"
+chmod +x "ferrofin-$V-x86_64.AppImage"
+"./ferrofin-$V-x86_64.AppImage" --bind 127.0.0.1
+```
+
+Open <http://localhost:8096> on the same machine and set the administrator's password: until then
+the account has none, which is why the command listens on this machine only. Leave
+`--bind 127.0.0.1` out afterwards to reach the server from other devices.
+
+To serve another web client, set `FERROFIN_WEB_DIR` to its directory. `web_dir` in `config.toml` has no
+effect here: the AppImage sets that variable when you do not, and it wins over the file.
+
+Another ffmpeg is used when one is configured: with `--ffmpeg`, `FERROFIN_FFMPEG_PATH`, `ffmpeg_path` in
+`config.toml`, or the encoder path of an adopted Jellyfin's encoding configuration. One that is only on
+`PATH` is not: the AppImage's own comes first.
+
+Hardware transcoding uses the graphics drivers installed on the machine. NVENC was tested with this
+ffmpeg; VAAPI and QSV were not. Choose only hardware the machine has: as in Jellyfin, a video that has
+to be transcoded does not play while the dashboard names hardware that is missing.
+
+It mounts itself with FUSE: the runtime brings its own library, so only `fusermount3` or
+`fusermount` (from `fuse3` or `fuse`) must be on `PATH`, not `libfuse2`. Without FUSE, as in most
+containers, unpack it once and run the result. A minimal container also needs the `ca-certificates`
+package, without which the server does not start.
+
+```sh
+"./ferrofin-$V-x86_64.AppImage" --appimage-extract > /dev/null
+./squashfs-root/AppRun --bind 127.0.0.1
+```
+
+Avoid `APPIMAGE_EXTRACT_AND_RUN=1` for the server: the AppImage then starts it as a second process and
+does not pass signals on, so stopping the AppImage leaves the server running. For a service, use the
+package or the tarball.
+
+`ferrofin-<version>-appimage-sources.tar.gz`, beside it on the release, is the source of the runtime
+that mounts it and of the LGPL library in that runtime. You do not need it to run the server. The
+licenses of the ffmpeg inside, and where its source is, are in
+[`contrib/appimage/FFMPEG-NOTICES.txt`](../contrib/appimage/FFMPEG-NOTICES.txt), which the AppImage
+carries too.
 
 ### RAR comics
 
@@ -276,6 +329,12 @@ the adopted database: Jellyfin is not guaranteed to open it. To take what you di
 Ferrofin back to Jellyfin, export it ([Export to Jellyfin](EXPORT.md)).
 See [`docs/UPGRADING.md`](UPGRADING.md).
 
+## PostgreSQL instead of SQLite
+
+Ferrofin keeps its database in a SQLite file in `/var/lib/ferrofin`, which needs no setup. To use a
+PostgreSQL server of your own instead, for a new install or one you already have, follow
+[Running on PostgreSQL](POSTGRESQL.md).
+
 ## Upgrading
 
 Install the new `.deb` the same way; a running server is restarted by the package, and
@@ -283,7 +342,8 @@ Install the new `.deb` the same way; a running server is restarted by the packag
 replace the binary in `/usr/local/bin` and `systemctl restart ferrofin`.
 
 Ferrofin's own migrations run on start. A database that a newer version has migrated may
-not open under an older one, so back up `jellyfin.db` before a major upgrade. `apt-get
+not open under an older one, so back up the database before a major upgrade; on PostgreSQL, make a
+[dump](POSTGRESQL.md#backups) before every upgrade. `apt-get
 remove` keeps `/etc/ferrofin` and `/var/lib/ferrofin`; `apt-get purge` removes the
 configuration and still leaves `/var/lib/ferrofin` (the database and the pre-adoption
 Jellyfin backup) for you to delete by hand.

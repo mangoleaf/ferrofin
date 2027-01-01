@@ -24,6 +24,11 @@ reset_server() {   # reset_server NAME: runs in a background subshell; says what
   if ! cp -r --reflink=auto "$d/pristine/config" "$d/config" || ! cp -r --reflink=auto "$d/pristine/cache" "$d/cache"; then
     echo "$name: cannot restore the snapshot"; return 1
   fi
+  if [ "$name" = ferrofin ] && [ -d "$RUN/database" ]; then   # its data is in PostgreSQL (run.sh --databases)
+    if ! database_exec dropdb -U postgres --force ferrofin >&2 || ! database_exec createdb -U postgres -T pristine ferrofin >&2; then
+      echo "$name: cannot restore the PostgreSQL database"; return 1
+    fi
+  fi
   docker_cmd start "parity-$name" >/dev/null || { echo "$name: docker could not start it again"; return 1; }
   wait_ready || { echo "$name: did not answer /System/Ping within ${READY_TIMEOUT_S}s of the reset"; return 1; }
 }

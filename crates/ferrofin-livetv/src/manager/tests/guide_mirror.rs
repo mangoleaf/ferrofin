@@ -733,15 +733,11 @@ async fn a_guide_refresh_stores_its_channels_aggregates_and_service_id() {
         .expect("an adopted, untagged channel");
     let all = channels(Vec::new()).await;
     let db = &lab.mgr.db;
-    crate::guide_repository::test_support::count_program_writes(db)
-        .await
-        .expect("count writes");
+    crate::guide_repository::test_support::count_program_writes(db).await;
 
     lab.mgr.refresh_guide().await.expect("second refresh");
     assert_eq!(
-        crate::guide_repository::test_support::take_program_writes(db)
-            .await
-            .expect("writes"),
+        crate::guide_repository::test_support::take_program_writes(db).await,
         (0, 0),
         "an unchanged guide writes no programme and no tag value"
     );

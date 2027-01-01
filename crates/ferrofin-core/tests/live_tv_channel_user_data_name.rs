@@ -8,7 +8,9 @@ use ferrofin_core::{
     FerrofinServerApplicationPaths, FerrofinServerConfigurationManager, FerrofinUserDataManager,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::UpdateUserItemDataDto;
 use ferrofin_traits::configuration::ServerConfigurationManager;
@@ -17,7 +19,7 @@ use uuid::Uuid;
 
 /// Inserts the minimal `Users` row the user-data foreign key needs.
 async fn seed_user(db: &Database, id: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -37,7 +39,7 @@ async fn seed_user(db: &Database, id: Uuid) {
 
 /// Inserts a Live TV channel row named `name`.
 async fn seed_channel(db: &Database, id: Uuid, name: &str) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "Name")
@@ -76,7 +78,7 @@ async fn set_favourite(
 
 /// `user`'s rows on `channel`: `(CustomDataKey, IsFavorite)`, sorted.
 async fn rows(db: &Database, user: Uuid, channel: Uuid) -> Vec<(String, bool)> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "CustomDataKey", "IsFavorite" FROM "UserData"
            WHERE "ItemId" = ?1 AND "UserId" = ?2 ORDER BY "CustomDataKey""#,
     )
@@ -132,8 +134,7 @@ async fn the_saved_setting_decides_whether_a_channel_is_keyed_by_its_name() {
             .await
             .unwrap(),
     );
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let user = Uuid::new_v4();
     seed_user(&db, user).await;
     let [stock, named, stock_again, restarted, renamed] = [(); 5].map(|()| Uuid::new_v4());

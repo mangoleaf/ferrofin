@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::build_app_state;
 use tower::ServiceExt as _;
@@ -62,10 +62,7 @@ async fn wasm_plugin_surfaces_on_plugins_api_and_its_task_runs() {
         ..Config::test_stub(root)
     };
 
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: std::path::PathBuf::from("ffmpeg"),
@@ -372,10 +369,7 @@ async fn repository_install_stages_plugin_and_flags_restart() {
         admin_password: ADMIN_PASSWORD.to_owned(),
         ..Config::test_stub(root)
     };
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: std::path::PathBuf::from("ffmpeg"),
@@ -559,13 +553,9 @@ fn stage_a_marked_plugin(root: &std::path::Path) -> std::path::PathBuf {
     plugins_dir
 }
 
-/// Boots the server on `root` and returns which fixture plugins it registered.
-async fn boot_and_list_fixture_plugins(root: &std::path::Path) -> Vec<String> {
-    let config = Config::test_stub(root);
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+/// Boots the server on `config`.
+async fn wire(config: &Config) -> ferrofin_server::state::WiredApp {
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: std::path::PathBuf::from("ffmpeg"),
@@ -574,9 +564,14 @@ async fn boot_and_list_fixture_plugins(root: &std::path::Path) -> Vec<String> {
         chromaprint_muxer: false,
     };
     let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
-    let wired = build_app_state(&db, &config, &ffmpeg, None, shutdown_tx)
+    build_app_state(&db, config, &ffmpeg, None, shutdown_tx)
         .await
-        .expect("wire app state");
+        .expect("wire app state")
+}
+
+/// Boots the server on `root` and returns which fixture plugins it registered.
+async fn boot_and_list_fixture_plugins(root: &std::path::Path) -> Vec<String> {
+    let wired = wire(&Config::test_stub(root)).await;
     wired
         .state
         .plugins
@@ -638,4 +633,122 @@ async fn a_marked_plugin_file_the_start_cannot_delete_is_not_loaded() {
         [std::ffi::OsString::from("hello.wasm")],
         "still marked: the next start tries again"
     );
+}
+
+/// Sends one request and returns its status and body.
+async fn send(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let auth = token.map_or_else(
+        || CLIENT_AUTH.to_owned(),
+        |token| format!("{CLIENT_AUTH}, Token=\"{token}\""),
+    );
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, auth)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read body");
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned().into());
+    (status, body)
+}
+
+/// Signs in and returns the access token.
+async fn sign_in(router: &axum::Router, name: &str, password: &str) -> String {
+    let form = serde_json::json!({ "Username": name, "Pw": password });
+    // A device of its own: a second sign-in on one device ends the first.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/Users/AuthenticateByName")
+        .header(
+            header::AUTHORIZATION,
+            CLIENT_AUTH.replace("wasm-test-1", name),
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(form.to_string()))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{name} signs in");
+    body_json(response).await["AccessToken"]
+        .as_str()
+        .expect("access token")
+        .to_owned()
+}
+
+/// A page a plugin keeps for administrators or signed-in users is refused to
+/// everyone else before the plugin runs, however the path is written. The
+/// fixture answers any request it gets with `200` and traps on `/b…`, so a
+/// `401` or `403` is the server's own.
+#[tokio::test]
+async fn a_plugin_page_is_refused_to_whoever_it_is_not_for() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path();
+    let plugins_dir = root.join("data").join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let component = wat::parse_str(ferrofin_wasm::TEST_FIXTURE_WAT).expect("fixture compiles");
+    std::fs::write(plugins_dir.join("hello.wasm"), component).unwrap();
+    let config = Config {
+        admin_user: ADMIN_USER.to_owned(),
+        admin_password: ADMIN_PASSWORD.to_owned(),
+        ..Config::test_stub(root)
+    };
+    let wired = wire(&config).await;
+    ferrofin_server::seed::seed_default_admin(wired.state.users.as_ref(), &config)
+        .await
+        .expect("seed admin");
+    let router = ferrofin_api::create_router(wired.state.clone());
+    let admin = sign_in(&router, ADMIN_USER, ADMIN_PASSWORD).await;
+    let carol = serde_json::json!({ "Name": "carol", "Password": "carol-pw" });
+    let (status, body) = send(&router, "POST", "/Users/New", Some(&admin), Some(carol)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let carol = sign_in(&router, "carol", "carol-pw").await;
+
+    let created = send(&router, "POST", "/Auth/Keys?app=check", Some(&admin), None).await;
+    assert_eq!(created.0, StatusCode::NO_CONTENT, "{}", created.1);
+    let (_, keys) = send(&router, "GET", "/Auth/Keys", Some(&admin), None).await;
+    let key = keys["Items"][0]["AccessToken"].as_str().expect("API key");
+
+    // (path, anonymous, a wrong token, a user, an administrator and an API key)
+    let mut wrong = Vec::new();
+    for (path, want) in [
+        ("ping", [200, 200, 200, 200]),
+        ("adminstuff", [200, 200, 200, 200]),
+        ("members", [401, 401, 200, 200]),
+        ("members/list?all=1", [401, 401, 200, 200]),
+        ("admin", [401, 401, 403, 200]),
+        ("admin/users", [401, 401, 403, 200]),
+        ("ADMIN", [401, 401, 403, 200]),
+        ("x/../admin", [401, 401, 403, 200]),
+        ("x/%2e%2e/admin", [401, 401, 403, 200]),
+        ("x/..%2Fadmin", [401, 401, 403, 200]),
+        ("x%5C..%5Cadmin", [401, 401, 403, 200]),
+        ("/admin", [401, 401, 403, 200]),
+        ("%61dmin", [401, 401, 403, 200]),
+        ("%2561dmin", [401, 401, 403, 200]),
+        ("admin%3Fx=1", [401, 401, 403, 200]),
+        // The guest would trap, so the refusal came before it ran.
+        ("boom/../admin", [401, 401, 403, 500]),
+    ] {
+        let uri = format!("/Plugins/{PLUGIN_ID}/web/{path}");
+        let callers = [None, Some("wrong"), Some(carol.as_str()), Some(&admin)];
+        let callers = callers.into_iter().zip(want);
+        for (caller, want) in callers.chain([(Some(key), want[3])]) {
+            let (status, body) = send(&router, "GET", &uri, caller, None).await;
+            if status.as_u16() != want {
+                wrong.push(format!("{path}: {status} instead of {want} ({body})"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

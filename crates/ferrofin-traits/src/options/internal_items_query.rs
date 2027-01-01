@@ -355,13 +355,29 @@ pub struct InternalItemsQuery {
     /// Derived dispatch context, never a client option.
     pub folder_query_recursive: bool,
     /// Drive a [`recursive`](Self::recursive) [`parent_id`](Self::parent_id)
-    /// scope from the parent's own `AncestorIds` rows, reaching `BaseItems`
-    /// by id, instead of probing them from every `BaseItems` row. The rows are
-    /// the same; only the plan differs, and with it the order of rows the
-    /// `ORDER BY` ties. For a caller whose parent holds a small part of the
-    /// library (a folder's image source), where the probe reads the whole
-    /// table per call. Internal, never a client option.
+    /// or an [`ancestor_ids`](Self::ancestor_ids) scope from the parent's own
+    /// `AncestorIds` rows, or an [`artist_ids`](Self::artist_ids),
+    /// [`album_artist_ids`](Self::album_artist_ids) or
+    /// [`contributing_artist_ids`](Self::contributing_artist_ids) one from the
+    /// items that credit the artist, reaching `BaseItems` by id, instead of
+    /// probing them from every `BaseItems` row or from an index of `Type` or
+    /// `IsFolder`. The rows are the same; only the plan differs, and with it
+    /// the order of rows an [`order_by`](Self::order_by) ties. Episodes below
+    /// [`ancestor_ids`](Self::ancestor_ids) that are sorted by their numbers
+    /// and not grouped keep theirs. Without an `order_by`,
+    /// rows with the same sort name keep the order they were stored in. For a
+    /// caller that reads a small part of the library (a folder's image source,
+    /// an album's or an artist's tracks), where the probe reads the whole table
+    /// per call. On SQLite, a plain listing of a scope that names few items is
+    /// read this way without it, and its ties keep the order they had.
+    /// Internal, never a client option.
     pub drive_from_parent_subtree: bool,
+    /// Sort the rows an [`order_by`](Self::order_by) ties by their id, as a
+    /// grouped list does. For a caller that pages with a
+    /// [`limit`](Self::limit) that differs from page to page: the limit can
+    /// change the plan, and with it the order of the ties.
+    /// Internal, never a client option.
+    pub ties_by_id: bool,
     /// The parent item kind, if known.
     pub parent_type: Option<BaseItemKind>,
     /// The parent's row as the caller already read it, through
@@ -436,6 +452,11 @@ pub struct InternalItemsQuery {
     /// repository leaves the playlists the user cannot see in the rows. Every
     /// other query with a user has them excluded in its SQL (gl-831).
     pub checks_playlist_visibility: bool,
+    /// Whether every row [`Self::search_term`] can still match is virtual,
+    /// because the search providers looked for the others and found none
+    /// ([`SearchResults::none_match`](crate::library::SearchResults::none_match)).
+    /// The repository may then read the virtual rows alone (gl-2240).
+    pub search_only_virtual: bool,
     /// Provider ids to exclude (name → value).
     pub exclude_provider_ids: Option<HashMap<String, String>>,
     /// Whether the caller de-duplicates the rows by metadata key itself: the
@@ -645,6 +666,7 @@ impl Default for InternalItemsQuery {
             apply_folder_display_options: false,
             folder_query_recursive: false,
             drive_from_parent_subtree: false,
+            ties_by_id: false,
             parent_type: None,
             parent_row: None,
             descendant_of_id: None,
@@ -669,6 +691,7 @@ impl Default for InternalItemsQuery {
             enable_total_record_count: true,
             force_direct: false,
             checks_playlist_visibility: false,
+            search_only_virtual: false,
             exclude_provider_ids: None,
             enable_group_by_metadata_key: false,
             has_chapter_images: None,

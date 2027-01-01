@@ -5,6 +5,8 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::{config::Config, state::build_app_state};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -41,19 +43,19 @@ async fn call(router: &axum::Router, token: &str, path: &str, body: Option<Value
 /// Inserts the photos `from..=to` into [`FOLDER`] in one statement, stored
 /// backwards so the listing has to sort them.
 async fn add_photos(db: &Database, from: i64, to: i64) {
-    sqlx::query(
-        r#"WITH RECURSIVE n(i) AS (SELECT ?2 UNION ALL SELECT i - 1 FROM n WHERE i > ?1)
-           INSERT INTO "BaseItems"
+    // Five digits, which make a GUID's first group with the zeros below.
+    let numbers: Vec<String> = (from..=to).rev().map(|n| format!("{n:05}")).collect();
+    sql::query(
+        r#"INSERT INTO "BaseItems"
            ("Id", "Type", "Name", "SortName", "CleanName", "MediaType", "ParentId", "TopParentId",
             "PresentationUniqueKey", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem")
-           SELECT printf('%08X-2142-4000-8000-000000000001', i),
-                  'MediaBrowser.Controller.Entities.Photo', printf('Photo %05d', i),
-                  printf('photo %05d', i), printf('photo %05d', i), 'Photo', ?3, ?3,
-                  printf('photo-%d', i), 0, 0, 0, 0, 0, 0, 0 FROM n"#,
+           SELECT '000' || value || '-2142-4000-8000-000000000001',
+                  'MediaBrowser.Controller.Entities.Photo', 'Photo ' || value, 'photo ' || value,
+                  'photo ' || value, 'Photo', ?2, ?2, 'photo-' || value, 0, 0, 0, 0, 0, 0, 0
+           FROM json_each(?1)"#,
     )
-    .bind(from)
-    .bind(to)
+    .bind(json!(numbers).to_string())
     .bind(FOLDER)
     .execute(db.writer())
     .await
@@ -79,8 +81,7 @@ async fn a_folder_of_more_children_than_sqlite_binds_is_browsed() {
     };
     std::fs::create_dir_all(&config.data_dir).unwrap();
     std::fs::create_dir_all(temp.path().join("config")).unwrap();
-    let db = Database::connect(&config.database_url()).await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: "ffmpeg".into(),
@@ -107,7 +108,7 @@ async fn a_folder_of_more_children_than_sqlite_binds_is_browsed() {
     let user = auth["User"]["Id"].as_str().unwrap();
     let browse = format!("/Items?userId={user}&parentId={FOLDER}&sortOrder=Ascending");
 
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems" ("Id", "Type", "Name", "SortName", "IsFolder", "IsInMixedFolder",
             "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
            VALUES (?1, 'MediaBrowser.Controller.Entities.Folder', 'Dump', 'dump', 1, 0, 0, 0, 0, 0, 0)"#,

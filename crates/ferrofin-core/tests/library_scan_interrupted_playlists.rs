@@ -20,8 +20,10 @@ use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinVirtualFolderManager,
     LaneRefresh, LibraryScanner, PriorityLane, ScanCancel, ScanOutcome, ScanPasses, ScanRun,
 };
-use ferrofin_db::Database;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{allow_writes, refuse_writes};
+use ferrofin_db::{Database, sql};
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -110,8 +112,7 @@ impl Library {
             std::fs::write(track, b"").expect("track");
         }
         write_playlists(&media, PLAYLISTS, Duration::from_secs(3600));
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items: Arc<dyn ItemRepository> = Arc::new(FerrofinItemRepository::new(
             db.clone(),
@@ -147,12 +148,12 @@ impl Library {
     async fn members(&self, playlist: &str) -> Option<Vec<String>> {
         let path = self.media.join(playlist).to_string_lossy().into_owned();
         let id = guid_to_db(derive_item_id(BaseItemKind::Playlist, &path).expect("id"));
-        sqlx::query_scalar::<_, i64>(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar::<String>(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&id)
             .fetch_optional(self.db.pool())
             .await
             .expect("row")?;
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = sql::query_scalar(
             r#"SELECT b."Path" FROM "LinkedChildren" l
                JOIN "BaseItems" b ON b."Id" = l."ChildId"
                WHERE l."ParentId" = ?1 ORDER BY l."SortOrder""#,
@@ -179,7 +180,7 @@ impl Library {
             r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "SortOrder" = 0"#,
             r#"UPDATE "LinkedChildren" SET "SortOrder" = 100 - "SortOrder" WHERE "ParentId" = ?1"#,
         ] {
-            sqlx::query(sql)
+            sql::query(sql)
                 .bind(&id)
                 .execute(self.db.writer())
                 .await
@@ -319,7 +320,8 @@ async fn a_scan_that_ends_early_reads_each_playlist_whole_or_not_at_all(
 }
 
 /// A playlist whose members could not be written is read again by the next
-/// scan, though its row is saved.
+/// scan, though its row is saved. It keeps no file of its library from being
+/// deleted: that waits for rows, and its own is written.
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_playlist_whose_members_were_not_written_is_read_again(
@@ -335,20 +337,18 @@ async fn a_playlist_whose_members_were_not_written_is_read_again(
         std::fs::create_dir_all(library.media.join("Cat/Third")).expect("mkdir");
         std::fs::write(library.media.join(FOUR), b"").expect("track");
         write_playlists(&library.media, files, Duration::ZERO);
+        sql::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" LIKE 'library_scanned_by:%'"#)
+            .execute(library.db.writer())
+            .await
+            .expect("forget the scan");
     }
-    sqlx::query(
-        r#"CREATE TRIGGER "NoMembers" BEFORE INSERT ON "LinkedChildren"
-           BEGIN SELECT RAISE(ABORT, 'no members'); END"#,
-    )
-    .execute(library.db.writer())
-    .await
-    .expect("trigger");
+    refuse_writes(&library.db, r#"INSERT ON "LinkedChildren""#, "TRUE").await;
     let scan = library.scanner.scan_all().await.expect("scan");
     assert_eq!(scan.skipped, files.len(), "each failure is counted");
-    sqlx::query(r#"DROP TRIGGER "NoMembers""#)
-        .execute(library.db.writer())
-        .await
-        .expect("drop");
+    let recorded = r#"SELECT COUNT(*) FROM "FerrofinMeta" WHERE "Key" LIKE 'library_scanned_by:%'"#;
+    let recorded = sql::query_scalar::<i64>(recorded).fetch_one(library.db.pool());
+    assert_eq!(recorded.await.expect("count"), 1);
+    allow_writes(&library.db).await;
 
     library.scanner.scan_all().await.expect("next scan");
     for (playlist, tracks) in files {

@@ -1196,7 +1196,9 @@ impl ProviderSearch {
 /// no term and no paging, and [`ProviderSearch`] ranks and pages the rows.
 /// With none, the repository searches with `TranslateQuery`'s own predicate
 /// (no `SortName` arm, the term untrimmed) and `ApplyOrder` ranks by relevance
-/// and then the request's sort.
+/// and then the request's sort. When the providers matched nothing at all, that
+/// search is held to the virtual items they leave out, the only ones it can
+/// still find, instead of reading the libraries a second time (gl-2240).
 async fn search_provider_candidates(
     state: &AppState,
     query: &ItemsQuery,
@@ -1221,8 +1223,19 @@ async fn search_provider_candidates(
         limit: query.limit.map(|limit| limit.wrapping_mul(3)),
         parent_id: Some(internal.parent_id).filter(|id| !id.is_nil()),
     };
-    let results = state.search.get_search_results(&provider_query).await?;
+    let ferrofin_traits::library::SearchResults {
+        results,
+        none_match,
+    } = state.search.get_search_results(&provider_query).await?;
     if results.is_empty() {
+        // Each of these lets the repository find rows the providers never look
+        // for: a parent's linked children, named ids outside the user's
+        // libraries, and owned items and versions.
+        internal.search_only_virtual = none_match
+            && internal.parent_id.is_nil()
+            && internal.item_ids.is_empty()
+            && !internal.include_owned_items
+            && internal.is_resumable != Some(true);
         return Ok(None);
     }
     internal.search_term = None;
@@ -1579,17 +1592,19 @@ async fn refresh_on_demand_if_needed(
         item_id = %item_id,
         trigger = "item_page"
     );
+    let refresh = async move {
+        let _claim = claim;
+        let refreshed = providers.refresh_single_item(item_id, &options).await;
+        // A provider's failure is counted inside the refresh, not
+        // returned, so an error here is the store's: the queued
+        // refresh's `warn!` ("queued metadata refresh failed").
+        if let Err(Err(error)) = outcome.send(refreshed) {
+            tracing::warn!(%error, "on-demand person refresh failed");
+        }
+    };
+    // In the request's database time all the same: the page waits for it.
     tokio::spawn(tracing::Instrument::instrument(
-        async move {
-            let _claim = claim;
-            let refreshed = providers.refresh_single_item(item_id, &options).await;
-            // A provider's failure is counted inside the refresh, not
-            // returned, so an error here is the store's: the queued
-            // refresh's `warn!` ("queued metadata refresh failed").
-            if let Err(Err(error)) = outcome.send(refreshed) {
-                tracing::warn!(%error, "on-demand person refresh failed");
-            }
-        },
+        ferrofin_db::request_time::inherited(refresh),
         span,
     ));
     match tokio::time::timeout(REFRESH_ON_DEMAND_TIMEOUT, waiting).await {

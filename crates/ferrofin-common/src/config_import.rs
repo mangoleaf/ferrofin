@@ -37,8 +37,13 @@
 //!   `{config}/<key>.json` by `FerrofinServerConfigurationManager::load`, each
 //!   with its own deny list. `livetv.xml`'s tuners and listing providers go to
 //!   the database instead (`live_tv_import`).
-//! - **`database.xml` is deliberately skipped**: it selects Jellyfin's database
-//!   provider, and Ferrofin is SQLite-only, so there is nothing to carry over.
+//! - **`database.xml` is not imported.** It names Jellyfin's database provider,
+//!   which Ferrofin's `[database]` settings choose, and holds that provider's
+//!   options (`CustomProviderOptions`), which an operator may have set. Of
+//!   SQLite's, Ferrofin has a setting for `journalsizelimit`
+//!   (`db_journal_size_limit_mib`); the others, such as `cacheSize`, `syncmode`,
+//!   `command-timeout`, a `#PRAGMA:` entry or the database file's `path`, have
+//!   no counterpart.
 
 use std::path::Path;
 

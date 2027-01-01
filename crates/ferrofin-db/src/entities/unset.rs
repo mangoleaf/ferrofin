@@ -17,8 +17,7 @@
 //! them as no size and no media type.
 
 use sqlx::error::BoxDynError;
-use sqlx::sqlite::{Sqlite, SqliteTypeInfo, SqliteValueRef};
-use sqlx::{Decode, Type};
+use sqlx::{Database, Decode, Type};
 
 /// The zero GUID as Jellyfin stores it ([`crate::store::guid_to_db`] of
 /// `Uuid::nil()`): what a `Guid` column holds for "none".
@@ -38,20 +37,26 @@ pub struct NonEmptyText(Option<String>);
 /// decoded value only when `$keep` accepts it.
 macro_rules! unset_reads_as_none {
     ($wrapper:ident, $keep:expr) => {
-        impl Type<Sqlite> for $wrapper {
-            fn type_info() -> SqliteTypeInfo {
-                <String as Type<Sqlite>>::type_info()
+        impl<DB: Database> Type<DB> for $wrapper
+        where
+            String: Type<DB>,
+        {
+            fn type_info() -> DB::TypeInfo {
+                <String as Type<DB>>::type_info()
             }
 
-            fn compatible(ty: &SqliteTypeInfo) -> bool {
-                <String as Type<Sqlite>>::compatible(ty)
+            fn compatible(ty: &DB::TypeInfo) -> bool {
+                <String as Type<DB>>::compatible(ty)
             }
         }
 
-        impl<'r> Decode<'r, Sqlite> for $wrapper {
-            fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
+        impl<'r, DB: Database> Decode<'r, DB> for $wrapper
+        where
+            String: Decode<'r, DB>,
+        {
+            fn decode(value: DB::ValueRef<'r>) -> Result<Self, BoxDynError> {
                 let keep: fn(&String) -> bool = $keep;
-                <Option<String> as Decode<'r, Sqlite>>::decode(value).map(|v| Self(v.filter(keep)))
+                <Option<String> as Decode<'r, DB>>::decode(value).map(|v| Self(v.filter(keep)))
             }
         }
 
@@ -70,6 +75,7 @@ unset_reads_as_none!(NonEmptyText, |v| !v.is_empty());
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql;
     use sqlx::sqlite::SqlitePoolOptions;
 
     #[derive(sqlx::FromRow)]
@@ -84,8 +90,9 @@ mod tests {
         let pool = SqlitePoolOptions::new()
             .connect("sqlite::memory:")
             .await
+            .map(sql::Pool::Sqlite)
             .expect("pool");
-        sqlx::query_as::<_, Row>(sql)
+        sql::query_as::<Row>(sql)
             .fetch_one(&pool)
             .await
             .expect("row")

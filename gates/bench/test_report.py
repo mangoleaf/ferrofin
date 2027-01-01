@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import sqlite3
@@ -42,7 +43,7 @@ class ReportTests(unittest.TestCase):
         change(value)
         self.write(path, value)
 
-    def make_run(self, name):
+    def make_run(self, name, servers=('jellyfin', 'ferrofin')):
         root = self.root / name
         self.write(root / 'run.json', {
             'name': name, 'sha': 'abc', 'date': '2026-09-04', 'cpu': 'test',
@@ -50,11 +51,10 @@ class ReportTests(unittest.TestCase):
             'rate_loaded': 5, 'window_s': 120, 'k6': 'test',
             'testdata_counts': {'movies': 100, 'series': 10, 'episodes': 100},
         })
-        for server, _ in report.SERVERS:
+        for server in servers:
             d = root / server
             d.mkdir()
-            tag = {'jellyfin': 'jellyfin/jellyfin:12.2',
-                   'ferrofin': 'ferrofin:bench'}[server]
+            tag = {'jellyfin': 'jellyfin/jellyfin:12.2'}.get(server, 'ferrofin:bench')
             (d / 'image.txt').write_text(f'{tag} sha256:{server}')
             value = {'count': 60, 'p50': 10 if server == 'ferrofin' else 20,
                      'p95': 30, 'p99': 40, 'max': 50, 'ok': 1}
@@ -568,8 +568,40 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'jellyfin reported version'):
             self.build(self.a, self.b)
 
+    def test_ferrofin_on_postgres_is_a_column_of_its_own(self):
+        run = self.make_run('c', ('ferrofin', 'ferrofin-postgres'))
+        self.write(run/'ferrofin-postgres/database.json', {'image': 'postgres:17@sha256:1', 'version': '17.12', 'copy_s': 21.04, 'vacuum_s': 3.5})
+        (run/'ferrofin-postgres/mem.csv').write_text('t,anon,file,current,swap,database\n1,3145728,0,0,0,2097152\n2,5242880,0,0,0,4194304\n'
+                                                      '3,4194304,0,0,0,3145728\n4,4194304,0,0,0,3145728\n')
+        model = self.build(run)
+        self.assertEqual(model['servers'], [('ferrofin', 'Ferrofin'), ('ferrofin-postgres', 'Ferrofin on PostgreSQL 17.12')])
+        for rendered in (report.render_md(model), report.render_html(model)):
+            for expected in ('Ferrofin on PostgreSQL 17.12', 'postgres:17@sha256:1', 'copy` in 21.0 s', 'vacuumed in 3.5 s'):
+                self.assertIn(expected, rendered)
+        peak = self.row(self.readme(model), 'peak', 'memory')['servers']
+        self.assertEqual((peak['ferrofin']['median'], peak['ferrofin-postgres']['median']), (2, 5))
+        # A run of the default servers names no PostgreSQL.
+        self.assertNotIn('PostgreSQL', report.render_md(self.build()) + report.render_html(self.build()))
+
+    def test_a_flagged_postgres_cell_withholds_nothing_from_the_readme(self):
+        run = self.make_run('c', ('jellyfin', 'ferrofin', 'ferrofin-postgres'))
+        self.edit(run/'ferrofin-postgres/k6-loaded.json', lambda x: x['screens']['home'].update(ok=.5))
+        model = self.build(run)
+        self.assertIn('failed', self.home(model, 'ferrofin-postgres').flag)
+        row = self.row(self.readme(model))
+        self.assertIsNone(row['withheld'])
+        self.assertEqual(row['ratio'], 2)
+        self.assertIn('failed', row['servers']['ferrofin-postgres']['flag'])
+
+    def test_the_benchmarks_postgres_is_the_oldest_that_ci_tests_and_the_round_trips(self):
+        root = Path(__file__).parent.parent.parent
+        pin = (root/'gates/bench/testdata/postgres-image.txt').read_text().strip()
+        oldest = re.search(r'postgres: \[(\d+),', (root/'.github/workflows/ci.yml').read_text()).group(1)
+        self.assertRegex(pin, rf'^postgres:{oldest}@sha256:[0-9a-f]{{64}}$')
+        self.assertIn(f'RT_POSTGRES_IMAGE={pin}\n', (root/'gates/roundtrip/lib.sh').read_text())
+
     def test_required_image_failure_withholds_its_screen(self):
-        for server, _ in report.SERVERS:
+        for server in ('jellyfin', 'ferrofin'):
             d = self.a / server
             records = [json.loads(json.loads(line)['msg']) for line in (d/'shape.log').read_text().splitlines()]
             for rec in records:
@@ -602,7 +634,7 @@ class ReportTests(unittest.TestCase):
 
     def with_phases(self):
         self.edit(self.a/'run.json', lambda m: m.update(phase_schema=1))
-        for server, _ in report.SERVERS:
+        for server in ('jellyfin', 'ferrofin'):
             self.write(self.a/server/'phases.json', {n: {'status':'completed'} for n in
                 ('startup','startup-drain','shape','drain-loaded','warmup-loaded','loaded','sampler','steady','coldstart','ttfs')})
 
@@ -746,6 +778,12 @@ class PreparationTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertNotIn('build the test data', result.stderr)
 
+    def test_the_postgres_server_can_be_selected(self):
+        script = Path(__file__).parent / 'run.sh'
+        result = subprocess.run(['bash', str(script), '--servers', 'ferrofin,ferrofin-postgres', '--testdata', '/nonexistent', '--out', '/nonexistent/run'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('no /nonexistent/ids.json', result.stderr)
 
 
 class BoundedEvidenceTests(unittest.TestCase):
@@ -1102,6 +1140,28 @@ class InstrumentTests(unittest.TestCase):
         evidence = report.resource_windows(self.root, {'resource_schema': 1})['loaded']
         self.assertNotIn('error', evidence)
         self.assertAlmostEqual(evidence['cpu_seconds'], .0001)
+
+    def test_sampler_counts_a_database_and_its_shared_memory_once(self):
+        for name, stat, current in (('server', 'anon 100\nfile 30\nshmem 0\n', '140'), ('database', 'anon 20\nfile 900\nshmem 500\n', '950')):
+            (self.root/name).mkdir()
+            for file, value in {'memory.stat': stat, 'memory.current': current, 'memory.swap.current': '1', 'cpu.stat': 'usage_usec 7\n'}.items():
+                (self.root/name/file).write_text(value)
+        output = self.root/'mem.csv'
+        handlers = {}
+
+        def sample(*containers):
+            with patch.object(mem_sample.sys, 'argv', ['sampler', containers[0], str(output), '100', '0', *containers[1:]]), \
+                 patch.object(mem_sample, 'cgroup_dir', side_effect=lambda name: str(self.root/name)), \
+                 patch.object(mem_sample.signal, 'signal', side_effect=lambda sig, fn: handlers.update({sig: fn})), \
+                 patch.object(mem_sample.time, 'sleep', side_effect=lambda _: handlers[mem_sample.signal.SIGTERM](None, None)):
+                mem_sample.main()
+            header, row = output.read_text().splitlines()
+            read = dict(zip(header.split(','), row.split(',')))
+            return header, [int(read[k]) for k in ('anon', 'file', 'current', 'swap', 'cpu_usec')], read.get('database')
+
+        header, alone, part = sample('server')
+        self.assertEqual((header, alone, part), ('t,anon,file,current,cores_busy,container_cpu,interference,swap,load1,cpu_usec', [100, 30, 140, 1, 7], None))
+        self.assertEqual(sample('server', 'database')[1:], ([100 + 20 + 500, 30 + 400, 140 + 950, 2, 14], '520'))
 
     def test_shape_cli_names_the_server_whose_response_failed(self):
         shape = {'home:image': {'status': {0, 200}}}
@@ -1736,6 +1796,16 @@ class GateTests(unittest.TestCase):
                 with server():
                     pass
         self.assertEqual(calls, [('rm', '-f', 'bench-scan')] * 2)
+
+    def test_a_scan_on_postgres_is_sampled_with_its_database(self):
+        for database, options in ((None, ()), ('bench-database', ('-e', 'FERROFIN_DATABASE_BACKEND=postgres'))):
+            created, sampled = [], []
+            with self.subTest(database), patch.object(scan, 'docker', lambda *args: created.append(args)), \
+                    patch.object(scan.subprocess, 'Popen', lambda args: sampled.append(args)):
+                scan.Server('image', str(self.root/str(database)), 'config', 'media', options, database).sample()
+                self.assertEqual(created[0][-1 - len(options):], (*options, 'image'))
+                self.assertEqual(sampled[0][sampled[0].index('bench-scan'):],
+                                 ['bench-scan', str(self.root/str(database)/'mem.csv'), scan.MEM_SAMPLE_MS, scan.SERVER_CPUS, *([database] if database else [])])
 
     def test_migration_copy_turns_the_realtime_monitor_off(self):
         lib = self.root / 'root' / 'default' / 'Movies'

@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use tower::ServiceExt as _;
@@ -64,10 +66,7 @@ async fn boot(movies: &[(&str, String)]) -> Harness {
     }
 
     std::fs::create_dir_all(&config.data_dir).expect("data dir");
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: std::path::PathBuf::from("ffmpeg"),
@@ -260,7 +259,7 @@ async fn persons_total_counts_only_people_with_an_item_and_pages_tile_them() {
 
     // Two credits lose their by-name item: they stay credited on the movie but
     // can no longer be handed back as a Person.
-    let deleted = sqlx::query(
+    let deleted = sql::query(
         r#"DELETE FROM "BaseItems"
            WHERE "Type" = 'MediaBrowser.Controller.Entities.Person' AND "Name" IN ('Ben', 'Dee')"#,
     )
@@ -292,7 +291,7 @@ async fn persons_total_counts_only_people_with_an_item_and_pages_tile_them() {
 
     // Listing never re-creates the missing items: the filtered names never
     // reach the by-name resolver (12.2's `GetPerson` only reads).
-    let recreated: i64 = sqlx::query_scalar(
+    let recreated: i64 = sql::query_scalar(
         r#"SELECT COUNT(*) FROM "BaseItems"
            WHERE "Type" = 'MediaBrowser.Controller.Entities.Person' AND "Name" IN ('Ben', 'Dee')"#,
     )

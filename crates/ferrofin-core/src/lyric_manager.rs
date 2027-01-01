@@ -65,8 +65,10 @@ use uuid::Uuid;
 use ferrofin_model::entities::MediaStreamType;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{SelfWrite, SelfWriteGuard, VirtualFolderManager};
-use ferrofin_traits::persistence::{ItemRepository, MediaStreamQuery, MediaStreamRepository};
-use ferrofin_traits::stubs::{LyricManager, LyricProvider};
+use ferrofin_traits::persistence::{
+    ItemPersistenceService, ItemRepository, MediaStreamQuery, MediaStreamRepository,
+};
+use ferrofin_traits::stubs::{LYRIC_FORMATS, LyricManager, LyricProvider};
 use ferrofin_util::ticks::TICKS_PER_MS;
 
 use crate::item_type_lookup::kind_from_type_name;
@@ -100,6 +102,9 @@ pub struct FerrofinLyricManager {
     /// takes them for the server's own writes (`ILibraryMonitor`). `None` in
     /// unit tests.
     self_writes: Option<Arc<dyn SelfWriteGuard>>,
+    /// The items' external ids, for a provider that looks a track up by them.
+    /// Absent → searches carry none (unit-test default).
+    provider_ids: Option<Arc<dyn ItemPersistenceService>>,
 }
 
 impl std::fmt::Debug for FerrofinLyricManager {
@@ -124,7 +129,16 @@ impl FerrofinLyricManager {
             virtual_folders: None,
             media_streams: None,
             self_writes: None,
+            provider_ids: None,
         }
+    }
+
+    /// Reads the external ids a search carries from `ids`. Called once by the
+    /// composition root.
+    #[must_use]
+    pub fn with_provider_ids(mut self, ids: Arc<dyn ItemPersistenceService>) -> Self {
+        self.provider_ids = Some(ids);
+        self
     }
 
     /// Brackets each lyric file written or deleted, as `LyricManager` does
@@ -257,13 +271,41 @@ impl FerrofinLyricManager {
             .collect())
     }
 
+    /// The search for `item`'s lyrics. Upstream leaves its `ProviderIds` empty,
+    /// so no provider there can look a track up by its id.
+    async fn request_for(
+        &self,
+        item_id: Uuid,
+        item: &BaseItemEntity,
+    ) -> Result<LyricSearchRequest, ServiceError> {
+        let mut request = search_request_for(item);
+        if let Some(service) = &self.provider_ids {
+            let ids = service.provider_ids_for_items(&[item_id]).await?;
+            request.provider_ids = ids.into_values().flatten().collect();
+        }
+        Ok(request)
+    }
+
+    /// The registered providers that take part: upstream loads none of a
+    /// disabled plugin's.
+    async fn enabled_providers(&self) -> Vec<&Arc<dyn LyricProvider>> {
+        let mut enabled = Vec::with_capacity(self.providers.len());
+        for provider in &self.providers {
+            if provider.is_enabled().await {
+                enabled.push(provider);
+            }
+        }
+        enabled
+    }
+
     /// The request overload of LyricManager.SearchLyricsAsync: disabled names
     /// compare without case, but provider order uses exact names and keeps
     /// intrinsic/default order when two providers have the same configured rank.
     async fn search_request(&self, request: &LyricSearchRequest) -> Vec<RemoteLyricInfoDto> {
         let mut providers: Vec<_> = self
-            .providers
-            .iter()
+            .enabled_providers()
+            .await
+            .into_iter()
             .filter(|provider| {
                 !request
                     .disabled_lyric_fetchers
@@ -311,8 +353,9 @@ impl FerrofinLyricManager {
         // provider id, the remainder is the provider-local id.
         let (namespace, local_id) = lyric_id.split_once('_').unwrap_or((lyric_id, lyric_id));
         let Some(provider) = self
-            .providers
-            .iter()
+            .enabled_providers()
+            .await
+            .into_iter()
             .find(|p| provider_id(p.name()) == namespace)
         else {
             tracing::warn!(lyric_id, "unknown lyric provider id");
@@ -339,6 +382,7 @@ impl FerrofinLyricManager {
             }
         };
         let namespace = provider_id(provider.name());
+        let mut room = MAX_LYRICS_TEXT;
         results
             .into_iter()
             .filter_map(|result| {
@@ -346,6 +390,12 @@ impl FerrofinLyricManager {
                 // parsed lyric (upstream `parsedLyrics.Metadata = result.Metadata`
                 // — the only place a `LyricDto` ever gets metadata).
                 let mut lyrics = parse_by_format(&result.lyrics.format, &result.lyrics.text)?;
+                let text = lyrics.lyrics.iter().map(|line| line.text.len()).sum();
+                let Some(left) = room.checked_sub(text) else {
+                    tracing::debug!(provider = provider.name(), "lyrics too long to list");
+                    return None;
+                };
+                room = left;
                 lyrics.metadata = result.metadata;
                 Some(RemoteLyricInfoDto {
                     id: format!("{namespace}_{}", result.id),
@@ -473,7 +523,7 @@ fn parse_by_name(name: &str, content: &str) -> Option<LyricDto> {
     {
         return Some(dto);
     }
-    if matches!(ext.as_str(), "lrc" | "elrc" | "txt") {
+    if LYRIC_FORMATS.contains(&ext.as_str()) {
         return Some(parse_txt(content));
     }
     None
@@ -482,7 +532,14 @@ fn parse_by_name(name: &str, content: &str) -> Option<LyricDto> {
 /// The parser chain for a bare format string — `new LyricFile($"lyric.{format}")`,
 /// the format as given. Neither parser trims the extension it compares, so a
 /// padded `"lrc "` or a `"lrc\n"` matches none (gl-1027).
+///
+/// One with a path separator is no format either: the lyrics are saved under
+/// it, so `/../other.lrc` would be another track's file. An upload's never has
+/// one; a plugin's may.
 fn parse_by_format(format: &str, text: &str) -> Option<LyricDto> {
+    if format.contains(std::path::is_separator) {
+        return None;
+    }
     parse_by_name(&format!("lyric.{format}"), text)
 }
 
@@ -547,7 +604,8 @@ impl LyricManager for FerrofinLyricManager {
         };
         // The Audio overload used by LyricsController intentionally leaves
         // disabled/order switches at their defaults for a manual search.
-        Ok(self.search_request(&search_request_for(&item)).await)
+        let request = self.request_for(item_id, &item).await?;
+        Ok(self.search_request(&request).await)
     }
 
     async fn search_lyrics_automatically(
@@ -557,7 +615,7 @@ impl LyricManager for FerrofinLyricManager {
         let Some(item) = self.item(item_id).await? else {
             return Ok(Vec::new());
         };
-        let mut request = search_request_for(&item);
+        let mut request = self.request_for(item_id, &item).await?;
         request.is_automated = true;
         if let Some(folders) = &self.virtual_folders {
             let folders = folders.library_folders().await?;
@@ -686,8 +744,9 @@ impl LyricManager for FerrofinLyricManager {
             return Ok(Vec::new());
         }
         Ok(self
-            .providers
-            .iter()
+            .enabled_providers()
+            .await
+            .into_iter()
             .map(|p| LyricProviderInfo {
                 name: p.name().to_owned(),
                 id: provider_id(p.name()),
@@ -778,26 +837,23 @@ struct TimeTag {
 /// Equivalent to the `LrcParser` library's `TimeTagUtils` regexes
 /// (`\[(\d{1,}):(\d{2})\.(\d{2,3})\]` and its `<>` twin): a delimited run that
 /// is not a valid time tag is left in the surrounding text verbatim, which is
-/// why Jellyfin keeps `[ti:T]` and `<00:08>` inside the lyric (measured), and
-/// why the scan restarts just past a rejected `[` so `[abc[00:05.00]` still
-/// yields the inner timestamp — exactly what the regex engine does.
+/// why Jellyfin keeps `[ti:T]` and `<00:08>` inside the lyric (measured). A tag
+/// holds no delimiter, so only the last `[` before a `]` can open one:
+/// `[abc[00:05.00]` yields the inner timestamp, as the regex engine does, and
+/// each part of the line is read once however many `[` it has.
 fn find_time_tags(line: &str, open: char, close: char) -> Vec<TimeTag> {
     let mut out = Vec::new();
     let mut base = 0usize;
-    while let Some(rel) = line[base..].find(open) {
-        let start = base + rel;
-        let inner_from = start + open.len_utf8();
-        let Some(rel_end) = line[inner_from..].find(close) else {
-            break;
-        };
-        let inner_to = inner_from + rel_end;
-        if let Some(ms) = parse_time_tag(&line[inner_from..inner_to]) {
-            let end = inner_to + close.len_utf8();
-            out.push(TimeTag { start, end, ms });
-            base = end;
-        } else {
-            base = inner_from;
+    while let Some(rel) = line[base..].find(close) {
+        let inner_to = base + rel;
+        let end = inner_to + close.len_utf8();
+        if let Some(rel) = line[base..inner_to].rfind(open) {
+            let start = base + rel;
+            if let Some(ms) = parse_time_tag(&line[start + open.len_utf8()..inner_to]) {
+                out.push(TimeTag { start, end, ms });
+            }
         }
+        base = end;
     }
     out
 }
@@ -859,9 +915,10 @@ struct TimedText {
 ///
 /// It matters — a line ending in a whitespace-only segment inserts the same
 /// `(len - 1, End)` key twice (once from the blank-segment branch, once from
-/// the no-remaining-text branch) and Jellyfin keeps the earlier time.
+/// the no-remaining-text branch) and Jellyfin keeps the earlier time. The keys
+/// only move forward, so a key that is there already is the last one.
 fn try_add_tag(tags: &mut Vec<(TextIndex, i64)>, index: TextIndex, ms: i64) {
-    if !tags.iter().any(|(k, _)| *k == index) {
+    if tags.last().is_none_or(|(k, _)| *k != index) {
         tags.push((index, ms));
     }
 }
@@ -1004,6 +1061,12 @@ struct LrcLine {
     tags: Vec<(TextIndex, i64)>,
 }
 
+/// The most text the lines of one LRC document, or of all the lyrics one source
+/// finds in a search, may have between them: 30 MB, as much as an upload may be.
+/// A line counts once for every start time it has. Without a limit 2 MB of
+/// lyrics can stand for 100 GB.
+const MAX_LYRICS_TEXT: usize = 30_000_000;
+
 /// Parses an LRC/ELRC document into a [`LyricDto`]. Port of
 /// `LrcLyricParser.ParseLyrics` over the `LrcParser` library's decoder.
 ///
@@ -1013,9 +1076,10 @@ struct LrcLine {
 /// carry no line time tag, so `StartTimes` is empty and they produce no lyric
 /// at all). Returns `None` when no timestamped line was produced
 /// (`sortedLyricData.Count == 0`), which is what makes an untimed `.lrc` fall
-/// through to [`parse_txt`].
+/// through to [`parse_txt`], and so does one of more than [`MAX_LYRICS_TEXT`].
 fn parse_lrc(content: &str) -> Option<LyricDto> {
     let mut lines: Vec<LrcLine> = Vec::new();
+    let mut text_len = 0usize;
     for raw in split_lines(content) {
         // `LyricParser.Decode` drops whitespace-only lines before parsing.
         if raw.trim().is_empty() {
@@ -1034,6 +1098,10 @@ fn parse_lrc(content: &str) -> Option<LyricDto> {
                 tags: Vec::new(),
             }
         };
+        text_len = text_len.saturating_add(decoded.text.len().saturating_mul(start_times.len()));
+        if text_len > MAX_LYRICS_TEXT {
+            return None;
+        }
         for start_ms in start_times {
             lines.push(LrcLine {
                 text: decoded.text.clone(),
@@ -1062,8 +1130,8 @@ fn parse_lrc(content: &str) -> Option<LyricDto> {
                 cues.push(LyricLineCue {
                     position: a,
                     end_position: b,
-                    start: cur.1 * TICKS_PER_MS,
-                    end: Some(next.1 * TICKS_PER_MS),
+                    start: cur.1.saturating_mul(TICKS_PER_MS),
+                    end: Some(next.1.saturating_mul(TICKS_PER_MS)),
                 });
             }
             // The last tag runs to the end of the line; its `end` is the next
@@ -1074,14 +1142,16 @@ fn parse_lrc(content: &str) -> Option<LyricDto> {
                 cues.push(LyricLineCue {
                     position: a,
                     end_position: end_of_text,
-                    start: last.1 * TICKS_PER_MS,
-                    end: lines.get(i + 1).map(|n| n.start_ms * TICKS_PER_MS),
+                    start: last.1.saturating_mul(TICKS_PER_MS),
+                    end: lines
+                        .get(i + 1)
+                        .map(|n| n.start_ms.saturating_mul(TICKS_PER_MS)),
                 });
             }
         }
         out.push(LyricLine {
             text: line.text.clone(),
-            start: Some(line.start_ms * TICKS_PER_MS),
+            start: Some(line.start_ms.saturating_mul(TICKS_PER_MS)),
             cues: Some(cues),
         });
     }
@@ -1116,6 +1186,7 @@ mod tests {
 
     use async_trait::async_trait;
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
     use ferrofin_db::store::guid_to_db;
     use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
     use ferrofin_model::data::BaseItemKind;
@@ -1143,6 +1214,7 @@ mod tests {
     struct FakeLyricProvider {
         name: &'static str,
         order: i32,
+        enabled: bool,
         search_barrier: Option<Arc<tokio::sync::Barrier>>,
         search_results: Vec<RemoteLyricInfo>,
         fetch_response: Option<LyricResponse>,
@@ -1156,6 +1228,7 @@ mod tests {
             Self {
                 name,
                 order: 0,
+                enabled: true,
                 search_barrier: None,
                 search_results: Vec::new(),
                 fetch_response: None,
@@ -1174,6 +1247,10 @@ mod tests {
 
         fn order(&self) -> i32 {
             self.order
+        }
+
+        async fn is_enabled(&self) -> bool {
+            self.enabled
         }
 
         async fn search(
@@ -1289,7 +1366,7 @@ mod tests {
     async fn seed_audio(db: &Database, path: &str) -> Uuid {
         let id = Uuid::new_v4();
         test_support::seed_named_item(db, id, BaseItemKind::Audio, "I Want to Live").await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems"
                SET "Path" = ?2, "Album" = ?3, "Artists" = ?4,
                    "AlbumArtists" = ?5, "RunTimeTicks" = ?6
@@ -1315,6 +1392,9 @@ mod tests {
             Arc::new(ItemTypeLookup::new());
         FerrofinLyricManager::new()
             .with_items(Arc::new(FerrofinItemRepository::new(db.clone(), lookup)))
+            .with_provider_ids(Arc::new(
+                crate::item_persistence_service::FerrofinItemPersistenceService::new(db.clone()),
+            ))
             .with_providers(providers)
             .with_media_streams(Arc::new(
                 crate::media_stream_repository::FerrofinMediaStreamRepository::new(db.clone()),
@@ -1450,6 +1530,7 @@ mod tests {
         let second = Arc::new(second);
         let mgr = manager_over(&db, vec![first.clone(), second.clone()])
             .with_virtual_folders(folders.clone());
+        test_support::seed_provider_id(&db, item_id, "MusicBrainzTrack", "mbid").await;
         let expected = |name: &str| provider_id(name);
         let automated = mgr.search_lyrics_automatically(item_id).await.unwrap();
         assert!(automated[0].id.starts_with(&expected("Second")));
@@ -1459,6 +1540,7 @@ mod tests {
         );
         let request = second.last_request.lock().unwrap().clone().unwrap();
         assert!(request.is_automated);
+        assert_eq!(request.provider_ids["MusicBrainzTrack"], "mbid");
         assert_eq!(
             request.disabled_lyric_fetchers,
             options.disabled_lyric_fetchers
@@ -1524,6 +1606,39 @@ mod tests {
         assert!(lyrics.is_empty(), "{lyrics:?}");
         assert!(first.last_request.lock().unwrap().is_none());
         assert!(second.last_request.lock().unwrap().is_none());
+    }
+
+    /// Upstream never loads a disabled plugin's `ILyricProvider`: it is not
+    /// searched, and an id it gave out before is a miss.
+    #[tokio::test]
+    async fn a_disabled_provider_is_neither_searched_nor_downloaded_from() {
+        let mut off = FakeLyricProvider::new("Off");
+        off.enabled = false;
+        off.search_results = vec![synced_result("1", "Off")];
+        off.fetch_response = Some(LyricResponse {
+            format: "txt".to_owned(),
+            text: "la".to_owned(),
+        });
+        let mut on = FakeLyricProvider::new("On");
+        on.search_results = vec![synced_result("2", "On")];
+        let off = Arc::new(off);
+        let manager = FerrofinLyricManager::new().with_providers(vec![
+            Arc::clone(&off) as Arc<dyn LyricProvider>,
+            Arc::new(on),
+        ]);
+        let found = manager
+            .search_request(&LyricSearchRequest {
+                search_all_providers: true,
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(found.len(), 1);
+        assert!(found[0].id.starts_with(&provider_id("On")));
+        assert!(off.last_request.lock().unwrap().is_none());
+
+        let id = format!("{}_1", provider_id("Off"));
+        assert!(manager.get_remote_lyrics(&id).await.unwrap().is_none());
+        assert!(off.last_fetch_id.lock().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1667,6 +1782,27 @@ mod tests {
         );
         let seen = first.last_request.lock().expect("lock").clone();
         assert!(seen.expect("request").search_all_providers);
+    }
+
+    /// Each of these is short of what one document may hold, but a source can
+    /// send many of them at once.
+    #[tokio::test]
+    async fn a_search_lists_no_more_text_than_one_document_may_hold() {
+        let db = test_support::test_db().await;
+        let item_id = seed_audio(&db, "/nonexistent/song.mp3").await;
+        let long = format!("{}{}", "[00:01.00]".repeat(1_000), "a".repeat(20_000));
+        let mut provider = FakeLyricProvider::new("First");
+        provider.search_results = vec![
+            synced_result("long", &long),
+            synced_result("too_much", &long),
+            synced_result("short", "[00:02.00]Two"),
+        ];
+        let mgr = manager_over(&db, vec![Arc::new(provider) as Arc<dyn LyricProvider>]);
+
+        let results = mgr.search_lyrics(item_id).await.expect("search");
+        let ids: Vec<_> = results.iter().map(|r| r.id.as_str()).collect();
+        let source = provider_id("First");
+        assert_eq!(ids, [format!("{source}_long"), format!("{source}_short")]);
     }
 
     /// Reading an item's lyric files (`File.ReadAllTextAsync` upstream) runs
@@ -2009,6 +2145,7 @@ mod tests {
     #[case::upper_case("LRC", Some("lrc"))]
     #[case::mixed_case_txt("TxT", Some("txt"))]
     #[case::leading_dot(".lrc", Some(".lrc"))]
+    #[case::another_track("/../other.lrc", None)]
     #[tokio::test]
     async fn save_lyric_reads_the_format_as_given(
         #[case] format: &str,
@@ -2684,6 +2821,39 @@ mod tests {
             ),
         ];
         assert_lrc(&cases);
+    }
+
+    /// Whoever writes a lyrics file (a plugin, an upload, a downloaded album)
+    /// must not keep the server busy with it: the brackets took minutes when
+    /// each one read the rest of the line, the word tags when each one was
+    /// compared with all before it.
+    #[test]
+    fn a_crafted_line_is_parsed_in_no_time() {
+        let started = std::time::Instant::now();
+        let brackets = format!("{}]", "[".repeat(2 << 20));
+        assert!(parse_lrc(&brackets).is_none());
+        let words = format!("[00:01.00]{}", "<00:02.00>a".repeat(200_000));
+        let lyrics = parse_lrc(&words).expect("one line");
+        assert_eq!(lyrics.lyrics[0].text.len(), 200_000);
+        assert_eq!(lyrics.lyrics[0].cues.as_ref().map(Vec::len), Some(200_000));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// Each start time of a line repeats its text, so a small file can stand
+    /// for more text than the server has memory. It is shown as it is written.
+    #[test]
+    fn a_line_repeated_beyond_reason_is_plain_text() {
+        let long = format!("{}{}", "[00:01.00]".repeat(1_000), "a".repeat(100_000));
+        assert!(parse_lrc(&long).is_none());
+        let shown = parse_by_name("lyric.lrc", &long).expect("plain text");
+        assert_eq!(shown.lyrics.len(), 1);
+        assert_eq!(shown.lyrics[0].text, long);
+        // A time beyond what the answer can say is the last one it can.
+        let late = parse_lrc("[100000000000000:00.00]x").expect("a line");
+        assert_eq!(late.lyrics[0].start, Some(i64::MAX));
+        // A chorus is no such line.
+        let chorus = format!("{}La la la", "[00:01.00]".repeat(1_000));
+        assert_eq!(parse_lrc(&chorus).expect("lines").lyrics.len(), 1_000);
     }
 
     /// `LrcLyricParser.Decode` refuses to attribute word time tags when the

@@ -33,7 +33,9 @@ use uuid::Uuid;
 
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::events::PLUGIN_INSTALLATION_CANCELLED;
+use ferrofin_traits::events::{
+    PLUGIN_INSTALLATION_CANCELLED, PLUGIN_INSTALLED, PLUGIN_UNINSTALLED, PLUGIN_UPDATED,
+};
 use ferrofin_traits::plugins::{
     PluginArtifactValidator, PluginDescriptor, PluginFilesHold, PluginImage, PluginImageSource,
     PluginManager, PluginUpdateInfo, ValidatedArtifact,
@@ -832,12 +834,31 @@ impl FerrofinPluginManager {
         Self::new(Vec::new(), plugins_dir)
     }
 
+    /// Whether a catalog version may be offered for the plugin contract it was
+    /// built for: one this server does not speak is left out, as one built for
+    /// a newer server is. A `targetAbi` that names no plugin contract is
+    /// [`abi_is_compatible`]'s to judge.
+    fn runs_plugin_abi(&self, target_abi: Option<&str>) -> bool {
+        let Some(validator) = &self.validator else {
+            return true;
+        };
+        target_abi.is_none_or(|abi| !abi.starts_with("ferrofin:plugin@"))
+            || abi_rank(validator.supported_abis(), target_abi).is_some()
+    }
+
     /// Looks up a registered plugin by id; an uninstalled one is gone.
     fn find(&self, id: Uuid) -> Option<&RegisteredPlugin> {
         if self.is_removed(id) {
             return None;
         }
         self.plugins.iter().find(|p| p.descriptor.id == id)
+    }
+
+    /// The registered plugin when it runs here: upstream's `plugin?.Instance`,
+    /// which a `NotSupported` plugin has none of.
+    fn find_instance(&self, id: Uuid) -> Option<&RegisteredPlugin> {
+        self.find(id)
+            .filter(|plugin| !plugin.descriptor.not_supported)
     }
 
     /// Port of `PackageController.IsBundledPlugin` (Jellyfin 12.0): whether a
@@ -1134,6 +1155,64 @@ impl FerrofinPluginManager {
             .await
         {
             tracing::debug!(%error, plugin = %installation.id, "cancelled installation not announced");
+        }
+    }
+
+    /// Writes the downloaded plugin `id` where the next start loads it from,
+    /// and answers which event announces that. Upgrades are the same filename
+    /// → overwrite. Known v1 edge: a manually-copied duplicate under another
+    /// filename would win or lose the boot-time duplicate-id skip
+    /// alphabetically.
+    fn stage_artifact(
+        &self,
+        id: Uuid,
+        wasm_dir: &Path,
+        bytes: &[u8],
+    ) -> Result<&'static str, ServiceError> {
+        std::fs::create_dir_all(wasm_dir)
+            .map_err(|e| ServiceError::backend(format!("create {}: {e}", wasm_dir.display())))?;
+        let file = format!("{id}.wasm");
+        let path = wasm_dir.join(&file);
+        let event = if self.find(id).is_some() || path.exists() {
+            PLUGIN_UPDATED
+        } else {
+            PLUGIN_INSTALLED
+        };
+        Self::atomic_write(&path, bytes)?;
+        // Live again, as `PopulateManifest` writes the new status over `Deleted`.
+        self.unmark_deleted_on_startup(file.as_ref())?;
+        Ok(event)
+    }
+
+    /// What the plugin `id` is called and its version: as this run installed
+    /// it, waiting for the restart, or else as loaded.
+    fn name_and_version(&self, id: Uuid) -> (Option<String>, Option<String>) {
+        let completed = self
+            .completed
+            .lock()
+            .expect("completed installations lock poisoned");
+        if let Some(installed) = completed.iter().rev().find(|package| package.id == id) {
+            return (installed.name.clone(), installed.version.clone());
+        }
+        let loaded = self.find(id).map(|plugin| &plugin.descriptor);
+        (
+            loaded.map(|plugin| plugin.name.clone()),
+            loaded.map(|plugin| plugin.version.clone()),
+        )
+    }
+
+    /// Publishes `event`, one of the plugin events of
+    /// [`ferrofin_traits::events`], for the plugin `id`.
+    async fn announce_plugin(
+        &self,
+        event: &str,
+        id: Uuid,
+        name: Option<&str>,
+        version: Option<&str>,
+    ) {
+        if let Some(events) = &self.events {
+            let payload = serde_json::json!({ "PluginId": id, "Name": name, "Version": version });
+            let _ = events.publish(event, &payload.to_string()).await;
         }
     }
 
@@ -1455,6 +1534,14 @@ fn abi_is_compatible(application_version: &str, target_abi: Option<&str>) -> boo
     app >= target
 }
 
+/// Where a manifest version's `targetAbi` stands among the plugin ABIs this
+/// server `supports` (newest first): higher is newer, `None` is one it cannot
+/// run.
+fn abi_rank(supported: &[&str], target_abi: Option<&str>) -> Option<usize> {
+    let position = supported.iter().position(|abi| Some(*abi) == target_abi)?;
+    Some(supported.len() - position)
+}
+
 /// Merges `incoming` into `existing`, both descending by version, keeping
 /// `existing`'s entry on a tie.
 ///
@@ -1554,6 +1641,7 @@ impl PluginManager for FerrofinPluginManager {
             let loaded = self.find(id).and_then(|plugin| plugin.artifact.clone());
             let staged = Some(wasm_dir.join(format!("{id}.wasm"))).filter(|path| path.exists());
             if loaded.is_some() || staged.is_some() {
+                let (name, version) = self.name_and_version(id);
                 let mut undeletable = Vec::new();
                 // A repository install, once loaded, is both: one attempt
                 // and one warning for it.
@@ -1637,6 +1725,8 @@ impl PluginManager for FerrofinPluginManager {
                     lifecycle.mark_restart_required();
                 }
                 tracing::info!(plugin = %id, "wasm plugin uninstalled; restart required");
+                self.announce_plugin(PLUGIN_UNINSTALLED, id, name.as_deref(), version.as_deref())
+                    .await;
                 return Ok(());
             }
         }
@@ -1683,6 +1773,7 @@ impl PluginManager for FerrofinPluginManager {
         // common deployment has only compiled-in extensions, and fetching every
         // repository at boot and every 24 h to produce an empty list is pure
         // cost.
+        let completed = self.completed_installations();
         let updatable: Vec<PluginDescriptor> = self
             .list_plugins()
             .await?
@@ -1693,6 +1784,10 @@ impl PluginManager for FerrofinPluginManager {
             // only the disabled gate applies; disabling the plugin (or the
             // repository) is the opt-out. See `docs/EXTENSIONS.md`.
             .filter(|plugin| plugin.enabled)
+            // Upstream's `CompletedInstallations` check: what was installed
+            // since the boot waits for the restart. The registry still has
+            // the version before it, so an older build would look newer.
+            .filter(|plugin| completed.iter().all(|done| done.id != plugin.id))
             // Only a runtime-installed (staged) WASM plugin can be replaced —
             // `install_package` refuses a compiled-in extension's id, so
             // offering it an "update" would only produce a failed install.
@@ -1702,7 +1797,7 @@ impl PluginManager for FerrofinPluginManager {
             return Ok(Vec::new());
         }
         let catalog = self.list_packages().await?;
-        let abi = validator.supported_abi();
+        let abis = validator.supported_abis();
         let installed_versions = {
             let state = self.state.lock().expect("plugin state lock poisoned");
             state.installed_digests.clone()
@@ -1710,10 +1805,10 @@ impl PluginManager for FerrofinPluginManager {
         let mut updates = Vec::new();
         for plugin in updatable {
             let installed_key = version_sort_key(&plugin.version);
-            // A version already staged in this data directory is not offered
-            // again — it is waiting for the activating restart, and re-staging
-            // it every run would re-download the same bytes forever (upstream's
-            // `CompletedInstallations` guard, made durable).
+            // Nor is a version this data directory ever recorded: a plugin
+            // that reports another version than its repository lists would be
+            // downloaded again after every restart. One that cannot run may go
+            // back to such a version: that ends once it runs.
             let staged = installed_versions.get(&plugin.id.to_string());
             // Every catalog entry for this id, not just the first: a package
             // listed by two repositories keeps both repositories' versions in
@@ -1728,15 +1823,21 @@ impl PluginManager for FerrofinPluginManager {
                         .iter()
                         .map(move |version| (package.name.as_str(), version))
                 })
-                .filter(|(_, v)| v.target_abi.as_deref() == Some(abi))
+                .filter(|(_, v)| abi_rank(abis, v.target_abi.as_deref()).is_some())
                 // Releases only: a prerelease sorts above the release it
                 // precedes, and staging `1.1.0-rc1` over `1.0.0` with nobody
                 // watching is not what "keep my plugins current" means. The
                 // admin can still install one by hand.
                 .filter(|(_, v)| version_sort_key(&v.version).1)
                 .filter(|(_, v)| version_sort_key(&v.version) > installed_key)
-                .filter(|(_, v)| !staged.is_some_and(|versions| versions.contains_key(&v.version)))
-                .max_by_key(|(_, v)| version_sort_key(&v.version));
+                .filter(|(_, v)| {
+                    plugin.not_supported
+                        || !staged.is_some_and(|versions| versions.contains_key(&v.version))
+                })
+                .max_by_key(|(_, v)| {
+                    let abi = abi_rank(abis, v.target_abi.as_deref());
+                    (version_sort_key(&v.version), abi)
+                });
             if let Some((name, version)) = chosen {
                 updates.push(PluginUpdateInfo {
                     id: plugin.id,
@@ -1803,12 +1904,18 @@ impl PluginManager for FerrofinPluginManager {
             )));
         }
 
+        // The newest version this server can run; only when it can run none,
+        // the newest there is, for the ABI gate below to name.
+        let abis = validator.supported_abis();
         let chosen = matching
             .iter()
             .flat_map(|p| p.versions.iter())
             .filter(|v| repository_url.is_none_or(|r| v.repository_url == r))
             .filter(|v| version.is_none_or(|want| v.version == want))
-            .max_by_key(|v| version_sort_key(&v.version))
+            .max_by_key(|v| {
+                let abi = abi_rank(abis, v.target_abi.as_deref());
+                (abi.is_some(), version_sort_key(&v.version), abi)
+            })
             .ok_or_else(|| {
                 ServiceError::not_found(format!(
                     "package {name} has no matching version (version={version:?}, repository={repository_url:?})"
@@ -1825,16 +1932,14 @@ impl PluginManager for FerrofinPluginManager {
                 ))
             })?;
 
-        // 2. ABI gate: the manifest must target this server's plugin ABI.
-        let abi = validator.supported_abi();
-        match chosen.target_abi.as_deref() {
-            Some(target) if target == abi => {}
-            other => {
-                return Err(ServiceError::invalid_input(format!(
-                    "package {name} v{} targets ABI {:?}, this server supports {abi}",
-                    chosen.version, other
-                )));
-            }
+        // 2. ABI gate: the manifest must target a plugin ABI of this server.
+        if abi_rank(abis, chosen.target_abi.as_deref()).is_none() {
+            return Err(ServiceError::invalid_input(format!(
+                "package {name} v{} targets ABI {:?}, this server supports {}",
+                chosen.version,
+                chosen.target_abi,
+                abis.join(", ")
+            )));
         }
 
         // From here until the artifact proves valid, a cancel stops the install.
@@ -1863,14 +1968,7 @@ impl PluginManager for FerrofinPluginManager {
         self.warn_on_egress_growth(package.id, &chosen.version, &artifact.declared_egress);
 
         // 6. Commit: atomic write into the WASM host's load directory.
-        //    Upgrades are the same filename → overwrite. Known v1 edge: a
-        //    manually-copied duplicate under another filename would win or
-        //    lose the boot-time duplicate-id skip alphabetically.
-        std::fs::create_dir_all(wasm_dir)
-            .map_err(|e| ServiceError::backend(format!("create {}: {e}", wasm_dir.display())))?;
-        Self::atomic_write(&wasm_dir.join(format!("{}.wasm", package.id)), &bytes)?;
-        // Live again, as `PopulateManifest` writes the new status over `Deleted`.
-        self.unmark_deleted_on_startup(format!("{}.wasm", package.id).as_ref())?;
+        let event = self.stage_artifact(package.id, wasm_dir, &bytes)?;
 
         // Record the installed digest (see step 4b) + declared egress.
         self.record_installed_digest(package.id, &chosen.version, digest);
@@ -1892,7 +1990,9 @@ impl PluginManager for FerrofinPluginManager {
         );
 
         // After the restart is flagged: stopping the Update Plugins task can
-        // drop the install at this download, with the plugin already staged.
+        // drop the install here, with the plugin already staged.
+        self.announce_plugin(event, package.id, Some(name), Some(&chosen.version))
+            .await;
         self.replace_image(package).await;
         Ok(())
     }
@@ -1921,7 +2021,7 @@ impl PluginManager for FerrofinPluginManager {
     }
 
     async fn get_plugin_configuration(&self, id: Uuid) -> Result<Vec<u8>, ServiceError> {
-        let Some(plugin) = self.find(id) else {
+        let Some(plugin) = self.find_instance(id) else {
             return Err(ServiceError::not_found(format!("plugin {id}")));
         };
         let config = match tokio::fs::read(self.config_path(id)).await {
@@ -1949,7 +2049,7 @@ impl PluginManager for FerrofinPluginManager {
         id: Uuid,
         config: Vec<u8>,
     ) -> Result<(), ServiceError> {
-        let Some(plugin) = self.find(id) else {
+        let Some(plugin) = self.find_instance(id) else {
             return Err(ServiceError::not_found(format!("plugin {id}")));
         };
         let defaults = plugin.default_config.clone();
@@ -2149,6 +2249,7 @@ impl PluginManager for FerrofinPluginManager {
                 // which over-listed versions built for a newer server.
                 package.versions.retain(|v| {
                     abi_is_compatible(&self.application_version, v.target_abi.as_deref())
+                        && self.runs_plugin_abi(v.target_abi.as_deref())
                 });
                 // "Don't add a package that doesn't have any compatible versions."
                 if package.versions.is_empty() {
@@ -2694,6 +2795,7 @@ fn same_json_kind(slot: &serde_json::Value, value: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     mod cancel_installation;
+    mod contract_versions;
     mod delete_on_startup;
     mod plugin_id_move;
     mod repository_images;
@@ -2704,6 +2806,7 @@ mod tests {
     };
     use ferrofin_model::updates::RepositoryInfo;
     use ferrofin_traits::error::ServiceError;
+    use ferrofin_traits::events::{PLUGIN_INSTALLED, PLUGIN_UNINSTALLED, PLUGIN_UPDATED};
     use ferrofin_traits::plugins::{
         PluginDescriptor, PluginImage, PluginImageSource, PluginManager,
     };
@@ -2959,6 +3062,7 @@ mod tests {
             has_image: false,
             can_uninstall: false,
             configuration_file_name: None,
+            not_supported: false,
         }
     }
 
@@ -4231,8 +4335,8 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl ferrofin_traits::plugins::PluginArtifactValidator for StubValidator {
-        fn supported_abi(&self) -> &str {
-            self.abi
+        fn supported_abis(&self) -> &[&str] {
+            std::slice::from_ref(&self.abi)
         }
         async fn validate(
             &self,
@@ -4243,6 +4347,7 @@ mod tests {
                 .map(|id| ferrofin_traits::plugins::ValidatedArtifact {
                     id,
                     declared_egress: vec!["api.example.com".to_owned()],
+                    access: Vec::new(),
                 })
                 .map_err(ServiceError::invalid_input)
         }
@@ -4287,6 +4392,7 @@ mod tests {
 
     struct InstallRig {
         mgr: FerrofinPluginManager,
+        events: Arc<Published>,
         lifecycle: Arc<FlagLifecycle>,
         wasm_dir: std::path::PathBuf,
         _dirs: (tempfile::TempDir, tempfile::TempDir),
@@ -4308,6 +4414,7 @@ mod tests {
             artifact.to_vec(),
         );
         let lifecycle = Arc::new(FlagLifecycle(AtomicBool::new(false)));
+        let events = Arc::new(Published::default());
         let mgr = FerrofinPluginManager::new(Vec::new(), state_dir.path().to_path_buf())
             .with_installer(
                 wasm_dir.clone(),
@@ -4316,7 +4423,8 @@ mod tests {
                     abi: TEST_ABI,
                 }),
                 lifecycle.clone(),
-            );
+            )
+            .with_events(Arc::clone(&events) as Arc<dyn ferrofin_traits::events::EventManager>);
         mgr.set_repositories(vec![RepositoryInfo {
             name: Some("test".to_owned()),
             url: Some(format!("{base}/manifest.json")),
@@ -4326,11 +4434,50 @@ mod tests {
         .unwrap();
         InstallRig {
             mgr,
+            events,
             lifecycle,
             wasm_dir,
             _dirs: (state_dir, wasm_root),
             _stop: stop2,
         }
+    }
+
+    /// An install, one over it and the uninstall are announced (upstream's
+    /// `PluginInstalledEventArgs`, `PluginUpdatedEventArgs` and
+    /// `PluginUninstalledEventArgs`); a refused install is not.
+    #[tokio::test]
+    async fn what_becomes_of_a_plugin_is_announced() {
+        let artifact = b"pretend-wasm-bytes".to_vec();
+        let md5 = ferrofin_common::extensions::md5_hex(&artifact);
+        let rig = install_rig(&artifact, None, &md5, TEST_ABI, Ok(PKG_ID)).await;
+        for (name, version) in [
+            ("HelloPkg", Some("0.9.0")),
+            ("NoSuchPkg", None),
+            ("HelloPkg", None),
+        ] {
+            let installed = rig.mgr.install_package(name, None, version, None).await;
+            assert_eq!(installed.is_ok(), name == "HelloPkg");
+        }
+        rig.mgr.remove_plugin(PKG_ID).await.expect("uninstall");
+
+        let seen = rig.events.0.lock().unwrap();
+        let seen: Vec<(&str, serde_json::Value)> = seen
+            .iter()
+            .map(|(event, payload)| (event.as_str(), serde_json::from_str(payload).unwrap()))
+            .collect();
+        let plugin = |version: &str| {
+            serde_json::json!({
+                "PluginId": PKG_ID, "Name": "HelloPkg", "Version": version,
+            })
+        };
+        assert_eq!(
+            seen,
+            [
+                (PLUGIN_INSTALLED, plugin("0.9.0")),
+                (PLUGIN_UPDATED, plugin("0.10.0")),
+                (PLUGIN_UNINSTALLED, plugin("0.10.0")),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -4935,8 +5082,8 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("sha256 mismatch"), "{err}");
 
-        // ABI mismatch.
-        let rig = install_rig(&artifact, None, &md5, "ferrofin:plugin@9.9.9", Ok(PKG_ID)).await;
+        // No WASM plugin: a .NET one, which its repository lists for Jellyfin.
+        let rig = install_rig(&artifact, None, &md5, "10.11.0.0", Ok(PKG_ID)).await;
         let err = rig
             .mgr
             .install_package("HelloPkg", None, None, None)

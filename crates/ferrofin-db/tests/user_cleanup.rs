@@ -201,7 +201,7 @@ async fn adoption_removes_rows_of_deleted_users_and_items(
     let db = Database::connect_sized(&url, Some(2))
         .await
         .expect("adoption succeeds: the boot's foreign_key_check passed");
-    let pool = db.pool();
+    let pool = db.sqlite_pool().expect("SQLite");
 
     assert_eq!(foreign_key_violations(pool).await, 0);
     for table in PER_USER {
@@ -304,7 +304,7 @@ async fn adoption_re_points_a_dangling_owner_at_the_placeholder(
     let db = Database::connect_sized(&url, Some(2))
         .await
         .expect("adoption succeeds: the boot's foreign_key_check passed");
-    let pool = db.pool();
+    let pool = db.sqlite_pool().expect("SQLite");
 
     assert_eq!(foreign_key_violations(pool).await, 0);
     let owner = |id: &str| format!(r#"upper("Id") = '{id}'"#);
@@ -423,7 +423,7 @@ async fn adoption_re_spells_primary_version_ids_as_upstream_converts_them(
     let db = Database::connect_sized(&url, Some(2))
         .await
         .expect("adoption succeeds");
-    let pool = db.pool();
+    let pool = db.sqlite_pool().expect("SQLite");
 
     let primary_of = |id: &str| format!(r#""Id" = '{id}' AND "PrimaryVersionId""#);
     for id in [LOWER, UNDASHED] {
@@ -476,7 +476,7 @@ async fn cleanup_covers_every_foreign_key_to_users() {
            FROM sqlite_master m, pragma_foreign_key_list(m.name) f
            WHERE m.type = 'table' AND f."table" = 'Users' ORDER BY 1, 2"#,
     )
-    .fetch_all(db.pool())
+    .fetch_all(db.sqlite_pool().expect("SQLite"))
     .await
     .expect("dependents");
     assert!(
@@ -492,7 +492,7 @@ async fn cleanup_covers_every_foreign_key_to_users() {
             r#"SELECT "on_delete" FROM pragma_foreign_key_list(?1) WHERE "table" = 'Users'"#,
         )
         .bind(table)
-        .fetch_all(db.pool())
+        .fetch_all(db.sqlite_pool().expect("SQLite"))
         .await
         .expect("on_delete");
         assert_eq!(
@@ -532,7 +532,7 @@ async fn cleanup_covers_every_foreign_key_to_users() {
         ..sqlx::migrate!("./migrations")
     };
     through_0044
-        .run(at_0044.pool())
+        .run(at_0044.sqlite_pool().expect("SQLite"))
         .await
         .expect("migrations through 0044");
     for table in CREATED_EMPTY_AFTER_0044 {
@@ -540,7 +540,7 @@ async fn cleanup_covers_every_foreign_key_to_users() {
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
         )
         .bind(table)
-        .fetch_one(at_0044.pool())
+        .fetch_one(at_0044.sqlite_pool().expect("SQLite"))
         .await
         .expect("sqlite_master");
         assert_eq!(

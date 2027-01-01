@@ -20,7 +20,7 @@
 //! - [`item_type_lookup`] — the static kind → stored-type-name tables
 //!   ([`ItemTypeLookup`]);
 //! - [`translate_query`] — the [`ferrofin_traits::options::InternalItemsQuery`] →
-//!   SQL builder (a `sqlx::QueryBuilder` translator over `ferrofin-db`);
+//!   SQL builder (a `ferrofin_db::sql::QueryBuilder` translator);
 //! - [`item_repository`] — [`FerrofinItemRepository`] ([`ferrofin_traits::persistence::ItemRepository`]);
 //! - [`item_count_service`] — [`FerrofinItemCountService`] ([`ferrofin_traits::persistence::ItemCountService`]);
 //! - [`item_persistence_service`] — [`FerrofinItemPersistenceService`]
@@ -226,11 +226,13 @@ mod media_segment_repository;
 pub mod media_source_manager;
 pub mod media_stream_repository;
 mod media_stream_selector;
+mod missing_entries_repository;
 pub mod mount_table;
 pub mod music_manager;
 pub mod named_configuration_files;
 pub mod next_up_service;
 pub mod notify_watcher;
+pub mod page_rules;
 pub mod password_reset;
 pub mod path_manager;
 pub mod people_repository;

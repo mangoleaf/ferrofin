@@ -20,7 +20,8 @@ use ferrofin_core::{
     FerrofinMediaStreamRepository, FerrofinVirtualFolderManager, LaneRefresh, LibraryScanner,
     PriorityLane, ScanCancel, ScanOutcome, ScanPasses, ScanRun,
 };
-use ferrofin_db::Database;
+use ferrofin_db::test_support::test_db;
+use ferrofin_db::{Database, sql};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::MediaSourceInfo;
@@ -143,8 +144,7 @@ impl Change {
 /// A scanner over a TV and a music library in `root`, on a new database,
 /// which probes the files ahead of its walk.
 async fn libraries(root: &Path) -> (Database, LibraryScanner) {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let views = root.join("views");
     let _ = std::fs::remove_dir_all(&views);
@@ -182,19 +182,51 @@ async fn libraries(root: &Path) -> (Database, LibraryScanner) {
     (db, scanner)
 }
 
+/// What is [`stored_in_part`] once both libraries were scanned, which must have
+/// linked a playlist's members and a video's versions: a scan only logs a link
+/// it could not write, so two scans that both failed to would compare as equal.
+async fn stored(db: &Database) -> Vec<String> {
+    let rows = stored_in_part(db).await;
+    for (kind, what) in [(0, "playlist's members"), (2, "video's versions")] {
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("link ") && row.ends_with(&format!(" {kind}"))),
+            "no {what} are linked"
+        );
+    }
+    rows
+}
+
+fn without_gone_entries(row: String) -> String {
+    let Some((item, Ok(mut data))) = row
+        .split_once(" data=")
+        .map(|(item, data)| (item, serde_json::from_str::<serde_json::Value>(data)))
+    else {
+        return row;
+    };
+    let gone = |entry: &serde_json::Value| !Path::new(entry["Path"].as_str().unwrap()).exists();
+    let fields = data.as_object_mut().expect("an object");
+    let missing = fields.get("FerrofinMissingEntries");
+    if missing.is_some_and(|entries| entries.as_array().unwrap().iter().all(gone)) {
+        fields.remove("FerrofinMissingEntries");
+    }
+    format!("{item} data={data}")
+}
+
 /// Every stored item with what ties it to the others, and every link. A
 /// local version whose file is gone is left out: no scan removes its row, so
-/// it stands wherever the walk stored it first.
-async fn stored(db: &Database) -> Vec<String> {
-    let rows: Vec<(String, Option<String>, bool)> = sqlx::query_as(
+/// it stands wherever the walk stored it first. So is a playlist's entry whose
+/// file is gone: only a playlist read since then remembers it (gl-2290).
+async fn stored_in_part(db: &Database) -> Vec<String> {
+    let rows: Vec<(String, Option<String>, bool)> = sql::query_as(
         r#"SELECT "Type" || ' ' || COALESCE("Path", '-') || ' ' || COALESCE("Name", '-')
                   || ' id=' || "Id" || ' parent=' || COALESCE("ParentId", '-')
                   || ' owner=' || COALESCE("OwnerId", '-')
                   || ' primary=' || COALESCE("PrimaryVersionId", '-')
                   || ' season=' || COALESCE("SeasonId", '-')
                   || ' series=' || COALESCE("SeriesId", '-')
-                  || ' ticks=' || COALESCE("RunTimeTicks", '-')
-                  || ' virtual=' || "IsVirtualItem" || ' data=' || COALESCE("Data", '-'),
+                  || ' ticks=' || COALESCE(CAST("RunTimeTicks" AS TEXT), '-')
+                  || ' virtual=' || CAST("IsVirtualItem" AS TEXT) || ' data=' || COALESCE("Data", '-'),
                   "Path", "PrimaryVersionId" IS NOT NULL
              FROM "BaseItems" ORDER BY "Path", "Id""#,
     )
@@ -206,9 +238,9 @@ async fn stored(db: &Database) -> Vec<String> {
         .filter(|(_, path, version)| {
             !version || path.as_deref().is_some_and(|path| Path::new(path).exists())
         })
-        .map(|(row, _, _)| row)
+        .map(|(row, _, _)| without_gone_entries(row))
         .collect();
-    let links: Vec<String> = sqlx::query_scalar(
+    let links: Vec<String> = sql::query_scalar(
         r#"SELECT 'link ' || "ParentId" || ' > ' || "ChildId" || ' ' || "ChildType"
              FROM "LinkedChildren" ORDER BY "ParentId", "SortOrder", "ChildId""#,
     )
@@ -465,6 +497,12 @@ enum Serving {
     FullRefresh,
     /// The refresh of the folder the identified one is in.
     ParentFolder,
+    /// "Replace all metadata" with "Replace existing images" on every
+    /// library. It replaces images, which an Identify served inside it keeps,
+    /// so the scan does more than the Identify and cannot leave the folder to
+    /// it: the scan must still finish the folder without re-storing the files
+    /// the Identify found gone (gl-2294).
+    ReplaceImages,
 }
 
 /// Wherever in a scan a folder's Identify is served, while the scan lists the
@@ -481,7 +519,13 @@ enum Serving {
 async fn a_folder_identified_anywhere_in_a_scan_ends_as_the_scan_alone_leaves_it(
     #[case] folder: &str,
     #[case] change: Change,
-    #[values(Serving::Validation, Serving::FullRefresh, Serving::ParentFolder)] serving: Serving,
+    #[values(
+        Serving::Validation,
+        Serving::FullRefresh,
+        Serving::ParentFolder,
+        Serving::ReplaceImages
+    )]
+    serving: Serving,
     #[values(false, true)] scanned_before: bool,
 ) {
     let tmp = tempfile::tempdir().expect("tmp");
@@ -500,6 +544,13 @@ async fn a_folder_identified_anywhere_in_a_scan_ends_as_the_scan_alone_leaves_it
         image_refresh_mode: MetadataRefreshMode::FullRefresh,
         ..MetadataRefreshOptions::default()
     };
+    let replace_images = MetadataRefreshOptions {
+        metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+        image_refresh_mode: MetadataRefreshMode::FullRefresh,
+        replace_all_metadata: true,
+        replace_all_images: true,
+        ..MetadataRefreshOptions::default()
+    };
     let (options, scanned) = match serving {
         Serving::Validation => (&plain, ScanTarget::All),
         Serving::FullRefresh => (&full, ScanTarget::All),
@@ -508,6 +559,7 @@ async fn a_folder_identified_anywhere_in_a_scan_ends_as_the_scan_alone_leaves_it
             let parent = parent.to_string_lossy().into_owned();
             (&plain, ScanTarget::Paths(vec![parent]))
         }
+        Serving::ReplaceImages => (&replace_images, ScanTarget::All),
     };
 
     let (db, scanner) = start().await;
@@ -515,7 +567,12 @@ async fn a_folder_identified_anywhere_in_a_scan_ends_as_the_scan_alone_leaves_it
     let cancel = ScanCancel::new();
     let run = ScanRun::new(options, options, &cancel);
     scanner.scan_target(&scanned, run).await.expect("alone");
-    let expected = stored(&db).await;
+    // One folder of a library never scanned holds no playlist, or no versions.
+    let expected = if scanned_before || matches!(scanned, ScanTarget::All) {
+        stored(&db).await
+    } else {
+        stored_in_part(&db).await
+    };
     scanner.scan_all().await.expect("next scan");
     let settled = stored(&db).await;
 
@@ -532,7 +589,7 @@ async fn a_folder_identified_anywhere_in_a_scan_ends_as_the_scan_alone_leaves_it
             break;
         }
         assert!(served[0].1.is_ok(), "at {at}: {served:?}");
-        assert_rows(at, &expected, &stored(&db).await);
+        assert_rows(at, &expected, &stored_in_part(&db).await);
 
         scanner.scan_all().await.expect("next scan");
         assert_rows(at, &settled, &stored(&db).await);
@@ -607,20 +664,60 @@ async fn an_item_refresh_is_served_inside_a_folder_refresh() {
 }
 
 /// A folder refresh that stops half-way leaves its folder gone over by
-/// nobody: the scan says it skipped something, so the library does not count
-/// as scanned to its end.
+/// nobody: the scan says it skipped something, and that library alone does not
+/// count as scanned to its end. A scan leaves a folder to a refresh it serves
+/// before one of its items, and to an Identify right after the last one too.
+/// While it lists the libraries, and in its closing passes, it leaves nothing
+/// to one and records both.
+#[rstest::rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_folder_refresh_that_did_not_finish_counts_as_skipped() {
+async fn a_folder_refresh_that_did_not_finish_counts_as_skipped(
+    #[values(false, true)] identify: bool,
+) {
     let tmp = tempfile::tempdir().expect("tmp");
     let root = tmp.path().canonicalize().expect("root");
     lay_out(&root);
-    let (_db, scanner) = libraries(&root).await;
+    let (db, scanner) = libraries(&root).await;
     scanner.scan_all().await.expect("first scan");
-    let lane = FolderAt::new(1, &root, &["tv/Bravo"], || {});
-    lane.folders.lock().expect("folders")[0].cancel.cancel();
-    let outcome = scan_with(&scanner, &MetadataRefreshOptions::default(), &lane).await;
-    assert_eq!(outcome.skipped, 1, "{outcome:?}");
-    assert!(!outcome.stopped, "the scan itself went on");
+    let recorded = || async {
+        let names = sql::query_scalar::<String>(
+            r#"SELECT b."Name" FROM "BaseItems" b JOIN "FerrofinMeta" m
+                 ON m."Key" = 'library_scanned_by:' || b."Id" ORDER BY b."Name""#,
+        );
+        names.fetch_all(db.pool()).await.expect("recorded")
+    };
+    let both = ["Music", "Shows"];
+    assert_eq!(recorded().await, both);
+    let mut skipped = Vec::new();
+    let items = loop {
+        let at = skipped.len();
+        sql::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" LIKE 'library_scanned_by:%'"#)
+            .execute(db.writer())
+            .await
+            .expect("forget the scans");
+        let lane = if identify {
+            FolderAt::identify(at, &root, "tv/Bravo", || {})
+        } else {
+            FolderAt::new(at, &root, &["tv/Bravo"], || {})
+        };
+        lane.folders.lock().expect("folders")[0].cancel.cancel();
+        let outcome = scan_with(&scanner, &MetadataRefreshOptions::default(), &lane).await;
+        if lane.served().is_empty() {
+            break outcome.unchanged;
+        }
+        assert!(!outcome.stopped, "the scan itself went on");
+        let expected = if outcome.skipped == 0 {
+            &both[..]
+        } else {
+            &["Music"]
+        };
+        assert_eq!(recorded().await, expected, "at {at}: {outcome:?}");
+        skipped.push(outcome.skipped);
+    };
+    let first = skipped.iter().position(|n| *n > 0).expect("a walk");
+    let mut expected = vec![0; skipped.len()];
+    expected[first..][..items + usize::from(identify)].fill(1);
+    assert_eq!(skipped, expected, "{items} items");
 }
 
 /// A scan stopped while it serves a folder's refresh lets that refresh end,
@@ -877,7 +974,7 @@ async fn an_item_edited_during_a_folder_refresh_is_still_probed() {
     let path = file.to_string_lossy().into_owned();
     let id = derive_item_id(BaseItemKind::Episode, &path).expect("id");
     // What the probe of the changed file replaces.
-    sqlx::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 1 WHERE "Path" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 1 WHERE "Path" = ?1"#)
         .bind(&path)
         .execute(db.writer())
         .await
@@ -893,7 +990,7 @@ async fn an_item_edited_during_a_folder_refresh_is_still_probed() {
     scan_with(&scanner, &MetadataRefreshOptions::default(), &lane).await;
     assert!(lane.edited.lock().expect("edited").is_none(), "taken");
     let ticks: Option<i64> =
-        sqlx::query_scalar(r#"SELECT "RunTimeTicks" FROM "BaseItems" WHERE "Path" = ?1"#)
+        sql::query_scalar(r#"SELECT "RunTimeTicks" FROM "BaseItems" WHERE "Path" = ?1"#)
             .bind(&path)
             .fetch_one(db.pool())
             .await

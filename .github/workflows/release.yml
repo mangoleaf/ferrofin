@@ -68,6 +68,36 @@ jobs:
           elif [ "$latest" != "$pinned" ]; then
             echo "::warning::libjpeg-turbo $latest is out and the build pins $pinned: read its change log before tagging (RELEASE.md, step 1)"
           fi
+      # Nor the AppImage runtime (scripts/appimage.sh). Its `latest` release is `continuous`, rebuilt
+      # in place: the ones to pin are named by date.
+      - name: note an AppImage runtime newer than the pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pinned=$(sed -n 's/^RUNTIME_TAG=//p' scripts/appimage.sh)
+          latest=$(gh api 'repos/AppImage/type2-runtime/releases?per_page=100' \
+            --jq '[.[].tag_name | select(test("^[0-9]{8}$"))] | max // ""') || latest=
+          echo "AppImage runtime: pinned $pinned, latest dated release ${latest:-not found}"
+          if [ -z "$latest" ]; then
+            echo "::warning::could not read the AppImage runtime's releases: compare them with the pinned $pinned by hand (RELEASE.md, step 1)"
+          elif [ "$latest" != "$pinned" ]; then
+            echo "::warning::AppImage runtime $latest is out and scripts/appimage.sh pins $pinned: read its changes before tagging (RELEASE.md, step 1)"
+          fi
+      # Nor the AppImage's ffmpeg. The image and the .deb take the newest from Jellyfin's apt repository.
+      - name: note a jellyfin-ffmpeg newer than the AppImage's
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pinned=v$(sed -n 's/^FFMPEG_VERSION=//p' scripts/appimage.sh)
+          # Of the pinned major version: older ones are released beside it.
+          latest=$(gh api 'repos/jellyfin/jellyfin-ffmpeg/releases?per_page=100' \
+            --jq "[.[] | select(.prerelease | not) | .tag_name | select(startswith(\"${pinned%%.*}.\"))][0] // empty") || latest=
+          echo "jellyfin-ffmpeg: pinned $pinned, latest release ${latest:-not found}"
+          if [ -z "$latest" ]; then
+            echo "::warning::could not read jellyfin-ffmpeg's latest release: compare it with the pinned $pinned by hand (RELEASE.md, step 1)"
+          elif [ "$latest" != "$pinned" ]; then
+            echo "::warning::jellyfin-ffmpeg $latest is out and scripts/appimage.sh pins $pinned: move the pin before tagging (RELEASE.md, step 1)"
+          fi
 
   # ── the manual gate: derive next version, tag, push (mirrors create-release) ──
   create-release:
@@ -140,8 +170,8 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force
           df -h /
-      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -152,7 +182,7 @@ jobs:
       # from source here. Slower (~20 min) but zero extra infrastructure.
       # Built and loaded first, pushed only once its binary passes the audit: the second
       # build-push-action is the first one's cache, so it only pushes.
-      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
           load: true
@@ -171,7 +201,7 @@ jobs:
           docker rm audit >/dev/null
           scripts/audit-bin.py "$RUNNER_TEMP/ferrofin-server"
       # By digest, with no tag: a tag would publish this platform before the other passed.
-      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         id: push
         with:
           context: .
@@ -263,13 +293,13 @@ jobs:
     env:
       HAVE_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' }}
     steps:
-      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         if: env.HAVE_DOCKERHUB == 'true'
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -341,7 +371,7 @@ jobs:
         with:
           toolchain: 1.100.1 # = rust-toolchain.toml
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: ${{ matrix.target }}
           lookup-only: true # release builds never write the cache (poisoning surface)
@@ -521,9 +551,80 @@ jobs:
           esac
           rm -r "dist/$name"
           ls -l dist
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ferrofin-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  # ── the x86_64 tarball's binary, the image's web client and ffmpeg as an AppImage (scripts/appimage.sh) ──
+  # An extra format, in a job of its own: when it fails, the Release still goes out with everything
+  # else, and its notes start by saying there is no AppImage (github-release). Waiting for the image
+  # costs the Release nothing: without one there is no Release either.
+  appimage:
+    if: github.event_name == 'push' && startsWith(github.ref_name, 'v')
+    needs: [binaries, docker-image-arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ferrofin-x86_64-unknown-linux-gnu
+          path: tarball
+      - name: pack the tarball's binary, the image's web client and ffmpeg
+        # The Release waits for this job, so a download that hangs must not hold it for GitHub's
+        # 6-hour default (the packing itself takes seconds). On the step, not the job: a step that
+        # times out fails the job, while GitHub cancels a job that does.
+        timeout-minutes: 15
+        env:
+          DIGEST: ${{ needs.docker-image-arch.outputs.amd64 }}
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squashfs-tools
+          # The package is public, so pulling it needs no login.
+          docker create --name web "ghcr.io/$GITHUB_REPOSITORY@$DIGEST" > /dev/null
+          docker cp web:/usr/share/ferrofin/web web
+          docker rm web > /dev/null
+          name="ferrofin-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu"
+          (cd tarball && sha256sum -c "$name.tar.gz.sha256" && tar xzf "$name.tar.gz")
+          mkdir target
+          cp "tarball/$name/THIRD-PARTY-NOTICES.txt" target/
+          scripts/appimage.sh "tarball/$name/ferrofin-server" web dist
+          # What a user unpacks is the binary the tarball ships and the web client the image serves.
+          mkdir unpacked
+          (cd unpacked && "../dist/ferrofin-$GITHUB_REF_NAME-x86_64.AppImage" --appimage-extract > /dev/null)
+          cmp "tarball/$name/ferrofin-server" unpacked/squashfs-root/usr/bin/ferrofin-server
+          diff -r web unpacked/squashfs-root/usr/share/ferrofin/web
+          ls -l dist
+      - name: start the AppImage where neither ffmpeg nor a web client is installed
+        timeout-minutes: 5
+        run: |
+          set -eu
+          # Its glibc, 2.35, is close to the oldest the server starts on (2.34). The image has no CA
+          # certificates, which every desktop has and the server needs to start.
+          certs=/etc/ssl/certs/ca-certificates.crt
+          docker run -d --name smoke -p 8096:8096 -v "$PWD/dist:/dist:ro" -v "$certs:$certs:ro" \
+            -e APPIMAGE_EXTRACT_AND_RUN=1 ubuntu:22.04 "/dist/ferrofin-$GITHUB_REF_NAME-x86_64.AppImage"
+          # Ready, not live: until startup is done everything but the probes is 503.
+          for _ in $(seq 1 30); do
+            if curl -fsS -o /dev/null http://127.0.0.1:8096/health/ready 2>/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8096/health/ready > /dev/null || { echo "never became ready"; docker logs smoke; exit 1; }
+          curl -fsS -o /dev/null http://127.0.0.1:8096/web/ || { echo "/web not served"; docker logs smoke; exit 1; }
+          docker logs smoke > smoke.log 2>&1
+          grep -Eq 'libfdk_aac[=":]+true' smoke.log || { echo "server did not probe the ffmpeg it carries"; cat smoke.log; exit 1; }
+          docker exec smoke sh -c '/tmp/appimage_extracted_*/usr/lib/jellyfin-ffmpeg/ffmpeg -v error \
+            -f lavfi -i testsrc2=d=1 -f lavfi -i sine=d=1 -c:v libx264 -c:a libfdk_aac -f null -'
+          docker rm -f smoke
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ferrofin-appimage
           path: dist/*
           if-no-files-found: error
 
@@ -533,8 +634,10 @@ jobs:
   # is published with a known vulnerability deny.toml has not accepted. A job of its own,
   # so the tool it installs never runs beside github-release's contents: write.
   audit-binaries:
-    if: github.event_name == 'push' && startsWith(github.ref_name, 'v')
-    needs: binaries
+    if: >-
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref_name, 'v') &&
+      needs.binaries.result == 'success'
+    needs: [binaries, appimage] # appimage may fail: the rest is audited and released without it
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -542,7 +645,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: ferrofin-*
           path: dist
@@ -559,6 +662,9 @@ jobs:
               *.tar.gz) tar xzf "$f" -C unpacked ;;
               *.zip) unzip -q "$f" -d unpacked ;;
               *.deb) dpkg-deb -x "$f" "unpacked/$(basename "$f" .deb)" ;;
+              # Artifacts lose the exec bit; the AppImage unpacks itself, no FUSE needed.
+              *.AppImage) chmod +x "$f"; mkdir "unpacked/${f##*/}"
+                          (cd "unpacked/${f##*/}" && "$OLDPWD/$f" --appimage-extract > /dev/null) ;;
             esac
           done
           find unpacked -type f \( -name ferrofin-server -o -name ferrofin-server.exe \) -print0 \
@@ -572,7 +678,7 @@ jobs:
       !contains(github.ref_name, '-rc.') &&
       needs.docker-image.result == 'success' && needs.binaries.result == 'success' &&
       needs.audit-binaries.result == 'success'
-    needs: [docker-image, binaries, audit-binaries]
+    needs: [docker-image, binaries, appimage, audit-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write # creates the Release
@@ -581,13 +687,13 @@ jobs:
         with:
           fetch-depth: 0 # git-cliff needs full history + tags
           persist-credentials: false
-      - uses: orhun/git-cliff-action@3d96a18cc4ec17e9dc69ddcc424ccafaf1f78ce2 # v4
+      - uses: orhun/git-cliff-action@3d96a18cc4ec17e9dc69ddcc424ccafaf1f78ce2 # v4.9.0
         with:
           config: cliff.toml
           args: --current --strip header
         env:
           OUTPUT: release_notes.md
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: ferrofin-*
           path: dist
@@ -595,7 +701,15 @@ jobs:
       - name: create the GitHub Release as a draft
         env:
           GH_TOKEN: ${{ github.token }}
+          APPIMAGE: ${{ needs.appimage.result }}
         run: |
+          set -eu
+          if [ "$APPIMAGE" != success ]; then
+            echo "::warning::the appimage job did not succeed: this release has no AppImage"
+            printf '%s\n\n' "**This release has no AppImage:** packing or checking it failed. The x86_64 tarball holds the same binary." \
+              | cat - release_notes.md > notes.tmp
+            mv notes.tmp release_notes.md
+          fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
             --title "Ferrofin $GITHUB_REF_NAME" --notes-file release_notes.md dist/*
 

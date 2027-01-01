@@ -32,6 +32,7 @@ pub mod local_images;
 pub mod local_xml;
 #[cfg(test)]
 mod log_capture;
+pub mod long_text;
 pub mod lrclib;
 pub mod mediainfo;
 pub mod metadata_merge;
@@ -61,7 +62,7 @@ pub mod xbmc;
 
 pub use books::{BookMetadata, read_book_cover, read_book_metadata};
 pub use error::ProvidersError;
-pub use external_ids::{ExternalIdItem, external_id_infos, external_urls};
+pub use external_ids::{ExternalIdItem, add_plugin_links, external_id_infos, external_urls};
 pub use local_xml::{
     LocalContainerXml, LocalLinkedChild, parse_container_xml, playlist_media_type,
     save_collection_xml, save_playlist_xml,
@@ -77,7 +78,7 @@ pub use audiodb::{AudioDbAlbum, AudioDbArtist, AudioDbClient};
 pub use fanart::FanartClient;
 pub use image_download::{
     ArtworkDownload, ArtworkDownloadFailure, DEFAULT_IMAGE_NEGATIVE_CACHE_TTL_SECS,
-    IMAGE_NEGATIVE_CACHE_TTL_SECS, download_artwork, sniff_image_ext,
+    IMAGE_NEGATIVE_CACHE_TTL_SECS, download_artwork, download_plugin_artwork, sniff_image_ext,
 };
 pub use listenbrainz::{ListenBrainzClient, ListenBrainzConfig, SimilarityAlgorithm};
 pub use musicbrainz::{

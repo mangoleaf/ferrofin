@@ -77,12 +77,21 @@ pub(super) fn stored_with(entity: &BaseItemEntity, file: &str) -> bool {
         .is_some_and(|dir| folder.contains(&dir.to_string_lossy().to_lowercase()))
 }
 
+/// Whose artwork [`acquire_images`] downloads.
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+    /// A built-in provider's.
+    BuiltIn(&'a TmdbClient),
+    /// A plugin's, downloaded as the plugin may reach it.
+    Plugin(&'a dyn ferrofin_traits::providers::DynamicMetadataProvider),
+}
+
 /// Download one provider's candidates; callers pass the images already kept
 /// or acquired so later providers fill only the remaining capacity. An image
 /// uploaded meanwhile (`uploads`) stands in for the one that would take its
 /// slot.
 pub(super) async fn acquire_images(
-    tmdb: &TmdbClient,
+    source: Source<'_>,
     directory: &Path,
     candidates: Vec<RemoteImage>,
     policy: ImageAcquisitionPolicy<'_>,
@@ -115,7 +124,13 @@ pub(super) async fn acquire_images(
         {
             continue;
         }
-        let download = match tmdb.download_artwork(&candidate.url).await {
+        let download = match source {
+            Source::BuiltIn(tmdb) => tmdb.download_artwork(&candidate.url).await,
+            Source::Plugin(plugin) => {
+                ferrofin_providers::download_plugin_artwork(plugin, &candidate.url).await
+            }
+        };
+        let download = match download {
             Ok(download) => download,
             Err(ArtworkDownloadFailure::Skip) => continue,
             Err(ArtworkDownloadFailure::Stop) => {
@@ -145,7 +160,8 @@ pub(super) async fn acquire_images(
                 continue;
             }
         };
-        match write_acquired_image(directory, policy.kind(), kind, &download) {
+        match super::off_runtime(|| write_acquired_image(directory, policy.kind(), kind, &download))
+        {
             Ok(image) => images.push(image),
             Err(err) => {
                 tracing::warn!(%err, directory = %directory.display(), "failed to write acquired artwork");
@@ -362,7 +378,7 @@ mod tests {
         let mut tagged = candidate(&base, "/tagged", ImageType::Backdrop, Some(1920));
         tagged.language = Some("en".to_owned());
         let images = acquire_images(
-            &TmdbClient::new(),
+            Source::BuiltIn(&TmdbClient::new()),
             tmp.path(),
             vec![
                 tagged,
@@ -390,7 +406,7 @@ mod tests {
             image("/unknown-width")
         );
         let more = acquire_images(
-            &TmdbClient::new(),
+            Source::BuiltIn(&TmdbClient::new()),
             tmp.path(),
             vec![candidate(&base, "/full", ImageType::Backdrop, None)],
             ImageAcquisitionPolicy::new(Some(&library), "Movie"),
@@ -409,7 +425,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let library = options(3, 0);
         let images = acquire_images(
-            &TmdbClient::new(),
+            Source::BuiltIn(&TmdbClient::new()),
             tmp.path(),
             vec![
                 candidate(&base, "/small-primary", ImageType::Primary, Some(599)),
@@ -445,7 +461,7 @@ mod tests {
         let policy = ImageAcquisitionPolicy::new(None, "Person");
         let tmdb = TmdbClient::new();
         let images = acquire_images(
-            &tmdb,
+            Source::BuiltIn(&tmdb),
             tmp.path(),
             vec![
                 candidate(&base, "/forbidden", ImageType::Primary, None),
@@ -468,7 +484,7 @@ mod tests {
                 .any(|path| path == "/should-not-run")
         );
         let next = acquire_images(
-            &tmdb,
+            Source::BuiltIn(&tmdb),
             tmp.path(),
             vec![candidate(&base, "/fallback", ImageType::Primary, None)],
             policy,
@@ -492,7 +508,7 @@ mod tests {
         let policy = ImageAcquisitionPolicy::new(Some(&library), "Movie");
         let tmdb = TmdbClient::new();
         let failed = acquire_images(
-            &tmdb,
+            Source::BuiltIn(&tmdb),
             &dir,
             vec![candidate(&base, "/missing", ImageType::Backdrop, None)],
             policy,
@@ -508,7 +524,7 @@ mod tests {
         let mut current = vec![stored(&local, ImageType::Backdrop)];
         current.extend(
             acquire_images(
-                &tmdb,
+                Source::BuiltIn(&tmdb),
                 &dir,
                 vec![
                     candidate(&base, "/new", ImageType::Backdrop, None),

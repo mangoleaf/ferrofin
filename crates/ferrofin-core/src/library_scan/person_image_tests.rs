@@ -67,9 +67,7 @@ impl Fixture {
     async fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         // A file database: an in-memory one reads through its writer too.
-        let url = format!("sqlite://{}", tmp.path().join("people.db").display());
-        let db = Database::connect(&url).await.expect("connect");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::file_db(&tmp.path().join("people.db")).await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items = FerrofinItemRepository::new(db.clone(), Arc::new(ItemTypeLookup::new()));
 
@@ -126,6 +124,7 @@ impl Fixture {
             // reach the network.
             needs_details: false,
             image_url: Some("https://image.tmdb.invalid/ada.jpg".into()),
+            image_from_plugin: false,
             provider_id: None,
         }
     }
@@ -176,11 +175,7 @@ async fn a_person_with_a_primary_takes_no_writer_and_is_left_as_it_is() {
 
     // The next item crediting the same person: it must finish while another
     // writer holds the database.
-    let held =
-        f.db.writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .expect("hold the writer");
+    let held = f.db.writer().begin_write().await.expect("hold the writer");
     tokio::time::timeout(NO_WAIT, f.enrich())
         .await
         .expect("a person with a Primary waited for the writer");
@@ -282,4 +277,87 @@ async fn a_missing_primary_is_added_beside_the_other_images() {
             64
         )]
     );
+}
+
+/// The photo of a person a plugin credits comes from the address it named or
+/// not at all: a redirect could lead past the hosts the plugin declared. Any
+/// other provider's is followed, as upstream's `HttpClient` does.
+#[rstest::rstest]
+#[case::a_plugins(true, &["/a.jpg"])]
+#[case::any_others(false, &["/a.jpg", "/b.jpg"])]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_photo_a_plugin_names_is_not_redirected(
+    #[case] from_plugin: bool,
+    #[case] asked: &[&str],
+) {
+    use ferrofin_traits::persistence::PeopleRepository as _;
+    use ferrofin_traits::providers::{DynamicMetadataResult, DynamicPerson};
+    use std::io::{Read as _, Write as _};
+
+    let f = Fixture::new().await;
+    ferrofin_providers::destination::test_support::allow_loopback_images();
+    let photo = std::fs::read(f.art_dir.join("folder.jpg")).expect("a photo");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let named = format!("http://{}/a.jpg", listener.local_addr().expect("addr"));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+            let head = match path.as_str() {
+                "/a.jpg" => "302 Found\r\nLocation: /b.jpg\r\nContent-Length: 0".to_owned(),
+                _ => format!(
+                    "200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}",
+                    photo.len()
+                ),
+            };
+            let body: &[u8] = if path == "/a.jpg" { &[] } else { &photo };
+            seen.lock().expect("requests").push(path);
+            let _ = write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(body);
+        }
+    });
+
+    let movie = BaseItemEntity {
+        id: ferrofin_db::store::guid_to_db(Uuid::new_v4()),
+        type_: stored_type_name(BaseItemKind::Movie)
+            .expect("movie type")
+            .to_owned(),
+        ..Default::default()
+    };
+    f.persistence
+        .save_items(std::slice::from_ref(&movie))
+        .await
+        .expect("seed movie");
+    let answer = ferrofin_providers::remote_fold::dynamic_answer(
+        &movie,
+        DynamicMetadataResult {
+            people: vec![DynamicPerson {
+                name: "Grace Hopper".to_owned(),
+                kind: "Actor".to_owned(),
+                image_url: Some(named),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let mut credits = answer.people.expect("credits");
+    assert!(credits[0].image_from_plugin);
+    credits[0].image_from_plugin = from_plugin;
+    let movie_id = Uuid::parse_str(&movie.id).expect("id");
+    let written = f
+        .people
+        .update_people(movie_id, &credits)
+        .await
+        .expect("credit");
+    let person = written[0].id;
+
+    f.scanner.enrich_people(&f.people, written).await;
+
+    assert_eq!(*requests.lock().expect("requests"), asked);
+    let images = f.items.get_image_infos(person).await.expect("images");
+    assert_eq!(images.len(), asked.len() - 1, "{images:?}");
 }

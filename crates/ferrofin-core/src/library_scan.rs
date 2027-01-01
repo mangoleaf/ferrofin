@@ -50,6 +50,7 @@ use ferrofin_providers::local_images::{
     file_date_modified, first_of_each_singular_type, local_image_infos, merge_local_images,
     nfo_image_file,
 };
+use ferrofin_providers::long_text;
 #[cfg(test)]
 use ferrofin_providers::metadata_merge::audio_sort_name;
 use ferrofin_providers::metadata_merge::{
@@ -688,11 +689,14 @@ fn lookup_series_tvdb_id(
 ///
 /// Idempotent per file: an image already on disk is referenced without a
 /// re-download. A failed download or write is skipped (best-effort): `None`.
+/// The download follows no redirect for an address a plugin named
+/// (`from_plugin`).
 async fn download_image(
     tmdb: &TmdbClient,
     (item_dir, stem): (&Path, &str),
     item_id: &str,
     image: RemoteImage,
+    from_plugin: bool,
 ) -> Option<ItemImageInfo> {
     // Reuse any on-disk file of this stem regardless of extension — it is
     // either this download from an earlier scan or a user upload (which
@@ -700,7 +704,11 @@ async fn download_image(
     let dest = if let Some(existing) = existing_art_file(item_dir, stem) {
         existing
     } else {
-        let (bytes, content_type) = tmdb.download(&image.url).await?;
+        let (bytes, content_type) = if from_plugin {
+            tmdb.download_unredirected(&image.url).await?
+        } else {
+            tmdb.download(&image.url).await?
+        };
         let dest = item_dir.join(format!("{stem}{}", art_extension(&content_type)));
         if let Err(err) =
             off_runtime(|| ferrofin_util::file_helper::atomic_write_media(&dest, &bytes))
@@ -917,15 +925,15 @@ fn fetcher_policies<'a>(
         .collect()
 }
 
-/// The generation of the scanner's stored library layout, recorded per
-/// library at the end of each completed full scan of it
-/// ([`ItemPersistenceService::record_library_scanned`]). A delete removes an
-/// item's files only in a library whose recorded generation is this one: rows
-/// an older build left (1.3.x stored, for example, a music library's own
-/// folder as an album) are not trusted to name what a delete may remove
-/// until this scanner has gone over them. Bump it whenever the scan's stored
-/// shapes change in a way that would make an older row's path unsafe to
-/// delete by.
+/// The generation of the scanner's stored library layout, recorded per library
+/// at the end of each completed full scan of it that skipped no row stored
+/// before ([`ItemPersistenceService::record_library_scanned`]), and never
+/// taken back. A delete removes an item's files only in a library whose
+/// recorded generation is this one: rows an older build left (1.3.x stored,
+/// for example, a music library's own folder as an album) are not trusted to
+/// name what a delete may remove until this scanner has gone over them. Bump
+/// it whenever the scan's stored shapes change in a way that would make an
+/// older row's path unsafe to delete by.
 pub(crate) const LIBRARY_LAYOUT_GENERATION: &str = "1";
 
 /// The `MediaStreamInfos.StreamType` discriminant for an embedded image
@@ -934,14 +942,6 @@ const EMBEDDED_IMAGE_STREAM_TYPE: i32 = 3;
 
 /// The image file extensions the art-dir helpers recognize.
 const ART_FILE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
-
-/// Magic-byte sniff for the artwork formats plugins may return, returning the
-/// file extension to store the bytes under (one of [`ART_FILE_EXTENSIONS`]),
-/// or `None` for anything that is not a recognized image — enough to keep an
-/// arbitrary blob from persisting as a permanent zero-dimension image.
-fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
-    ferrofin_providers::sniff_image_ext(bytes)
-}
 
 /// Finds an existing art file `stem.<ext>` in `dir` for any recognized image
 /// extension, preferring the canonical `.jpg` first.
@@ -2121,6 +2121,44 @@ pub(crate) fn refresh_covers(
     RefreshReach::of(options).covers(RefreshReach::of(other))
 }
 
+/// The options doing what a scan with `scan` does over a folder beyond a
+/// refresh that reached `did` there, and nothing the refresh already did: each
+/// mode only as far as the scan outranks the refresh, each `ReplaceAll` only
+/// where the scan sets it and the refresh did not. So a "Replace all images"
+/// scan that handed a folder to an Identify which kept the images makes up the
+/// images alone, never the metadata the Identify chose
+/// (gl-2294, [`LibraryScanner::finish_handed_folder`]).
+///
+/// Regenerating the trickplay tiles is **not** made up here: it needs a
+/// `FullRefresh` metadata pass (`trickplay::replace`) whose provider side
+/// effects could undo the refresh (a music album's `SetProviderIdFromSongs`),
+/// so a folder the scan still owes trickplay is left to the walk instead
+/// ([`serve_walk`](LibraryScanner::serve_walk)); `regenerate_trickplay` is
+/// always off here.
+fn refresh_shortfall(scan: &MetadataRefreshOptions, did: RefreshReach) -> MetadataRefreshOptions {
+    let scan_reach = RefreshReach::of(scan);
+    let keep_metadata =
+        scan_reach.metadata > did.metadata || (scan.replace_all_metadata && !did.replace_metadata);
+    let keep_images =
+        scan_reach.images > did.images || (scan.replace_all_images && !did.replace_images);
+    MetadataRefreshOptions {
+        metadata_refresh_mode: if keep_metadata {
+            scan.metadata_refresh_mode
+        } else {
+            MetadataRefreshMode::None
+        },
+        image_refresh_mode: if keep_images {
+            scan.image_refresh_mode
+        } else {
+            MetadataRefreshMode::None
+        },
+        replace_all_metadata: keep_metadata && scan.replace_all_metadata,
+        replace_all_images: keep_images && scan.replace_all_images,
+        regenerate_trickplay: false,
+        ..scan.clone()
+    }
+}
+
 /// Locks the late playlists, which stay usable after a refresh panicked.
 fn lock_late(late: &LatePlaylists) -> std::sync::MutexGuard<'_, Option<Vec<LaneRefresh>>> {
     late.lock()
@@ -2155,9 +2193,10 @@ fn note_served(served: &mut Served, touched: &[(Uuid, RefreshReach)]) {
 /// The items a scan pass skipped because reading or writing one of them
 /// failed — so one unreadable row never stops the pass for every item after
 /// it — those it refreshed treating every field as locked because their
-/// field locks could not be read, and those it scored without their parent
-/// chain. Reported once per pass ([`report`](Self::report)): the per-item
-/// detail is `debug!`, as its volume scales with the library.
+/// field locks could not be read, those it scored without their parent
+/// chain, and those it saved without a text that is too long for the database.
+/// Reported once per pass ([`report`](Self::report)): the per-item detail is
+/// `debug!`, as its volume scales with the library.
 #[derive(Debug, Default)]
 struct SkippedItems {
     /// How many items were skipped.
@@ -2170,6 +2209,11 @@ struct SkippedItems {
     stamps_kept: usize,
     /// The first item of any of these, and why.
     first: Option<(Uuid, String)>,
+    /// How many items go without a text that is too long for the database
+    /// ([`long_text`]).
+    shortened: usize,
+    /// The first of those: its id, its path and the fields.
+    first_shortened: Option<(Uuid, String, String)>,
 }
 
 impl SkippedItems {
@@ -2206,11 +2250,33 @@ impl SkippedItems {
         self.first.get_or_insert_with(|| (id, err.to_string()));
     }
 
+    /// Records that the texts of `fields`, if any, were left out of the item `id` at `path`.
+    fn note_shortened(&mut self, id: Uuid, path: Option<&str>, fields: &[&str]) {
+        if fields.is_empty() {
+            return;
+        }
+        let (path, fields) = (path.unwrap_or_default(), fields.join(", "));
+        tracing::debug!(item_id = %id, path, fields, "texts too long for the database left out");
+        self.shortened += 1;
+        self.first_shortened
+            .get_or_insert_with(|| (id, path.to_owned(), fields));
+    }
+
     /// One warning naming how many items `pass` skipped, refreshed without
     /// their field locks, scored without their parent chain or left stamped,
     /// and the first, when there were any; the skipped ones are retried by
-    /// the next validation.
+    /// the next validation. One more for the items it shortened.
     fn report(&self, pass: &'static str) {
+        if let Some((id, path, fields)) = &self.first_shortened {
+            tracing::warn!(
+                pass,
+                items = self.shortened,
+                item_id = %id,
+                path,
+                fields,
+                "texts too long for PostgreSQL were left out of these items; the first is named"
+            );
+        }
         if let Some((id, err)) = &self.first {
             tracing::warn!(
                 pass,
@@ -3111,6 +3177,9 @@ struct ItemPass<'a> {
     /// writes the stamp once its members are written, not the draw. The
     /// collage is drawn from them, and tried again by every scan until it is.
     reads_playlist: bool,
+    /// It is a playlist whose `playlist.xml` is older than the database: the
+    /// file is written whether or not the refresh saves the playlist.
+    xml_stale: bool,
     /// The edits recorded before its stored row was read
     /// ([`StoredRows::edit_mark`]).
     edit_mark: u64,
@@ -4352,6 +4421,13 @@ const ARTIST_RUNTIME_CHILDREN: &[BaseItemKind] = &[
     BaseItemKind::MusicVideo,
 ];
 
+/// How many items new to a library a scan stores before it has PostgreSQL gather
+/// statistics ([`ItemPersistenceService::gather_statistics`]), unless the composition
+/// root sets another number ([`LibraryScanner::with_statistics_after_items`]). In a
+/// first scan of 3,000 films and 8,000 songs, 100 to 2,000 kept the lists of artists,
+/// genres and studios below 0.2 s.
+pub const DEFAULT_STATISTICS_AFTER_ITEMS: u32 = 500;
+
 /// Default scan-progress cadence: emit an `info!` every this-many items so
 /// info-level volume stays O(items/N), not O(items). Overridable via the
 /// `FERROFIN_SCAN_PROGRESS_EVERY` bootstrap knob.
@@ -4721,9 +4797,9 @@ pub struct LibraryScanner {
     /// pass.
     item_repository: Option<Arc<dyn ItemRepository>>,
     /// The `Genre`/`MusicGenre`/`Studio`/`MusicArtist` by-name provisioner. The
-    /// scan uses it only to backfill the metadata `Path` of the by-name rows it
-    /// materialized itself — Jellyfin's carry one and the DTO emits it
-    /// unconditionally. Absent → those rows keep a `NULL` `Path`.
+    /// scan uses it only to backfill the metadata `Path` of the by-name rows an
+    /// older version wrote without one, and of a database whose ids are not
+    /// Jellyfin's. Absent → those rows keep a `NULL` `Path`.
     by_name: Option<crate::by_name_store::ByNameStore>,
     /// The files being recorded ([`with_recording_paths`](Self::with_recording_paths)).
     recording_paths: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
@@ -4768,6 +4844,11 @@ pub struct LibraryScanner {
     /// disables progress logging. Keeps info-level volume at O(items/N) per
     /// RULES_LOGGING; per-item detail stays at `debug`.
     progress_every: usize,
+    /// How many items new to a library a scan stores before it has PostgreSQL gather
+    /// statistics (bootstrap knob `FERROFIN_DB_STATISTICS_AFTER_ITEMS`; default
+    /// [`DEFAULT_STATISTICS_AFTER_ITEMS`]). A library that gets fewer in a scan has
+    /// none gathered.
+    statistics_after_items: usize,
     /// The most entries a comic archive may hold for a book's probe to count
     /// its pages (`book_archive_max_entries`; default
     /// [`ferrofin_providers::books::DEFAULT_ARCHIVE_MAX_ENTRIES`]).
@@ -5003,6 +5084,24 @@ impl LibraryScanner {
         }
     }
 
+    /// [`ProviderManager::container_file_stale`] for the playlist `row`. A
+    /// failed look is logged and the file read: the merge of its members and
+    /// shares looks again.
+    ///
+    /// [`ProviderManager::container_file_stale`]: ferrofin_traits::providers::ProviderManager::container_file_stale
+    async fn playlist_xml_stale(&self, row: &BaseItemEntity) -> bool {
+        let Some(providers) = &self.metadata_savers else {
+            return false;
+        };
+        providers
+            .container_file_stale(row)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(item_id = %row.id, %err, "could not tell whether the playlist's local XML metadata is out of date");
+                false
+            })
+    }
+
     async fn save_metadata_sidecars(
         &self,
         id: Uuid,
@@ -5059,6 +5158,7 @@ impl LibraryScanner {
             rating_resolver: None,
             default_metadata_language: "en".to_owned(),
             progress_every: DEFAULT_SCAN_PROGRESS_EVERY,
+            statistics_after_items: DEFAULT_STATISTICS_AFTER_ITEMS as usize,
             book_archive_max_entries: ferrofin_providers::books::DEFAULT_ARCHIVE_MAX_ENTRIES,
             events: None,
             change_notifier: None,
@@ -5412,6 +5512,15 @@ impl LibraryScanner {
     #[must_use]
     pub fn with_progress_every(mut self, every: usize) -> Self {
         self.progress_every = every;
+        self
+    }
+
+    /// Sets how many items new to a library a scan stores before it has PostgreSQL
+    /// gather statistics. Wired from the `FERROFIN_DB_STATISTICS_AFTER_ITEMS`
+    /// bootstrap knob.
+    #[must_use]
+    pub fn with_statistics_after_items(mut self, items: usize) -> Self {
+        self.statistics_after_items = items;
         self
     }
 
@@ -5939,10 +6048,14 @@ impl LibraryScanner {
     /// Runs the refreshes waiting in `run.lane` between two items of a walk
     /// over `planned`, or at its end; returns what they touched, as
     /// [`serve_lane_reach`](Self::serve_lane_reach) does. A folder's refresh
-    /// that goes at least as far as this scan takes the folder over from it
-    /// ([`hand_over`](Self::hand_over)); one that did not
-    /// finish leaves its folder unscanned, so the walk counts what it left as
-    /// skipped and the next scan goes over it.
+    /// takes the folder over from the walk ([`hand_over`](Self::hand_over)),
+    /// since it has listed the folder again and the walk's plan there is now
+    /// stale; one that fell short on reach has the scan make up the difference
+    /// over that fresh listing ([`finish_handed_folder`](Self::finish_handed_folder)).
+    /// A folder the scan still owes trickplay the refresh did not do is left to
+    /// the walk instead (`owes_trickplay`). A refresh that did not finish
+    /// leaves its folder unscanned, so the walk counts what it left as skipped
+    /// and the next scan goes over it.
     async fn serve_walk(
         &self,
         run: ScanRun<'_>,
@@ -5959,15 +6072,47 @@ impl LibraryScanner {
                 identify: false,
                 ..reach
             };
-            let handed = whole.covers(RefreshReach::of(run.options))
-                && (refresh.options.regenerate_trickplay || !run.options.regenerate_trickplay)
-                && self.hand_over(planned, &refresh.target, &mut end).await;
+            let reach_covers = whole.covers(RefreshReach::of(run.options));
+            // Whether the scan still owes the folder a trickplay regeneration
+            // the refresh did not do — the one shortfall the make-up cannot
+            // supply safely (`refresh_shortfall`). Such a folder is left to the
+            // walk, which regenerates the tiles as it did before gl-2294. The
+            // effective `trickplay::replace` predicate (not the raw flag) is
+            // what each side would actually regenerate, so a folder the scan
+            // cannot regenerate anyway is never withheld from the fix.
+            // TODO(gl-2294): the reach-short-and-owes-trickplay folder still
+            // takes the walk's stale plan. Un-defer path: let the make-up
+            // regenerate the tiles too, which needs a FullRefresh metadata pass
+            // whose provider side effects (a music album's
+            // SetProviderIdFromSongs overwriting an Identify's ids) must first
+            // be made safe — then drop this branch and hand the folder over
+            // unconditionally.
+            let owes_trickplay =
+                trickplay::replace(run.options) && !trickplay::replace(&refresh.options);
+            // The refresh lists the folder again, so from here the walk's plan
+            // there is out of date whatever the refresh's reach: hand the
+            // folder over so the walk never stores a file the refresh found
+            // gone (gl-2294), unless the scan still owes it trickplay (above).
+            // A refresh that did everything this scan does there is the whole
+            // of it; one that fell short on reach has the scan make up the
+            // difference ([`finish_handed_folder`]) once it has run, over the
+            // fresh listing the refresh left.
+            let target = refresh.target.clone();
+            let handed = !owes_trickplay && self.hand_over(planned, &target, &mut end).await;
             let (ids, undone) = Box::pin(self.serve_refresh(refresh, run)).await;
             touched.extend(ids);
             if handed {
                 *end.skipped += undone;
                 end.handed.unfinished |= undone > 0;
                 touched.extend(end.handed.ids.iter().map(|&id| (id, reach)));
+                if !reach_covers {
+                    let made_up = refresh_shortfall(run.options, whole);
+                    let (made_up_ids, made_up_undone) =
+                        Box::pin(self.finish_handed_folder(&target, &made_up, run)).await;
+                    touched.extend(made_up_ids);
+                    *end.skipped += made_up_undone;
+                    end.handed.unfinished |= made_up_undone > 0;
+                }
             }
         }
         touched
@@ -6015,6 +6160,55 @@ impl LibraryScanner {
             "the running scan leaves the folder to its refresh"
         );
         true
+    }
+
+    /// Makes up the work a scan does on a folder beyond a refresh it handed the
+    /// folder to ([`serve_walk`](Self::serve_walk)): a path-scoped scan of
+    /// `target` with `options`, the scan's [`refresh_shortfall`] over the
+    /// refresh, run once the refresh has left its fresh listing. Like a folder
+    /// refresh it serves no lane of its own, reports no progress, refreshes no
+    /// ancestor (`None`/`None`), and runs only the `Touched` closing passes —
+    /// the outer scan runs the library-wide ones at its end. It lists the
+    /// folder again itself, so it stores no file the refresh found gone.
+    /// Returns the ids it refreshed, each with how far, for the walk's
+    /// [`served`](ScanWork::served) record, and how many items it left undone
+    /// (at least one when it was cancelled or failed), to count as the served
+    /// refresh's own `undone` does.
+    async fn finish_handed_folder(
+        &self,
+        target: &ScanTarget,
+        options: &MetadataRefreshOptions,
+        run: ScanRun<'_>,
+    ) -> (Vec<(Uuid, RefreshReach)>, usize) {
+        let planned = TouchedIds::default();
+        let no_ancestors = MetadataRefreshOptions {
+            metadata_refresh_mode: MetadataRefreshMode::None,
+            image_refresh_mode: MetadataRefreshMode::None,
+            ..MetadataRefreshOptions::default()
+        };
+        let made_up = ScanRun {
+            touched: Some(&planned),
+            late: run.late,
+            edits: run.edits,
+            ..ScanRun::new(options, &no_ancestors, run.cancel).with_passes(ScanPasses::Touched)
+        };
+        let undone = match Box::pin(self.scan_target(target, made_up)).await {
+            Ok(outcome) if !outcome.stopped => outcome.skipped,
+            Ok(_) => 1,
+            Err(err) => {
+                tracing::warn!(%err, scope = ?target, "could not finish a handed-over folder");
+                1
+            }
+        };
+        // It may have written images under its paths; the walk lists again
+        // what it reads next (as [`serve_refresh`](Self::serve_refresh) does).
+        if let Some(dirs) = run.dirs {
+            dirs.clear();
+        }
+        let touched = planned
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (touched, undone)
     }
 
     /// Runs the playlist refreshes left to `run` ([`ScanRun::late`]), whose
@@ -6246,18 +6440,22 @@ impl LibraryScanner {
                 ..ScanOutcome::default()
             });
         };
-        let mut result = self.run_scan(&folders, &all_folders, plan, None, run).await;
+        let mut not_rewritten = std::collections::HashSet::new();
+        let mut result = self
+            .run_scan(&folders, &all_folders, plan, None, run, &mut not_rewritten)
+            .await;
         if let Ok(outcome) = &mut result {
             outcome.removed += orphaned.iter().map(|(_, ids)| ids.len()).sum::<usize>();
             // Each library this scan went over to its end now holds rows this
-            // scanner wrote: a delete may remove files there. A skipped item's
-            // row is one it did not write, so no library counts as gone over
-            // until a scan skips nothing.
+            // scanner wrote: a delete may remove files there. A stored row it
+            // skipped is one it did not write, so that row's library does not
+            // count as gone over. An item with no row holds nothing back: one
+            // the database never takes would do so forever.
             if !outcome.stopped && !run.cancel.is_cancelled() {
                 let libraries = folders
                     .iter()
                     .filter_map(collection_folder_id)
-                    .filter(|_| outcome.skipped == 0);
+                    .filter(|library| !not_rewritten.contains(library));
                 for library in libraries {
                     if let Err(err) = self
                         .persistence
@@ -6801,8 +6999,10 @@ impl LibraryScanner {
             refound_refresh,
             ..scope
         };
+        // It covers no library whole, so it records none.
+        let not_rewritten = &mut std::collections::HashSet::new();
         let result = self
-            .run_scan(&affected, &folders, plan, Some(scope), run)
+            .run_scan(&affected, &folders, plan, Some(scope), run, not_rewritten)
             .await;
         // Only a folder's validation (a pruning scope) refreshes the box sets
         // in it. An item's own refresh does not prune, and for a box set it is
@@ -7474,6 +7674,11 @@ impl LibraryScanner {
     /// folder still ends with that item's own failure, after the rest has
     /// run, so a caller awaiting it hears of it
     /// ([`PathScope::is_requested`]).
+    ///
+    /// `not_rewritten` takes the libraries of the skipped items that had a row
+    /// before; after a stopped or failed scan it is not whole. A playlist
+    /// skipped for its members alone holds none back: its own row is written,
+    /// and no library holds back a playlist's deletion.
     // The scan loop reads best as one straight line; serving the priority
     // lane between items and choosing the closing passes tipped it over the
     // line count.
@@ -7485,6 +7690,7 @@ impl LibraryScanner {
         plan: PlanOutput,
         scope: Option<PathScope<'_>>,
         run: ScanRun<'_>,
+        not_rewritten: &mut std::collections::HashSet<Uuid>,
     ) -> Result<ScanOutcome, ServiceError> {
         if run.cancel.is_cancelled() {
             return Ok(ScanOutcome {
@@ -7703,9 +7909,16 @@ impl LibraryScanner {
         // there, and upstream's refresh queue runs beside a validation, never
         // beside another refresh.
         let mut handed = HandedOver::default();
+        // The others that failed: an earlier scan stored their row, and this
+        // one did not write it.
+        let mut left_as_stored = std::collections::HashSet::new();
         let serves_folders = scope.is_none()
             && run.passes == ScanPasses::Library
             && *options == MetadataRefreshOptions::default();
+        // The items new to each library, and whether PostgreSQL still gathers
+        // statistics when there are enough: not after it failed to.
+        let mut new_items: HashMap<Uuid, usize> = HashMap::new();
+        let mut gathers = true;
         for (scanned, item) in planned.iter().enumerate() {
             report_items(&run, scanned, planned.len(), &mut reported);
             probes.pause_foreground();
@@ -7783,6 +7996,9 @@ impl LibraryScanner {
                 let err = ServiceError::backend("a parent of the item failed to save");
                 art_cache.skipped.note(item.id, &err);
                 outcome.skipped += 1;
+                if !matches!(stored_rows.get(item.id), Stored::New) {
+                    left_as_stored.insert(item.id);
+                }
                 if targeted(item) {
                     target_failure.get_or_insert(err);
                 }
@@ -7806,7 +8022,7 @@ impl LibraryScanner {
             if is_new && announce {
                 items_added.push(item);
             }
-            let plan = stored_rows.plan(scanned).unwrap_or_else(|| {
+            let mut plan = stored_rows.plan(scanned).unwrap_or_else(|| {
                 off_runtime(|| self.plan_item(&refresh, None, !is_new, item, &entity, None))
             });
             // A folder a path-scoped scan carries for context only — one
@@ -7882,6 +8098,10 @@ impl LibraryScanner {
                 && crate::dynamic_images::DynamicImageKind::for_entity(&entity).is_some_and(
                     |kind| kind != crate::dynamic_images::DynamicImageKind::MusicArtist,
                 );
+            // A `playlist.xml` the server still has to write is not read: it is
+            // written below (gl-2318).
+            let xml_stale = !is_new && is_playlist(item) && self.playlist_xml_stale(&entity).await;
+            plan.local_metadata &= !xml_stale;
             // `RefreshWithProviders` runs a playlist's local readers with the
             // rest of its refresh, skipped for a locked item.
             let reads_playlist = !locked && plan.local_metadata && is_playlist(item);
@@ -7916,6 +8136,7 @@ impl LibraryScanner {
                 music_pending,
                 draw_pending,
                 reads_playlist,
+                xml_stale,
                 edit_mark: stored_rows.edit_mark,
             };
             let mut state = ItemState {
@@ -7955,6 +8176,9 @@ impl LibraryScanner {
                 Err(err) => {
                     art_cache.skipped.note(item.id, &err);
                     outcome.skipped += 1;
+                    if !is_new {
+                        left_as_stored.insert(item.id);
+                    }
                     // A failed clear leaves a new item's row unknown, so it
                     // counts as unwritten: that store is failing anyway, and
                     // the next scan refreshes it either way.
@@ -8006,6 +8230,10 @@ impl LibraryScanner {
                     continue;
                 }
             };
+            if xml_stale && matches!(saved, ItemSaved::Unchanged) {
+                self.save_metadata_sidecars(item.id, ItemUpdateType::MetadataEdit)
+                    .await;
+            }
             if scope.is_some() && !matches!(saved, ItemSaved::Cancelled) {
                 let reason = if refresh.is_context(item, !is_new) {
                     "context"
@@ -8069,6 +8297,30 @@ impl LibraryScanner {
                         target_failure.get_or_insert(err);
                     }
                 }
+            } else if is_playlist(item)
+                && !reads_playlist
+                && !locked
+                && !run.cancel.is_cancelled()
+                // Below `Default` a refresh may leave a changed file unread.
+                && matches!(
+                    request.options.metadata_refresh_mode,
+                    MetadataRefreshMode::Default | MetadataRefreshMode::FullRefresh
+                )
+            {
+                let stored = stored.row();
+                match Box::pin(self.add_missing_entries(item, stored, key_folders, refresh.now))
+                    .await
+                {
+                    // Its members changed; a saved row is announced below.
+                    Ok(true) if announce && !matches!(saved, ItemSaved::Saved) => {
+                        items_updated.push(item);
+                    }
+                    Ok(_) => {}
+                    // Still missing, so the next scan looks them up again.
+                    Err(err) => {
+                        tracing::warn!(%err, item_id = %item.id, "could not add a playlist's missing entries");
+                    }
+                }
             }
             // The draw writes the stamp the walk left it: an album's music
             // pass hands on its own. An item edited since keeps the edit's.
@@ -8111,7 +8363,16 @@ impl LibraryScanner {
             }
             match saved {
                 ItemSaved::Unchanged | ItemSaved::Edited => outcome.unchanged += 1,
-                ItemSaved::Saved if is_new => outcome.created += 1,
+                ItemSaved::Saved if is_new => {
+                    outcome.created += 1;
+                    if let Some(&library) = item.ancestors.first() {
+                        let new = new_items.entry(library).or_default();
+                        *new += 1;
+                        if *new == self.statistics_after_items && gathers {
+                            gathers = self.gather_statistics().await;
+                        }
+                    }
+                }
                 ItemSaved::Saved => {
                     outcome.updated += 1;
                     if announce {
@@ -8232,6 +8493,17 @@ impl LibraryScanner {
         ))
         .await;
         work.served(&touched);
+        // What an unfinished refresh left is not known, so all of its folder,
+        // though it may be a new item alone. The next scan goes over it. After
+        // one served just now, a row of a file that is gone may be left.
+        if handed.unfinished {
+            left_as_stored.extend(&handed.ids);
+        }
+        // Every copy of an item that lies in two libraries, not only the one
+        // refreshed: either library may be removed, and the other one's record
+        // alone then lets its files be deleted.
+        let left = planned.iter().filter(|p| left_as_stored.contains(&p.id));
+        not_rewritten.extend(left.filter_map(|p| p.ancestors.first()));
         // What this scan did not go over itself it does not judge: the
         // refresh of the folder removed what is gone there.
         unlisted.append(&mut handed.roots);
@@ -8286,6 +8558,20 @@ impl LibraryScanner {
             Some(err) if !outcome.stopped => Err(err),
             _ => Ok(outcome),
         }
+    }
+
+    /// Has PostgreSQL gather statistics ([`ItemPersistenceService::gather_statistics`])
+    /// and says whether it could; a failure is logged, and costs the scan nothing else.
+    async fn gather_statistics(&self) -> bool {
+        let gathered = self.persistence.gather_statistics().await;
+        if let Err(err) = &gathered {
+            tracing::warn!(
+                %err,
+                "could not gather statistics; lists, item pages and home rows can be slow until \
+                 PostgreSQL's autovacuum or the \"Optimize database\" task does"
+            );
+        }
+        gathered.is_ok()
     }
 
     /// Each resolved primary's local alternate versions as ids
@@ -9008,6 +9294,7 @@ impl LibraryScanner {
             music_pending,
             draw_pending,
             reads_playlist,
+            xml_stale,
             edit_mark,
         } = pass;
         if matches!(stored, Stored::Undecodable) {
@@ -9349,7 +9636,7 @@ impl LibraryScanner {
         // item's own: all are `info.GetProviderId`, which the fetchers
         // resolve by before they ever search by title. (A scan's pass
         // replaces ids, so the sidecar's lead the settled set too.)
-        let known_ids = match search {
+        let mut known_ids = match search {
             Some(_) if series_child => Vec::new(),
             Some(result) => search_result_ids(result),
             None => prefer_local_ids(
@@ -9357,6 +9644,10 @@ impl LibraryScanner {
                 resolved_ids.clone(),
             ),
         };
+        let text_limit = self.persistence.indexed_text_limit();
+        if let Some(limit) = text_limit {
+            long_text::leave_out_ids(limit, &mut known_ids);
+        }
         // The identified item itself — the one at the refresh's own path —
         // takes the chosen ids as its own (the controller's
         // `item.SetProviderIds(searchResult.ProviderIds)`), written with its
@@ -9546,7 +9837,7 @@ impl LibraryScanner {
         // TODO(parity, open work item — NOT an accepted divergence; gl-1955):
         // credits an earlier build stored for such a kind stay as they are
         // until the owner decides whether a repair removes them.
-        let credits = credits.filter(|_| kind.is_some_and(crate::kinds::supports_people));
+        let mut credits = credits.filter(|_| kind.is_some_and(crate::kinds::supports_people));
         // `BeforeSaveInternal`: a stored file that changed on disk is
         // re-dated under "Use file creation date" (`RefreshContext::redated`).
         let redated = stored_row.and_then(|row| state.refresh.redated(row, item));
@@ -9675,6 +9966,18 @@ impl LibraryScanner {
         ) {
             settle_sort_name(&mut entity);
         }
+        // The row's texts are settled, and nothing of the item is written yet.
+        let mut left_out = Vec::new();
+        if let Some(limit) = text_limit {
+            let file = long_text::FileNames {
+                title: item.entity.name.as_deref(),
+                album: guesses.folder_album.as_deref(),
+            };
+            left_out = long_text::leave_out(limit, &mut entity, credits.as_mut(), file);
+            if long_text::leave_out_languages(limit, &mut rows.streams) {
+                left_out.push("Language");
+            }
+        }
         self.sync_series_name(&mut entity, state.art_cache).await;
         self.sync_season_name(&mut entity, state.art_cache).await;
         self.remember_series_folder(&entity, state.art_cache).await;
@@ -9712,8 +10015,16 @@ impl LibraryScanner {
                 merges: merge.merges && !locked,
                 replace: MergeMode::replaces_ids(options, answers),
                 replace_all_metadata: options.replace_all_metadata,
+                text_limit,
             },
         );
+        if settled_ids.too_long {
+            left_out.push("ProviderIds");
+        }
+        state
+            .art_cache
+            .skipped
+            .note_shortened(item.id, item.entity.path.as_deref(), &left_out);
         if chosen_ids_differ {
             // An assignment, not a merge: the ids the item had are gone.
             settled_ids.drops_stored = true;
@@ -10226,7 +10537,10 @@ impl LibraryScanner {
         if state.playlist_xml.is_none() {
             self.save_metadata_sidecars(
                 item.id,
-                if has_remote_metadata || request.force_save || options.replace_all_metadata {
+                if xml_stale {
+                    ItemUpdateType::MetadataEdit
+                } else if has_remote_metadata || request.force_save || options.replace_all_metadata
+                {
                     ItemUpdateType::MetadataDownload
                 } else if images_changed {
                     ItemUpdateType::ImageUpdate
@@ -10576,8 +10890,8 @@ impl LibraryScanner {
             }
         } else {
             // Otherwise only what the record does not hold as it is: a new
-            // id, or a replaced value (`save_provider_id` is INSERT OR
-            // REPLACE on the item and provider).
+            // id, or a replaced value (`save_provider_id` is an
+            // upsert on the item and provider).
             for (key, value) in &settled.upserts {
                 if let Err(err) = self.persistence.save_provider_id(item_id, key, value).await {
                     tracing::warn!(%err, %item_id, provider = key, "failed to persist provider id");
@@ -10704,6 +11018,12 @@ impl LibraryScanner {
             .into_iter()
             .map(|s| stream_dto_to_entity(&entity.id, s))
             .collect();
+        if let Some(limit) = self.persistence.indexed_text_limit()
+            && long_text::leave_out_languages(limit, &mut rows.streams)
+        {
+            let fields = "Language";
+            tracing::warn!(%item_id, fields, "texts too long for PostgreSQL were left out");
+        }
         downloader
             .save_probed_streams(item_id, &rows.streams)
             .await?;
@@ -11107,10 +11427,9 @@ impl LibraryScanner {
         if !self.between_passes(run, &mut done).await {
             return false;
         }
-        // The metadata `Path` of the by-name rows the item-values step wrote
-        // (`{metadata}/Genre/Action`, …). Jellyfin's `CreateItemByName` sets it
-        // at insert time; here the row is a by-product of `save_item_values`,
-        // which has no notion of the metadata root, so it is filled here.
+        // The metadata `Path` (`{metadata}/Genre/Action`, …) of the by-name
+        // rows written without one: an older version's, and those of a
+        // database whose ids are not Jellyfin's.
         timings.by_name_paths = post_scan_pass(by_name_paths, done + 1, run.cancel, async {
             let mut succeeded = true;
             if let Some(store) = &self.by_name
@@ -12958,15 +13277,16 @@ impl LibraryScanner {
 
     /// A dynamic (Tier-1b WASM plugin) metadata source's turn in the fold
     /// for `row`: it is asked by the lookup info every provider of the pass
-    /// is asked by — the item's name and year as they stood before the first
-    /// provider ran, and the ids `known_ids` holds by now (the item's own,
-    /// then each earlier answer's). A row whose id is not a UUID is never
-    /// offered to a plugin (it could not be addressed back).
+    /// is asked by — the item's name, year and numbers as they stood before
+    /// the first provider ran, the ids `known_ids` holds by now (the item's
+    /// own, then each earlier answer's), and the ids its series resolves by.
+    /// A row whose id is not a UUID is never offered to a plugin (it could not
+    /// be addressed back).
     async fn fetch_dynamic_metadata(
         &self,
         index: usize,
-        row: &BaseItemEntity,
-        short: &str,
+        (row, short): (&BaseItemEntity, &str),
+        (cache, policy): (&ArtworkCache, FetcherPolicy<'_>),
         known_ids: &[(String, String)],
         lookup: &ResolverGuesses,
     ) -> Option<RemoteAnswer> {
@@ -12977,13 +13297,26 @@ impl LibraryScanner {
             );
             return None;
         };
+        let series_ids = match short {
+            "Season" | "Episode" => lookup.identified_series_ids().or_else(|| {
+                let series = row.series_id.as_deref()?;
+                cache.item_provider_ids.get(series).map(Vec::as_slice)
+            }),
+            _ => None,
+        };
         let request = ferrofin_traits::providers::DynamicMetadataLookup {
             item_id,
             kind: short.to_owned(),
             name: lookup.name(row).unwrap_or_default(),
             production_year: lookup.year(row),
+            index_number: lookup.index(row),
+            index_number_end: lookup.index_number_end,
+            parent_index_number: lookup.parent_index(row),
             path: row.path.clone(),
             provider_ids: known_ids.to_vec(),
+            series_provider_ids: series_ids.unwrap_or_default().to_vec(),
+            language: lookup.metadata_language(policy),
+            country: lookup.metadata_country(policy),
         };
         ask_dynamic(self.dynamic_providers[index].as_ref(), &request, row).await
     }
@@ -13079,7 +13412,8 @@ impl LibraryScanner {
                         .await
                 }
                 RemoteSource::Dynamic(index) => {
-                    self.fetch_dynamic_metadata(index, &row, &short, &fold.lookup, lookup)
+                    let asked = (&row, short.as_str());
+                    self.fetch_dynamic_metadata(index, asked, (cache, policy), &fold.lookup, lookup)
                         .await
                 }
             };
@@ -14407,6 +14741,7 @@ impl LibraryScanner {
                             url: url.clone(),
                             ..Default::default()
                         },
+                        person.image_from_plugin,
                     );
                     // The person's own provider work, though its credit's
                     // item's refresh runs it.
@@ -14993,7 +15328,8 @@ impl LibraryScanner {
             );
             self.append_art_dir_images(entity, &mut images);
             if remote {
-                let dynamic = self.apply_dynamic_images(entity, &mut images, policy);
+                let lookup = self.plugin_image_lookup(entity, policy, art_cache);
+                let dynamic = self.apply_dynamic_images(entity, lookup, &mut images, policy);
                 cut_short |= cancel.unless_cancelled(dynamic).await.is_none();
             } else {
                 self.keep_stored_images(&mut images, stored);
@@ -15366,7 +15702,11 @@ impl LibraryScanner {
                 ..policy
             };
             match source {
-                Step::Plugin => self.apply_dynamic_images(entity, images, selected).await,
+                Step::Plugin => {
+                    let lookup = self.plugin_image_lookup(entity, policy, cache);
+                    self.apply_dynamic_images(entity, lookup, images, selected)
+                        .await;
+                }
                 Step::Remote => {
                     let types =
                         ferrofin_providers::library_options::image_types_for_fetcher(short, name);
@@ -15374,15 +15714,9 @@ impl LibraryScanner {
                         policy.options,
                         short,
                     );
+                    let held = |kind| images.iter().filter(|i| i.image_type == kind).count();
                     if types.is_empty()
-                        || (fetch != ImageFetch::All
-                            && !types.iter().any(|kind| {
-                                images
-                                    .iter()
-                                    .filter(|image| image.image_type == *kind)
-                                    .count()
-                                    < preferences.limit(*kind)
-                            }))
+                        || (fetch != ImageFetch::All && !preferences.has_room(types, held))
                     {
                         continue;
                     }
@@ -15638,79 +15972,108 @@ impl LibraryScanner {
         }
     }
 
-    /// Dynamic (Tier-1b WASM plugin) artwork pass: for the Primary/Backdrop
-    /// slots the built-in chain left empty, ask each dynamic provider for
-    /// image BYTES (the plugin host downloads candidates through the
-    /// plugin's declared egress — the scanner never sees a URL) and write
-    /// them exactly like the built-in downloads (the item's own folder, under
-    /// [`art_stem`]). First provider to fill a slot wins; art already on
-    /// disk (an earlier scan or a user upload) always wins. Best-effort per
-    /// provider — one bad plugin never fails a scan.
-    // One straight pass over the providers.
-    #[allow(clippy::too_many_lines)]
+    /// The language and country the artwork of `entity` is asked for in: what
+    /// its metadata pass resolved, or resolved now.
+    async fn artwork_locale(
+        &self,
+        entity: &BaseItemEntity,
+        policy: FetcherPolicy<'_>,
+        cache: &mut ArtworkCache,
+    ) -> (String, String) {
+        if let Some(locale) = cache.resolved_locales.get(&entity.id) {
+            return locale.clone();
+        }
+        let lookup = ResolverGuesses {
+            own_language: own_language(entity.preferred_metadata_language.as_deref()),
+            own_country: own_language(entity.preferred_metadata_country_code.as_deref()),
+            ..Default::default()
+        };
+        self.resolve_metadata_locale(entity, &lookup, policy, cache)
+            .await
+    }
+
+    /// What a plugin's image source is asked by for `entity`: what its
+    /// metadata source is told of the item. `None` for a row whose id is not a
+    /// UUID, which is never offered to a plugin.
+    async fn plugin_image_lookup(
+        &self,
+        entity: &BaseItemEntity,
+        policy: FetcherPolicy<'_>,
+        cache: &mut ArtworkCache,
+    ) -> Option<ferrofin_traits::providers::DynamicMetadataLookup> {
+        let item_id = Uuid::parse_str(&entity.id).ok()?;
+        let (language, country) = self.artwork_locale(entity, policy, cache).await;
+        let number = |n: Option<i64>| n.and_then(|n| i32::try_from(n).ok());
+        let ids = |id: &str| cache.item_provider_ids.get(id).cloned().unwrap_or_default();
+        let kind = short_type(entity);
+        let series = entity
+            .series_id
+            .as_deref()
+            .filter(|_| matches!(kind, "Season" | "Episode"));
+        Some(ferrofin_traits::providers::DynamicMetadataLookup {
+            item_id,
+            kind: kind.to_owned(),
+            name: entity.name.clone().unwrap_or_default(),
+            production_year: number(entity.production_year),
+            index_number: number(entity.index_number),
+            index_number_end: index_number_end(entity),
+            parent_index_number: number(entity.parent_index_number),
+            path: entity.path.clone(),
+            provider_ids: ids(&entity.id),
+            series_provider_ids: series.map_or_default(ids),
+            language,
+            country,
+        })
+    }
+
+    /// Plugin (Tier-1b WASM) artwork pass: each image source the library
+    /// enables, in its order, offers images for the types it can supply and
+    /// the item still has room for, and [`artwork::acquire_images`] picks and
+    /// saves them by the rules of the built-in providers'. `lookup`, what they
+    /// are asked by, is awaited only when one is. Best-effort per provider: one
+    /// bad plugin never fails a scan.
     async fn apply_dynamic_images(
         &self,
         entity: &BaseItemEntity,
+        lookup: impl Future<Output = Option<ferrofin_traits::providers::DynamicMetadataLookup>> + Send,
         images: &mut Vec<ItemImageInfo>,
         policy: FetcherPolicy<'_>,
     ) {
-        if self.dynamic_providers.is_empty() {
-            return;
-        }
         let Some(meta_root) = &self.metadata_dir else {
             return;
         };
-        let item_dir = own_art_dir_of(&meta_root.resolve(), entity);
-        let kind = entity.type_.rsplit('.').next().unwrap_or(&entity.type_);
+        let kind = short_type(entity);
         let preferences =
             ferrofin_providers::image_policy::ImageAcquisitionPolicy::new(policy.options, kind);
-        let mut wanted: Vec<ImageType> = [ImageType::Primary, ImageType::Backdrop]
-            .into_iter()
-            .filter(|kind| preferences.limit(*kind) > 0)
-            .filter(|kind| !images.iter().any(|i| i.image_type == *kind))
-            .filter(|kind| {
-                policy.replace_images
-                    || existing_art_file(&item_dir, &art_stem(entity, *kind)).is_none()
+        let has_room = |provider: &dyn ferrofin_traits::providers::DynamicMetadataProvider,
+                        images: &[ItemImageInfo]| {
+            preferences.has_room(provider.image_types(kind), |kind| {
+                images.iter().filter(|i| i.image_type == kind).count()
             })
-            .collect();
-        if wanted.is_empty() {
-            return;
-        }
-        // Same rule as the metadata pass: an unparseable row id never
-        // reaches a guest.
-        let Ok(item_id) = Uuid::parse_str(&entity.id) else {
-            return;
         };
-        let lookup = ferrofin_traits::providers::DynamicMetadataLookup {
-            item_id,
-            kind: entity
-                .type_
-                .rsplit('.')
-                .next()
-                .unwrap_or(&entity.type_)
-                .to_owned(),
-            name: entity.name.clone().unwrap_or_default(),
-            production_year: entity.production_year.and_then(|y| i32::try_from(y).ok()),
-            path: entity.path.clone(),
-            provider_ids: Vec::new(),
-        };
-        // Artwork is a NAMED-provider surface (the plan scopes it to plugins
-        // that declared provider-info — everything else always returns `[]`,
-        // so asking would be a wasted guest round-trip per item per scan),
-        // under the same admin control as the metadata pass: the library's
-        // image-fetcher checkboxes/order.
         let mut sources: Vec<_> = self
             .dynamic_providers
             .iter()
-            .filter(|p| p.library_gated() && policy.image_enabled(&lookup.kind, p.name()))
+            .filter(|p| {
+                p.library_gated()
+                    && policy.image_enabled(kind, p.name())
+                    && has_room(p.as_ref(), images)
+            })
             .collect();
-        sources.sort_by_key(|p| policy.image_order(&lookup.kind, p.name()));
+        if sources.is_empty() {
+            return;
+        }
+        let Some(lookup) = lookup.await else {
+            return;
+        };
+        sources.sort_by_key(|p| policy.image_order(kind, p.name()));
         for provider in sources {
-            if wanted.is_empty() {
-                return;
+            // The one before may have filled what this one supplies.
+            if !has_room(provider.as_ref(), images) {
+                continue;
             }
-            let contributed = match provider.images(&lookup, &wanted).await {
-                Ok(contributed) => contributed,
+            let candidates = match provider.images(&lookup).await {
+                Ok(candidates) => candidates,
                 Err(err) => {
                     ferrofin_providers::rate_limit::note_request_failure();
                     tracing::warn!(
@@ -15722,54 +16085,28 @@ impl LibraryScanner {
                     continue;
                 }
             };
-            for (kind, bytes) in contributed {
-                if !wanted.contains(&kind) {
-                    continue;
-                }
-                // Sniff before persisting: an undecodable blob would land as
-                // a permanent 0×0 "image" (art on disk always wins, so the
-                // slot never recovers). Store under the sniffed format's
-                // extension — a PNG as `.png`, not a mislabeled `.jpg`; the
-                // art-dir readers accept every ART_FILE_EXTENSIONS entry.
-                let Some(ext) = sniff_image_ext(&bytes) else {
-                    tracing::warn!(
-                        provider = provider.name(),
-                        item_id = %entity.id,
-                        kind = ?kind,
-                        "plugin artwork bytes are not a recognized image format; skipping"
-                    );
-                    continue;
-                };
-                let _held = match claim(policy.uploads, kind, &[], 1).await {
-                    Ok(held) => held,
-                    Err(uploaded) => {
-                        images.extend(uploaded);
-                        wanted.retain(|k| *k != kind);
-                        continue;
-                    }
-                };
-                let stem = art_stem(entity, kind);
-                let previous = existing_art_file(&item_dir, &stem);
-                let dest = item_dir.join(format!("{stem}.{ext}"));
-                if let Err(err) =
-                    off_runtime(|| ferrofin_util::file_helper::atomic_write_media(&dest, &bytes))
-                {
-                    tracing::warn!(%err, item_id = %entity.id, "failed to write plugin artwork");
-                    continue;
-                }
-                if let Some(previous) = previous.filter(|path| *path != dest) {
-                    let _ = std::fs::remove_file(previous);
-                }
-                images.push(ItemImageInfo {
-                    path: dest.to_string_lossy().into_owned(),
-                    image_type: kind,
-                    date_modified: file_date_modified(&dest),
-                    width: 0,
-                    height: 0,
-                    blur_hash: None,
-                });
-                wanted.retain(|k| *k != kind);
-            }
+            let candidates = candidates
+                .into_iter()
+                .filter_map(|image| {
+                    Some(RemoteImage {
+                        image_type: image.type_,
+                        url: image.url?,
+                        width: image.width,
+                        language: image.language,
+                    })
+                })
+                .collect();
+            let acquired = artwork::acquire_images(
+                artwork::Source::Plugin(provider.as_ref()),
+                &own_art_dir_of(&meta_root.resolve(), entity),
+                candidates,
+                preferences,
+                images,
+                policy.replace_images,
+                policy.uploads,
+            )
+            .await;
+            images.extend(acquired);
         }
     }
 
@@ -16294,17 +16631,7 @@ impl LibraryScanner {
         let (Some(tmdb), Some(meta_root)) = (&self.tmdb, &self.metadata_dir) else {
             return Vec::new();
         };
-        let locale = if let Some(locale) = cache.resolved_locales.get(&entity.id) {
-            locale.clone()
-        } else {
-            let lookup = ResolverGuesses {
-                own_language: own_language(entity.preferred_metadata_language.as_deref()),
-                own_country: own_language(entity.preferred_metadata_country_code.as_deref()),
-                ..Default::default()
-            };
-            self.resolve_metadata_locale(entity, &lookup, policy, cache)
-                .await
-        };
+        let locale = self.artwork_locale(entity, policy, cache).await;
         let policy = FetcherPolicy {
             effective_locale: Some(&locale),
             ..policy
@@ -16365,7 +16692,7 @@ impl LibraryScanner {
                 sources.push((fetcher_names::OMDB, images));
                 let images = ordered_remote_images(sources, policy, short);
                 artwork::acquire_images(
-                    tmdb,
+                    artwork::Source::BuiltIn(tmdb),
                     &item_dir,
                     images,
                     ferrofin_providers::image_policy::ImageAcquisitionPolicy::new(
@@ -16435,7 +16762,7 @@ impl LibraryScanner {
                 }
                 let images = ordered_remote_images(sources, policy, short);
                 artwork::acquire_images(
-                    tmdb,
+                    artwork::Source::BuiltIn(tmdb),
                     &item_dir,
                     images,
                     ferrofin_providers::image_policy::ImageAcquisitionPolicy::new(
@@ -16810,7 +17137,7 @@ impl LibraryScanner {
             short,
         );
         artwork::acquire_images(
-            tmdb,
+            artwork::Source::BuiltIn(tmdb),
             item_dir,
             images,
             preferences,
@@ -16877,7 +17204,7 @@ impl LibraryScanner {
             short,
         );
         artwork::acquire_images(
-            tmdb,
+            artwork::Source::BuiltIn(tmdb),
             item_dir,
             images,
             preferences,
@@ -19383,14 +19710,20 @@ impl LibraryScanner {
                 ids.push((key.clone(), value.clone()));
             }
         }
-        crate::kinds::series_presentation_unique_key(
+        let key = crate::kinds::series_presentation_unique_key(
             series_id,
             scope.enable_automatic_series_grouping,
             series.name.as_deref(),
             &ids,
             scope.preferred_metadata_language.as_deref(),
             &scope.collection_folder_ids,
-        )
+        );
+        let limit = self.persistence.indexed_text_limit();
+        if limit.is_some_and(|limit| !long_text::series_key_fits(limit, &key)) {
+            // Its own id, as for a series with neither ids nor a name.
+            return series_id.as_simple().to_string();
+        }
+        key
     }
 
     /// The per-item half of C# `SeriesMetadataService.UpdateSeriesChildrenInfoAsync`.
@@ -21687,7 +22020,8 @@ fn book_people(book: &ferrofin_providers::BookMetadata) -> Vec<PeopleEntity> {
             person_type: Some(kind.clone()),
             role: None,
             primary_image_url: None,
-            provider_id: None,
+            image_from_plugin: false,
+            provider_ids: Vec::new(),
             sort_order: None,
         })
         .collect()
@@ -23935,10 +24269,10 @@ struct ResolverGuesses {
     /// local reader's (an NFO's) never reaches it, as upstream's lookup takes
     /// only a local reader's ids (`MergeNewData`).
     index_number_end: Option<i32>,
-    /// A track's album folder name. Never persisted and never filled back:
-    /// upstream never sets `Audio.Album` from the path, so a tagless track's
-    /// `Album` stays empty. Only the legacy carve-out in
-    /// [`keep_stored_audio_tags`] reads it.
+    /// A track's album folder name. Not filled back: upstream never sets
+    /// `Audio.Album` from the path, so a tagless track's `Album` stays empty.
+    /// Only the legacy carve-out in [`keep_stored_audio_tags`] reads it, and
+    /// [`long_text`] puts it in the place of an album name the database cannot store.
     folder_album: Option<String>,
     series_name: Option<String>,
     date_created: Option<chrono::DateTime<Utc>>,
@@ -24849,7 +25183,8 @@ fn embedded_video_people(info: &MediaInfo) -> Vec<PeopleEntity> {
                     .filter(|role| !role.is_empty())
                     .map(str::to_owned),
                 primary_image_url: None,
-                provider_id: None,
+                image_from_plugin: false,
+                provider_ids: Vec::new(),
                 sort_order: None,
             })
         })
@@ -25538,18 +25873,11 @@ fn adopted_version_name(stored: &BaseItemEntity) -> Option<String> {
 /// photo URL for the credit fills it (`merge_people`): upstream keeps any text
 /// there, and a file since removed then costs the person that photo.
 fn person_to_entity(p: ferrofin_providers::container_types::PersonInfo) -> PeopleEntity {
-    PeopleEntity {
-        id: guid_to_db(Uuid::new_v4()),
-        name: p.name,
-        person_type: Some(p.type_.json_name().into_owned()),
-        role: p.role,
-        primary_image_url: p
-            .image_url
-            .filter(|url| is_http(url) || off_runtime(|| nfo_image_file(url)).is_some()),
-        provider_id: None,
-        // `<sortorder>` / `<order>` (`XmlReaderExtensions.GetPersonFromXmlNode`).
-        sort_order: p.sort_order.map(i64::from),
-    }
+    let mut person = PeopleEntity::from(p);
+    person
+        .primary_image_url
+        .take_if(|url| !is_http(url) && off_runtime(|| nfo_image_file(url)).is_none());
+    person
 }
 
 /// Applies fetched TMDB [`TmdbDetails`] onto a row, filling only fields the scan
@@ -25688,6 +26016,8 @@ struct SettledProviderIds {
     /// The pairs of `merged` the record does not hold as they are: what an
     /// additive save writes.
     upserts: Vec<(String, String)>,
+    /// An id was dropped as too long for the database ([`IdSettle::text_limit`]).
+    too_long: bool,
 }
 
 /// How a pass's ids settle onto the item's ([`settle_provider_ids`]).
@@ -25701,6 +26031,9 @@ struct IdSettle {
     replace: bool,
     /// `ReplaceAllMetadata`: an audio tag's id replaces the item's.
     replace_all_metadata: bool,
+    /// The longest text the database can store in an index
+    /// ([`ItemPersistenceService::indexed_text_limit`]): a longer id is dropped.
+    text_limit: Option<usize>,
 }
 
 /// The item's provider ids after this pass, from the ids the scan pre-read
@@ -25754,13 +26087,16 @@ fn settle_provider_ids(
             }
         }
     }
-    let merged = if rule.merges {
+    let mut merged = if rule.merges {
         let merged =
             ferrofin_providers::metadata_merge::merge_provider_ids(pass_ids, &ids, rule.replace);
         ferrofin_providers::metadata_merge::merge_provider_ids(fill_ids, &merged, false)
     } else {
         ids
     };
+    let too_long = rule
+        .text_limit
+        .is_some_and(|limit| long_text::leave_out_ids(limit, &mut merged));
     let recorded: &[(String, String)] = stored.map_or(&[], Vec::as_slice);
     let drops_stored = recorded
         .iter()
@@ -25781,13 +26117,14 @@ fn settle_provider_ids(
         drops_stored,
         changed,
         upserts,
+        too_long,
     }
 }
 
 /// `local` followed by the entries of `remote` whose key `local` does not
 /// already hold.
 ///
-/// NFO ids lead: `save_provider_id` is INSERT OR REPLACE, so a user's pinned
+/// NFO ids lead: `save_provider_id` is an upsert, so a user's pinned
 /// id must not be overwritten by one a remote search guessed for the same key.
 ///
 /// It checks no id's validity: the ids it builds are what the fetchers look an
@@ -26152,7 +26489,8 @@ fn audio_credits(
             person_type: Some(kind.to_owned()),
             role: None,
             primary_image_url: None,
-            provider_id: None,
+            image_from_plugin: false,
+            provider_ids: Vec::new(),
             sort_order: None,
         })
         .collect()
@@ -27026,6 +27364,7 @@ mod unread_series_tests;
 
 #[cfg(test)]
 mod tests {
+    use ferrofin_db::sql;
     use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 
     /// gl-594, `MetadataService.GetProviders`' `runAllProviders` for a row
@@ -27063,6 +27402,63 @@ mod tests {
                 .run_all_providers,
             want
         );
+    }
+
+    /// gl-2294: when a "Replace all metadata / Replace all images" scan hands a
+    /// folder to an Identify that kept the images, the make-up
+    /// ([`super::refresh_shortfall`]) replaces the images alone — never the
+    /// metadata the Identify chose, and never the trickplay tiles (those stay
+    /// with the walk, see `serve_walk`'s `owes_trickplay`).
+    #[test]
+    fn refresh_shortfall_makes_up_only_the_images_an_identify_kept() {
+        let scan = MetadataRefreshOptions {
+            metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+            image_refresh_mode: MetadataRefreshMode::FullRefresh,
+            replace_all_metadata: true,
+            replace_all_images: true,
+            regenerate_trickplay: true,
+            ..MetadataRefreshOptions::default()
+        };
+        // An Identify → Apply: full metadata and a chosen result, images kept.
+        let identify = MetadataRefreshOptions {
+            metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+            image_refresh_mode: MetadataRefreshMode::FullRefresh,
+            replace_all_metadata: true,
+            ..MetadataRefreshOptions::default()
+        };
+        let made_up = super::refresh_shortfall(&scan, super::RefreshReach::of(&identify));
+        // Metadata was already done by the Identify: do not touch it again.
+        assert_eq!(made_up.metadata_refresh_mode, MetadataRefreshMode::None);
+        assert!(!made_up.replace_all_metadata);
+        // The images the Identify kept are the scan's own work: replace them.
+        assert_eq!(made_up.image_refresh_mode, MetadataRefreshMode::FullRefresh);
+        assert!(made_up.replace_all_images);
+        // Trickplay is left to the walk, never made up here (gl-2294).
+        assert!(!made_up.regenerate_trickplay);
+    }
+
+    /// Where the scan outranks the refresh on a mode, the make-up carries the
+    /// scan's mode; where the refresh already reached it, the make-up does
+    /// nothing there.
+    #[test]
+    fn refresh_shortfall_carries_only_the_modes_the_scan_outranks() {
+        let scan = MetadataRefreshOptions {
+            metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+            image_refresh_mode: MetadataRefreshMode::FullRefresh,
+            replace_all_images: true,
+            ..MetadataRefreshOptions::default()
+        };
+        // A plain folder refresh: `Default` modes, no replacement.
+        let plain = MetadataRefreshOptions::default();
+        let made_up = super::refresh_shortfall(&scan, super::RefreshReach::of(&plain));
+        // `FullRefresh` outranks the refresh's `Default` on both axes.
+        assert_eq!(
+            made_up.metadata_refresh_mode,
+            MetadataRefreshMode::FullRefresh
+        );
+        assert_eq!(made_up.image_refresh_mode, MetadataRefreshMode::FullRefresh);
+        assert!(made_up.replace_all_images);
+        assert!(!made_up.regenerate_trickplay);
     }
 
     /// A library row with rows under it, and image files to give them, for
@@ -28920,9 +29316,8 @@ mod tests {
             .set_modified(past)
             .expect("set dir mtime");
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(dir.path().join("default"))
                 .with_item_store(persistence.clone()),
@@ -29028,9 +29423,8 @@ mod tests {
         // Past the file's creation: a birth time is the write above.
         std::thread::sleep(std::time::Duration::from_millis(20));
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(dir.path().join("default"))
                 .with_item_store(persistence.clone()),
@@ -29073,8 +29467,7 @@ mod tests {
     /// the `now` of the first (what makes the folder's "Date Added" stable).
     #[tokio::test]
     async fn rescan_preserves_folder_date_created() {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = FerrofinItemPersistenceService::new(db.clone());
         let id = uuid::Uuid::from_u128(0x7200);
         let first = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
@@ -30004,9 +30397,8 @@ mod tests {
         // Artwork prefixes are still excluded inside an album folder.
         std::fs::write(root.join("Holiday").join("folder.jpg"), b"x").expect("write");
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(dir.path().join("default"))
                 .with_item_store(persistence.clone()),
@@ -30137,7 +30529,7 @@ mod tests {
         assert_eq!(people.len(), 2);
         assert_eq!(people[0].name, "Alan Moore");
         assert_eq!(people[0].person_type.as_deref(), Some("Author"));
-        assert!(people[1].provider_id.is_none());
+        assert_eq!(people[1].provider_ids, Vec::<(String, String)>::new());
     }
 
     /// An OMDb record parsed from a body shaped like the real API's.
@@ -30289,8 +30681,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn metadata_locale_resolves_parents_collection_library_and_server_in_order() {
         use super::{ArtworkCache, FetcherPolicy, ResolverGuesses};
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let parent = uuid::Uuid::from_u128(71);
         let collection = uuid::Uuid::from_u128(72);
@@ -30500,7 +30891,7 @@ mod tests {
             .collect();
         assert_eq!(kinds, ["Director", "Writer", "Actor", "Actor"]);
         assert_eq!(people[3].name, "Elliot Page");
-        assert!(people.iter().all(|p| p.provider_id.is_none()));
+        assert!(people.iter().all(|p| p.provider_ids.is_empty()));
     }
 
     // A library that saved no TypeOptions gets Jellyfin's own defaults, so the
@@ -31397,6 +31788,7 @@ mod tests {
             id,
             needs_details: true,
             image_url: None,
+            image_from_plugin: false,
             provider_id: Some(1),
         };
         scanner
@@ -31584,6 +31976,7 @@ mod tests {
             id: person,
             needs_details: true,
             image_url: None,
+            image_from_plugin: false,
             provider_id,
         };
 
@@ -31959,6 +32352,7 @@ mod tests {
                     // would reach the network.
                     needs_details: false,
                     image_url: Some("https://image.tmdb.invalid/ada.jpg".into()),
+                    image_from_plugin: false,
                     provider_id: None,
                 }],
             )
@@ -32053,6 +32447,7 @@ mod tests {
             // reach the network.
             needs_details: false,
             image_url: Some("https://image.tmdb.invalid/ada.jpg".into()),
+            image_from_plugin: false,
             provider_id: None,
         };
 
@@ -34254,7 +34649,7 @@ mod tests {
         assert_eq!(people.len(), 1);
         assert_eq!(people[0].name, "Emilia Clarke");
         assert_eq!(people[0].person_type.as_deref(), Some("Actor"));
-        assert!(people[0].provider_id.is_none());
+        assert_eq!(people[0].provider_ids, Vec::<(String, String)>::new());
         assert_eq!(
             people[0].primary_image_url.as_deref(),
             Some("https://artworks.thetvdb.com/e.jpg")
@@ -34617,9 +35012,8 @@ mod tests {
         ferrofin_db::entities::base_items::BaseItemEntity,
     ) {
         use ferrofin_db::entities::base_items::BaseItemEntity;
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
                 .with_item_store(persistence.clone()),
@@ -35833,8 +36227,7 @@ mod tests {
         std::fs::create_dir_all(&album).unwrap();
         let track = album.join("01 - Song.mp3");
         std::fs::write(&track, b"").unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -37655,6 +38048,7 @@ mod tests {
                 merges,
                 replace,
                 replace_all_metadata,
+                text_limit: None,
             },
         );
         assert_eq!(settled.merged, pairs(expected));
@@ -37690,6 +38084,7 @@ mod tests {
                     merges: false,
                     replace: false,
                     replace_all_metadata,
+                    text_limit: None,
                 },
             );
             assert_eq!(settled.merged, vec![pair("Ärzte", expected)]);
@@ -37752,6 +38147,7 @@ mod tests {
                     merges,
                     replace: false,
                     replace_all_metadata: false,
+                    text_limit: None,
                 },
             )
         };
@@ -39232,8 +39628,7 @@ mod tests {
         std::fs::create_dir_all(tv.join("GoT/Season 01")).unwrap();
         std::fs::write(tv.join("GoT/Season 01/GoT S01E01.mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
@@ -39926,8 +40321,7 @@ mod tests {
             let file = media.join("Heat (1995)").join("Heat (1995).mkv");
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, b"").unwrap();
-            let db = Database::connect_in_memory().await.unwrap();
-            db.run_migrations().await.unwrap();
+            let db = crate::test_support::test_db().await;
             let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
             let vf: Arc<dyn VirtualFolderManager> = Arc::new(
                 FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -40448,8 +40842,7 @@ mod tests {
         tvdb_art: &[ferrofin_model::entities::ImageType],
         tvdb_still: bool,
     ) -> (LibraryScanner, super::ArtworkCache) {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("views"))
@@ -40498,8 +40891,9 @@ mod tests {
         (scanner, cache)
     }
 
-    /// Named image provider with distinct bytes for order assertions.
-    struct OrderingArtwork;
+    /// Named image provider with distinct bytes for order assertions, whose
+    /// poster is this wide.
+    struct OrderingArtwork(Option<i32>);
     #[async_trait::async_trait]
     impl ferrofin_traits::providers::DynamicMetadataProvider for OrderingArtwork {
         fn name(&self) -> &'static str {
@@ -40517,20 +40911,28 @@ mod tests {
         > {
             Ok(None)
         }
+        fn image_types(&self, _: &str) -> &[ferrofin_model::entities::ImageType] {
+            &[ferrofin_model::entities::ImageType::Primary]
+        }
         async fn images(
             &self,
             _: &ferrofin_traits::providers::DynamicMetadataLookup,
-            wanted: &[ferrofin_model::entities::ImageType],
         ) -> Result<
-            Vec<(ferrofin_model::entities::ImageType, Vec<u8>)>,
+            Vec<ferrofin_model::providers::RemoteImageInfo>,
             ferrofin_traits::error::ServiceError,
         > {
-            use ferrofin_model::entities::ImageType;
-            Ok(wanted
-                .contains(&ImageType::Primary)
-                .then(|| (ImageType::Primary, b"\x89PNG\r\n\x1a\nplugin".to_vec()))
-                .into_iter()
-                .collect())
+            Ok(vec![ferrofin_model::providers::RemoteImageInfo {
+                type_: ferrofin_model::entities::ImageType::Primary,
+                url: Some("plugin:poster".to_owned()),
+                width: self.0,
+                ..Default::default()
+            }])
+        }
+        async fn download_image(
+            &self,
+            _: &str,
+        ) -> Result<Option<Vec<u8>>, ferrofin_traits::error::ServiceError> {
+            Ok(Some(b"\x89PNG\r\n\x1a\nplugin".to_vec()))
         }
     }
 
@@ -40548,7 +40950,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (base, _) = spawn_artwork_server(true);
         let (scanner, mut cache) = artwork_fixture(&base, tmp.path(), &[], false).await;
-        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork)]);
+        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork(None))]);
         let entity = BaseItemEntity {
             id: SERIES.to_owned(),
             type_: "MediaBrowser.Controller.Entities.TV.Series".to_owned(),
@@ -40723,14 +41125,22 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), usize::from(replace));
     }
 
+    /// The library's limit and minimum width hold for a plugin's image as for
+    /// a built-in provider's: a width the plugin does not know is not judged.
     #[rstest::rstest]
-    #[case::disabled(0)]
-    #[case::enabled(1)]
+    #[case::disabled(0, None, 0)]
+    #[case::unknown_width(1, None, 1)]
+    #[case::wide_enough(1, Some(1000), 1)]
+    #[case::too_narrow(1, Some(999), 0)]
     #[tokio::test]
-    async fn dynamic_images_obey_limits_but_not_remote_minimum_width(#[case] limit: i32) {
+    async fn plugin_images_obey_the_librarys_limit_and_minimum_width(
+        #[case] limit: i32,
+        #[case] width: Option<i32>,
+        #[case] expected: usize,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let (scanner, _) = artwork_fixture("http://127.0.0.1:1", tmp.path(), &[], false).await;
-        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork)]);
+        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork(width))]);
         let row = BaseItemEntity {
             id: SERIES.to_owned(),
             type_: "MediaBrowser.Controller.Entities.Movies.Movie".to_owned(),
@@ -40743,16 +41153,18 @@ mod tests {
                 image_options: vec![ferrofin_model::configuration::ImageOption {
                     type_: ferrofin_model::entities::ImageType::Primary,
                     limit,
-                    min_width: 99999,
+                    min_width: 1000,
                 }],
                 ..Default::default()
             }],
             ..Default::default()
         };
+        let lookup = ferrofin_traits::providers::DynamicMetadataLookup::default();
         let mut images = Vec::new();
         scanner
             .apply_dynamic_images(
                 &row,
+                std::future::ready(Some(lookup)),
                 &mut images,
                 super::FetcherPolicy {
                     options: Some(&options),
@@ -40760,7 +41172,7 @@ mod tests {
                 },
             )
             .await;
-        assert_eq!(images.len(), usize::try_from(limit).unwrap());
+        assert_eq!(images.len(), expected);
     }
 
     /// A full image replacement swaps plugin artwork in whole: a reader that
@@ -40772,7 +41184,7 @@ mod tests {
         use std::io::Read as _;
         let tmp = tempfile::tempdir().unwrap();
         let (scanner, _) = artwork_fixture("http://127.0.0.1:1", tmp.path(), &[], false).await;
-        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork)]);
+        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork(None))]);
         let row = BaseItemEntity {
             id: SERIES.to_owned(),
             type_: "MediaBrowser.Controller.Entities.Movies.Movie".to_owned(),
@@ -40791,9 +41203,14 @@ mod tests {
             replace_images,
             ..Default::default()
         };
+        let lookup = || {
+            std::future::ready(Some(
+                ferrofin_traits::providers::DynamicMetadataLookup::default(),
+            ))
+        };
         let mut images = Vec::new();
         scanner
-            .apply_dynamic_images(&row, &mut images, fetch(false))
+            .apply_dynamic_images(&row, lookup(), &mut images, fetch(false))
             .await;
         let [image] = images.as_slice() else {
             panic!("{images:?}");
@@ -40804,7 +41221,7 @@ mod tests {
 
         let mut replaced = Vec::new();
         scanner
-            .apply_dynamic_images(&row, &mut replaced, fetch(true))
+            .apply_dynamic_images(&row, lookup(), &mut replaced, fetch(true))
             .await;
 
         assert_eq!(replaced.len(), 1, "{replaced:?}");
@@ -40826,7 +41243,7 @@ mod tests {
         let (mut scanner, mut cache, _) =
             tmdb_episode_fixture("http://127.0.0.1:1", tmp.path()).await;
         scanner.media_encoder = Some(Arc::new(FakeProbe));
-        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork)]);
+        let scanner = scanner.with_dynamic_providers(vec![Arc::new(OrderingArtwork(None))]);
         let entity = BaseItemEntity {
             id: SERIES.to_owned(),
             type_: "MediaBrowser.Controller.Entities.Audio.Audio".to_owned(),
@@ -40887,7 +41304,7 @@ mod tests {
                 Arc::new(ferrofin_providers::TmdbClient::new().with_base_url("http://127.0.0.1:1")),
                 tmp.path().join("art"),
             )
-            .with_dynamic_providers(vec![Arc::new(OrderingArtwork)]);
+            .with_dynamic_providers(vec![Arc::new(OrderingArtwork(None))]);
         let options = LibraryOptions {
             type_options: ["MusicArtist", "MusicAlbum"]
                 .into_iter()
@@ -40956,7 +41373,7 @@ mod tests {
                 Arc::new(ferrofin_providers::TmdbClient::new().with_base_url(&base)),
                 tmp.path().join("art"),
             )
-            .with_dynamic_providers(vec![Arc::new(OrderingArtwork)]);
+            .with_dynamic_providers(vec![Arc::new(OrderingArtwork(None))]);
         let options = LibraryOptions {
             type_options: ["MusicArtist", "MusicAlbum"]
                 .into_iter()
@@ -41419,8 +41836,7 @@ mod tests {
     async fn fetch_tvdb_metadata_guards_short_circuit_without_network() {
         use ferrofin_db::entities::base_items::BaseItemEntity;
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -41589,8 +42005,7 @@ mod tests {
         });
         let base = format!("http://{addr}");
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -41718,7 +42133,7 @@ mod tests {
         assert_eq!(e.name, "Jane Doe");
         assert_eq!(e.person_type.as_deref(), Some("Director"));
         assert_eq!(e.role.as_deref(), Some("Self"));
-        assert!(e.provider_id.is_none());
+        assert_eq!(e.provider_ids, Vec::<(String, String)>::new());
         assert_eq!(e.primary_image_url.as_deref(), Some("https://img/jane.jpg"));
         // No `<thumb>`, or one naming no local file, carries none.
         for thumb in [
@@ -42639,8 +43054,7 @@ mod tests {
         std::fs::create_dir_all(&media).unwrap();
         std::fs::write(media.join("The Matrix (1999).mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -42678,7 +43092,7 @@ mod tests {
         // stat'ed length (the empty fixture's 0), not the probe's 51753:
         // `SaveInternal` stamps `Size = file.Length` after every provider ran.
         let (ticks, size, movie_id, data): (Option<i64>, Option<i64>, String, Option<String>) =
-            sqlx::query_as(
+            sql::query_as(
                 r#"SELECT "RunTimeTicks","Size","Id","Data" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#,
             )
         .fetch_one(db.pool())
@@ -42693,13 +43107,13 @@ mod tests {
         );
 
         // Both probed streams are persisted (a video + an audio row).
-        let streams: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "MediaStreamInfos""#)
+        let streams: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "MediaStreamInfos""#)
             .fetch_one(db.pool())
             .await
             .unwrap();
         assert_eq!(streams, 2);
         let video_codec: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Codec" FROM "MediaStreamInfos" WHERE "StreamType" = 1"#)
+            sql::query_scalar(r#"SELECT "Codec" FROM "MediaStreamInfos" WHERE "StreamType" = 1"#)
                 .fetch_one(db.pool())
                 .await
                 .unwrap();
@@ -42734,8 +43148,7 @@ mod tests {
         let file = media.join("Evening News (2026).ts");
         std::fs::write(&file, b"recording").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -42931,8 +43344,7 @@ mod tests {
         let file = dir.join("Clip (2020).m2ts");
         std::fs::write(&file, b"m2ts").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -43201,8 +43613,7 @@ mod tests {
             ));
         }
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
@@ -43343,9 +43754,8 @@ mod tests {
     #[tokio::test]
     async fn probe_concurrency_defaults_to_the_cores_and_zero_clamps_to_serial() {
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
                 .with_item_store(persistence.clone()),
@@ -43374,7 +43784,7 @@ mod tests {
         Option<String>, // Studios
         Option<String>, // provider ids as "Key=Value,Key=Value"
     ) {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT b."Overview", b."ProductionYear", b."CommunityRating",
                       b."Genres", b."Studios",
                       (SELECT group_concat(p."ProviderId" || '=' || p."ProviderValue")
@@ -43389,7 +43799,7 @@ mod tests {
     }
 
     async fn movie_rows(db: &Database) -> Vec<(String, Option<String>, Option<i64>)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "Name","SortName","ProductionYear" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie' ORDER BY "Name""#,
         )
         .fetch_all(db.pool())
@@ -43409,8 +43819,7 @@ mod tests {
         std::fs::write(folder.join("Movie 0001 (2020).mkv"), b"").unwrap();
         std::fs::write(media.join("The Matrix (1999).mkv"), b"").unwrap(); // flat file in root
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -43502,8 +43911,7 @@ mod tests {
             )
             .unwrap();
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
@@ -43635,12 +44043,14 @@ mod tests {
                 self.0.lock().unwrap().push(("lookup", item.kind.clone()));
                 Ok(None)
             }
+            fn image_types(&self, _: &str) -> &[ferrofin_model::entities::ImageType] {
+                &[ferrofin_model::entities::ImageType::Primary]
+            }
             async fn images(
                 &self,
                 item: &ferrofin_traits::providers::DynamicMetadataLookup,
-                _wanted: &[ferrofin_model::entities::ImageType],
             ) -> Result<
-                Vec<(ferrofin_model::entities::ImageType, Vec<u8>)>,
+                Vec<ferrofin_model::providers::RemoteImageInfo>,
                 ferrofin_traits::error::ServiceError,
             > {
                 self.0.lock().unwrap().push(("images", item.kind.clone()));
@@ -43654,8 +44064,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("Heat (1995).mkv"), b"").unwrap();
         std::fs::write(folder.join("Heat (1995)-trailer.mkv"), b"").unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -43685,7 +44094,7 @@ mod tests {
         assert!(asked.iter().all(|(_, kind)| kind == "Movie"), "{asked:?}");
     }
 
-    // The dynamic artwork pass fills only the slots the built-in chain left
+    // The plugin artwork pass fills only the slots the built-in chain left
     // empty, writes bytes as {metadata}/{id}/{stem}.jpg + a persisted image
     // row, and never overwrites art already on disk (earlier scan or user
     // upload) — a re-scan offering different bytes must keep the original.
@@ -43721,35 +44130,37 @@ mod tests {
             > {
                 Ok(None)
             }
+            fn image_types(&self, _: &str) -> &[ImageType] {
+                &[ImageType::Primary, ImageType::Backdrop]
+            }
             async fn images(
                 &self,
                 _item: &ferrofin_traits::providers::DynamicMetadataLookup,
-                wanted: &[ImageType],
-            ) -> Result<Vec<(ImageType, Vec<u8>)>, ferrofin_traits::error::ServiceError>
-            {
-                let call = {
-                    let mut calls = self.calls.lock().unwrap();
-                    *calls += 1;
-                    *calls
-                };
-                assert!(
-                    wanted.contains(&ImageType::Primary) || call > 1,
-                    "first pass must ask for the missing Primary"
-                );
-                // Different bytes per call: a re-download would be visible.
-                // The Backdrop is garbage (no image magic) — the sniff must
-                // drop it instead of persisting a permanent 0×0 row.
-                Ok(vec![
-                    (
-                        ImageType::Primary,
-                        if call == 1 {
-                            PNG_FIRST.to_vec()
-                        } else {
-                            PNG_SECOND.to_vec()
-                        },
-                    ),
-                    (ImageType::Backdrop, b"not an image".to_vec()),
-                ])
+            ) -> Result<
+                Vec<ferrofin_model::providers::RemoteImageInfo>,
+                ferrofin_traits::error::ServiceError,
+            > {
+                *self.calls.lock().unwrap() += 1;
+                Ok([ImageType::Primary, ImageType::Backdrop]
+                    .map(|type_| ferrofin_model::providers::RemoteImageInfo {
+                        type_,
+                        url: Some(format!("plugin:{type_:?}")),
+                        ..Default::default()
+                    })
+                    .into())
+            }
+            // Different bytes per call: a re-download would be visible.
+            // The Backdrop is garbage (no image magic) — the sniff must
+            // drop it instead of persisting a permanent 0×0 row.
+            async fn download_image(
+                &self,
+                url: &str,
+            ) -> Result<Option<Vec<u8>>, ferrofin_traits::error::ServiceError> {
+                Ok(Some(match (url, *self.calls.lock().unwrap()) {
+                    ("plugin:Primary", 1) => PNG_FIRST.to_vec(),
+                    ("plugin:Primary", _) => PNG_SECOND.to_vec(),
+                    _ => b"not an image".to_vec(),
+                }))
             }
         }
 
@@ -43759,8 +44170,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("Movie 0001 (2020).mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44090,8 +44500,7 @@ mod tests {
               <Genre>Superhero</Genre></ComicInfo>",
         )
         .unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -44173,8 +44582,7 @@ mod tests {
         std::fs::write(media.join("Dune.epub"), b"not an archive").unwrap();
         let sidecar = media.join("Dune.opf");
         std::fs::write(&sidecar, opf("9780441013593")).unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -44331,16 +44739,12 @@ mod tests {
             > {
                 assert_eq!(item.kind, "Movie");
                 Ok(Some(ferrofin_traits::providers::DynamicMetadataResult {
-                    tagline: None,
-                    studios: Vec::new(),
-                    tags: Vec::new(),
-                    official_rating: None,
-                    end_date: None,
                     overview: Some("From the dynamic provider".to_owned()),
                     production_year: Some(1980), // must NOT overwrite the NFO's 2020
                     community_rating: Some(6.5),
                     genres: vec!["Docufiction".to_owned()],
                     provider_ids: vec![("HelloDb".to_owned(), "x1".to_owned())],
+                    ..Default::default()
                 }))
             }
         }
@@ -44360,11 +44764,6 @@ mod tests {
                 ferrofin_traits::error::ServiceError,
             > {
                 Ok(Some(ferrofin_traits::providers::DynamicMetadataResult {
-                    tagline: None,
-                    studios: Vec::new(),
-                    tags: Vec::new(),
-                    official_rating: None,
-                    end_date: None,
                     provider_ids: vec![("helloDB".to_owned(), "stolen".to_owned())],
                     ..Default::default()
                 }))
@@ -44400,8 +44799,7 @@ mod tests {
         )
         .unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44461,8 +44859,7 @@ mod tests {
         )
         .unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44512,8 +44909,7 @@ mod tests {
         // A filename-matched poster next to the movie → its Primary image.
         std::fs::write(media.join("The Matrix (1999)-poster.jpg"), b"jpg").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44537,7 +44933,7 @@ mod tests {
         scanner.scan_all().await.unwrap();
 
         // A Primary image row (ImageType = 0) pointing at the poster was persisted.
-        let (count, path): (i64, Option<String>) = sqlx::query_as(
+        let (count, path): (i64, Option<String>) = sql::query_as(
             r#"SELECT COUNT(*), MAX("Path") FROM "BaseItemImageInfos" WHERE "ImageType" = 0"#,
         )
         .fetch_one(db.pool())
@@ -44569,8 +44965,7 @@ mod tests {
         std::fs::write(media.join("The Matrix (1999).mkv"), b"").unwrap();
         std::fs::write(media.join("The Matrix (1999)-poster.jpg"), b"jpg").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44653,8 +45048,7 @@ mod tests {
             .save(media.join("The Matrix (1999)-poster.jpg"))
             .unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44682,7 +45076,7 @@ mod tests {
         scanner.scan_all().await.unwrap();
 
         // Dimensions come from the poster; the blurhash (a BLOB) is non-empty.
-        let (w, h, blur_len): (i64, i64, Option<i64>) = sqlx::query_as(
+        let (w, h, blur_len): (i64, i64, Option<i32>) = sql::query_as(
             r#"SELECT "Width","Height",LENGTH("Blurhash") FROM "BaseItemImageInfos" WHERE "ImageType" = 0"#,
         )
         .fetch_one(db.pool())
@@ -44714,8 +45108,7 @@ mod tests {
             std::fs::write(media.join(format!("Movie {i:04} (2000).mkv")), b"").unwrap();
         }
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45031,8 +45424,7 @@ mod tests {
         std::fs::write(media.join("Dune (2021)/Dune (2021).mkv"), b"").unwrap();
         std::fs::write(media.join("poster.jpg"), b"").unwrap(); // non-video: ignored
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45081,7 +45473,7 @@ mod tests {
             .unwrap(),
         );
         // Both movies parent to the collection folder and carry an ancestor row.
-        let movie_rows: i64 = sqlx::query_scalar(
+        let movie_rows: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "BaseItems"
                WHERE "Type" = 'MediaBrowser.Controller.Entities.Movies.Movie'
                  AND "ParentId" = ?1"#,
@@ -45092,7 +45484,7 @@ mod tests {
         .unwrap();
         assert_eq!(movie_rows, 2);
         let ancestor_rows: i64 =
-            sqlx::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
+            sql::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
                 .bind(&cf)
                 .fetch_one(db.pool())
                 .await
@@ -45146,8 +45538,7 @@ mod tests {
         std::fs::create_dir_all(tv.join("Dollhouse/Season 01")).unwrap();
         std::fs::write(tv.join("Dollhouse/Season 01/Dollhouse S01E01.mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45243,8 +45634,7 @@ mod tests {
         use ferrofin_traits::persistence::ItemRepository;
 
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45342,8 +45732,7 @@ mod tests {
         for file in [&clip, &photo] {
             std::fs::write(file, b"").unwrap();
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45473,8 +45862,7 @@ mod tests {
             std::fs::create_dir_all(tv.join(show).join("Season 01")).unwrap();
             std::fs::write(tv.join(format!("{show}/Season 01/{show} S01E01.mkv")), b"").unwrap();
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
@@ -45628,8 +46016,7 @@ mod tests {
         std::fs::write(movies.join("The Matrix (1999).mkv"), b"").unwrap();
         std::fs::write(movies.join("Dune (2021).mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45742,8 +46129,7 @@ mod tests {
         std::fs::create_dir_all(tv.join("Firefly/Season 01")).unwrap();
         std::fs::write(tv.join("Firefly/Season 01/Firefly S01E01.mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45819,8 +46205,7 @@ mod tests {
         std::fs::write(movies.join("Alien (1979).mkv"), b"").unwrap();
         std::fs::write(movies.join("Stalker (1979).mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45904,8 +46289,7 @@ mod tests {
         std::fs::create_dir_all(tv.join("Firefly/Season 01")).unwrap();
         std::fs::write(tv.join("Firefly/Season 01/Firefly S01E01.mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -46147,7 +46531,7 @@ mod tests {
     /// the repeated row-count assertions through one query so the SQL-boundary
     /// ratchet (`ferrofin-db` `sql_boundary`) stays honest as tests are added.
     async fn count_type_like(db: &Database, like: &str) -> i64 {
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" LIKE ?1"#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" LIKE ?1"#)
             .bind(like)
             .fetch_one(db.pool())
             .await
@@ -46161,8 +46545,7 @@ mod tests {
         media: &std::path::Path,
     ) -> (Database, LibraryScanner) {
         use ferrofin_traits::persistence::ItemRepository;
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("default"))
@@ -46211,8 +46594,7 @@ mod tests {
         name: &str,
         media: &std::path::Path,
     ) -> (Database, String) {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(media.parent().unwrap().join(".views"))
@@ -46473,8 +46855,7 @@ mod tests {
         )
         .unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join(".views"))
@@ -46512,7 +46893,7 @@ mod tests {
         assert_eq!(overview.as_deref(), Some("Neo wakes up."));
 
         // Genres mirrored into ItemValues (type 2) so genre browse/filter matches.
-        let genre_vals: i64 = sqlx::query_scalar(
+        let genre_vals: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "ItemValues" iv
                JOIN "ItemValuesMap" m ON m."ItemValueId" = iv."ItemValueId"
                WHERE iv."Type" = 2"#,
@@ -46524,7 +46905,7 @@ mod tests {
 
         // Cast + director persisted from the NFO.
         let people: Vec<(String, Option<String>)> =
-            sqlx::query_as(r#"SELECT "Name", "PersonType" FROM "Peoples" ORDER BY "Name""#)
+            sql::query_as(r#"SELECT "Name", "PersonType" FROM "Peoples" ORDER BY "Name""#)
                 .fetch_all(db.pool())
                 .await
                 .unwrap();
@@ -46623,7 +47004,7 @@ mod tests {
         let (db, cf) = scan_one(CollectionTypeOptions::tvshows, "Shows", &media).await;
 
         // Series → parented to the collection folder.
-        let series: (String, String) = sqlx::query_as(
+        let series: (String, String) = sql::query_as(
             r#"SELECT "Id","ParentId" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Series'"#,
         )
@@ -46633,7 +47014,7 @@ mod tests {
         assert_eq!(series.1, cf, "series parents to the collection folder");
 
         // Season → parented to the series, IndexNumber = 1.
-        let season_row: (String, String, Option<i64>) = sqlx::query_as(
+        let season_row: (String, String, Option<i64>) = sql::query_as(
             r#"SELECT "Id","ParentId","IndexNumber" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Season'"#,
         )
@@ -46645,7 +47026,7 @@ mod tests {
 
         // Season carries its SeriesName; episodes carry both SeriesName + SeasonName
         // (Jellyfin surfaces these on /Shows/{id}/Seasons and /Episodes).
-        let season_series_name: Option<String> = sqlx::query_scalar(
+        let season_series_name: Option<String> = sql::query_scalar(
             r#"SELECT "SeriesName" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Season'"#,
         )
@@ -46653,7 +47034,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(season_series_name.as_deref(), Some("Breaking Bad"));
-        let ep_names: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+        let ep_names: Vec<(Option<String>, Option<String>)> = sql::query_as(
             r#"SELECT "SeriesName","SeasonName" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Episode'"#,
         )
@@ -46669,7 +47050,7 @@ mod tests {
         );
 
         // Two episodes → parented to the season, with Index/ParentIndex numbers.
-        let eps: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        let eps: Vec<(String, Option<i64>, Option<i64>)> = sql::query_as(
             r#"SELECT "ParentId","IndexNumber","ParentIndexNumber" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Episode' ORDER BY "IndexNumber""#,
         )
@@ -46689,7 +47070,7 @@ mod tests {
         );
 
         // Each episode's ancestor closure is depth 3 (cf, series, season).
-        let anc: i64 = sqlx::query_scalar(
+        let anc: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "AncestorIds" a JOIN "BaseItems" b ON b."Id"=a."ItemId"
                WHERE b."Type"='MediaBrowser.Controller.Entities.TV.Episode'"#,
         )
@@ -46710,7 +47091,7 @@ mod tests {
 
         let (db, cf) = scan_one(CollectionTypeOptions::tvshows, "Shows", &media).await;
 
-        let series_id: String = sqlx::query_scalar(
+        let series_id: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Series'"#,
         )
@@ -46719,7 +47100,7 @@ mod tests {
         .unwrap();
         // A flat series folder still gets a Season: a *virtual* one derived from
         // the episode's filename season number, so the show renders its episodes.
-        let season: (String, Option<i64>, Option<String>, Option<String>) = sqlx::query_as(
+        let season: (String, Option<i64>, Option<String>, Option<String>) = sql::query_as(
             r#"SELECT "Id","IndexNumber","Path","SeriesPresentationUniqueKey" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Season'"#,
         )
@@ -46758,7 +47139,7 @@ mod tests {
             Option<String>,
             Option<String>,
             Option<String>,
-        ) = sqlx::query_as(
+        ) = sql::query_as(
             r#"SELECT "ParentId","ParentIndexNumber","SeasonId","SeriesId",
                           "SeriesPresentationUniqueKey"
                    FROM "BaseItems"
@@ -46777,7 +47158,7 @@ mod tests {
         );
         // Ancestor closure is depth 3 (cf, series, season).
         let anc: i64 =
-            sqlx::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
+            sql::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
                 .bind(&cf)
                 .fetch_one(db.pool())
                 .await
@@ -46808,8 +47189,7 @@ mod tests {
         }
         poster.save(media.join("Heat (1995)-poster.jpg")).unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -47528,8 +47908,7 @@ mod tests {
     /// and an album the refresh removed is not written back as a ghost row.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_runtime_pass_writes_only_the_runtime_of_rows_that_still_exist() {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence: Arc<dyn ferrofin_traits::persistence::ItemPersistenceService> =
             Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items = crate::test_support::item_repository_over(db.clone());
@@ -47634,8 +48013,7 @@ mod tests {
     // One fixture, three passes over it.
     #[allow(clippy::too_many_lines)]
     async fn cumulative_run_time_ticks_sums_non_folder_recursive_children() {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence: Arc<dyn ferrofin_traits::persistence::ItemPersistenceService> =
             Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items = crate::test_support::item_repository_over(db.clone());
@@ -47769,8 +48147,7 @@ mod tests {
     /// keeps its row, exactly as it does upstream.
     #[tokio::test]
     async fn retirement_drops_only_by_name_artists_a_resolved_folder_superseded() {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence: Arc<dyn ferrofin_traits::persistence::ItemPersistenceService> =
             Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items = crate::test_support::item_repository_over(db.clone());
@@ -47884,8 +48261,7 @@ mod tests {
         media: &std::path::Path,
         root: &std::path::Path,
     ) -> Vec<(String, Option<String>)> {
-        let db2 = Database::connect_in_memory().await.unwrap();
-        db2.run_migrations().await.unwrap();
+        let db2 = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db2));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join(".plan-views"))
@@ -47971,7 +48347,7 @@ mod tests {
 
         // Exactly one album — CD2 folds in rather than becoming its own — and it
         // hangs off the ARTIST now, the way Jellyfin parents it.
-        let album_row: (String, String, Option<String>) = sqlx::query_as(
+        let album_row: (String, String, Option<String>) = sql::query_as(
             r#"SELECT "Id","ParentId","Name" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.Audio.MusicAlbum'"#,
         )
@@ -48003,7 +48379,7 @@ mod tests {
             "the artist's recursive children are its album and its 3 tracks"
         );
 
-        let tracks: Vec<(String, Option<String>)> = sqlx::query_as(
+        let tracks: Vec<(String, Option<String>)> = sql::query_as(
             r#"SELECT "ParentId","Album" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.Audio.Audio'"#,
         )
@@ -49134,8 +49510,7 @@ mod tests {
         std::fs::create_dir_all(&media).unwrap();
         let file = media.join("Dracula (1897).epub");
         std::fs::write(&file, b"").unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join(".views"))
@@ -49201,8 +49576,7 @@ mod tests {
         std::fs::write(media.join("Dune.epub"), b"").unwrap();
         std::fs::write(media.join("Emma.epub"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join(".views"))
@@ -49468,8 +49842,7 @@ mod tests {
         let poster_path = media.join("poster.jpg");
         write_poster(&poster_path, width, height);
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("default"))
@@ -51229,6 +51602,7 @@ mod metadata_default_person_locale_tests {
                         id,
                         needs_details: true,
                         image_url: None,
+                        image_from_plugin: false,
                         provider_id: Some(287),
                     }],
                 )

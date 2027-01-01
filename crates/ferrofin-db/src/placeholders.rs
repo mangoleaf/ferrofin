@@ -33,9 +33,10 @@ pub fn values_rows(rows: usize, columns: usize) -> String {
     vec![row; rows].join(", ")
 }
 
-/// The longest list [`padded_in_list`] pads, and the chunk
-/// [`padded_in_chunks`] reads in: the largest power of two within
-/// [`BATCH_BIND_CHUNK`](crate::BATCH_BIND_CHUNK).
+/// The longest list [`padded_in_list`] pads, and the longest that a read binds value by
+/// value, as SQLite does: the largest power of two within
+/// [`BATCH_BIND_CHUNK`](crate::BATCH_BIND_CHUNK). A list that PostgreSQL gets as an array may
+/// be longer ([`Backend::list_max`](crate::sql::Backend::list_max)).
 pub const PADDED_LIST_MAX: usize = 1 << crate::BATCH_BIND_CHUNK.ilog2();
 
 /// The binds of one `IN (…)` list over `items`: padded to the next power of
@@ -48,11 +49,16 @@ pub const PADDED_LIST_MAX: usize = 1 << crate::BATCH_BIND_CHUNK.ilog2();
 /// per count (gl-1071, gl-1243).
 #[must_use]
 pub fn padded_in_list<T>(items: &[T]) -> Vec<&T> {
-    let pad = if items.len() <= PADDED_LIST_MAX {
-        items.len().next_power_of_two() - items.len()
+    if items.len() <= PADDED_LIST_MAX {
+        padded(items)
     } else {
-        0
-    };
+        items.iter().collect()
+    }
+}
+
+/// `items`, then the last again up to the next power of two.
+fn padded<T>(items: &[T]) -> Vec<&T> {
+    let pad = items.len().next_power_of_two() - items.len();
     items
         .iter()
         .chain(std::iter::repeat_n(items.last(), pad).flatten())
@@ -60,20 +66,23 @@ pub fn padded_in_list<T>(items: &[T]) -> Vec<&T> {
 }
 
 /// The binds of the `IN (…)` reads over `items`, a chunk at a time: each
-/// distinct item once, in first-seen order, at most [`PADDED_LIST_MAX`] per
-/// chunk, each padded as [`padded_in_list`] pads.
+/// distinct item once, in first-seen order, at most `max` per chunk, then its
+/// last repeated up to a power of two. `max` is one too: the
+/// [`list_max`](crate::sql::Backend::list_max) of the database that is read, or
+/// [`PADDED_LIST_MAX`]. PostgreSQL's array drops the repeats, but its text is
+/// kept by SQLite's, which has a place for each value: a few lengths are a few
+/// texts to translate.
 ///
 /// An item repeated in two chunks would be read by two statements, so a
 /// caller collecting rows per chunk would hold its rows twice (gl-1678).
-pub fn padded_in_chunks<T: Eq + Hash>(items: &[T]) -> impl Iterator<Item = Vec<&T>> {
+pub fn padded_in_chunks<T: Eq + Hash>(items: &[T], max: usize) -> impl Iterator<Item = Vec<&T>> {
+    debug_assert!(max.is_power_of_two());
     let mut seen = HashSet::with_capacity(items.len());
     let distinct: Vec<&T> = items.iter().filter(|item| seen.insert(*item)).collect();
-    (0..distinct.len())
-        .step_by(PADDED_LIST_MAX)
-        .map(move |start| {
-            let chunk = &distinct[start..distinct.len().min(start + PADDED_LIST_MAX)];
-            padded_in_list(chunk).into_iter().copied().collect()
-        })
+    (0..distinct.len()).step_by(max).map(move |start| {
+        let chunk = &distinct[start..distinct.len().min(start + max)];
+        padded(chunk).into_iter().copied().collect()
+    })
 }
 
 /// `items` in runs whose lengths are powers of two, largest first, none
@@ -100,6 +109,7 @@ pub fn power_of_two_chunks<T>(items: &[T], max_len: usize) -> impl Iterator<Item
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql::Backend;
 
     #[test]
     fn values_rows_writes_one_group_per_row() {
@@ -109,25 +119,30 @@ mod tests {
     }
 
     /// Each chunk is the items in order, then the last repeated up to a power
-    /// of two; no chunk is longer than 256.
+    /// of two; no chunk is longer than its database takes.
     #[rstest::rstest]
-    #[case(0, &[])]
-    #[case(1, &[1])]
-    #[case(3, &[4])]
-    #[case(4, &[4])]
-    #[case(5, &[8])]
-    #[case(256, &[256])]
-    #[case(300, &[256, 64])]
+    #[case(Backend::Sqlite, 0, &[])]
+    #[case(Backend::Sqlite, 1, &[1])]
+    #[case(Backend::Sqlite, 3, &[4])]
+    #[case(Backend::Sqlite, 4, &[4])]
+    #[case(Backend::Sqlite, 5, &[8])]
+    #[case(Backend::Sqlite, 256, &[256])]
+    #[case(Backend::Sqlite, 300, &[256, 64])]
+    #[case(Backend::Postgres, 300, &[512])]
+    #[case(Backend::Postgres, 2_048, &[2_048])]
+    #[case(Backend::Postgres, 2_051, &[2_048, 4])]
     fn padded_in_chunks_repeat_the_last_item_up_to_a_power_of_two(
+        #[case] backend: Backend,
         #[case] count: usize,
         #[case] lens: &[usize],
     ) {
         let items: Vec<usize> = (0..count).collect();
-        let chunks: Vec<Vec<&usize>> = padded_in_chunks(&items).collect();
+        let max = backend.list_max();
+        let chunks: Vec<Vec<&usize>> = padded_in_chunks(&items, max).collect();
         assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), lens);
         let mut rest = items.as_slice();
         for chunk in &chunks {
-            let real = rest.len().min(256);
+            let real = rest.len().min(max);
             let (head, tail) = rest.split_at(real);
             assert!(chunk[..real].iter().copied().eq(head.iter()));
             assert!(chunk[real..].iter().all(|item| Some(*item) == head.last()));
@@ -142,14 +157,14 @@ mod tests {
     fn padded_in_chunks_bind_a_repeated_item_once() {
         let mut items: Vec<usize> = (0..PADDED_LIST_MAX).collect();
         items.extend([0, PADDED_LIST_MAX, 0]);
-        let chunks: Vec<Vec<&usize>> = padded_in_chunks(&items).collect();
+        let chunks: Vec<Vec<&usize>> = padded_in_chunks(&items, PADDED_LIST_MAX).collect();
         assert_eq!(chunks.len(), 2);
         assert!(chunks[0].iter().copied().eq(&items[..PADDED_LIST_MAX]));
         assert_eq!(chunks[1], [&PADDED_LIST_MAX]);
         // Padded after the repeats are gone: two distinct items bind two.
-        let chunks: Vec<Vec<&u8>> = padded_in_chunks(&[1, 1, 1, 2]).collect();
+        let chunks: Vec<Vec<&u8>> = padded_in_chunks(&[1, 1, 1, 2], 4).collect();
         assert_eq!(chunks, [[&1, &2]]);
-        let chunks: Vec<Vec<&u8>> = padded_in_chunks(&[7; PADDED_LIST_MAX + 1]).collect();
+        let chunks: Vec<Vec<&u8>> = padded_in_chunks(&[7; 5], 4).collect();
         assert_eq!(chunks, [[&7]]);
     }
 

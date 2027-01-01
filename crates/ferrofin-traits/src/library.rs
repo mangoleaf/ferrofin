@@ -184,6 +184,18 @@ pub struct SearchResult {
     pub score: f32,
 }
 
+/// What the search providers found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchResults {
+    /// The candidates, best score first.
+    pub results: Vec<SearchResult>,
+    /// Whether nothing but virtual items, which the providers leave out,
+    /// matches the query. `false` whenever `results` is empty for another
+    /// reason: a provider failed, the term or the limit asks for nothing, or a
+    /// match was left out.
+    pub none_match: bool,
+}
+
 /// What the search providers are asked for.
 ///
 /// Port of `MediaBrowser.Controller.Library.SearchProviderQuery` (v12.4): the
@@ -773,6 +785,24 @@ pub trait LibraryManager: Send + Sync {
         Ok(())
     }
 
+    /// The external ids stored for each of `item_ids`, keyed by item: the
+    /// batch read behind a plugin's page of items.
+    ///
+    /// The default answers an empty map so test doubles that implement this
+    /// trait keep compiling; the real manager reads through its persistence
+    /// seam.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ServiceError`] if the rows cannot be read.
+    async fn provider_ids_for_items(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<(String, String)>>, ServiceError> {
+        let _ = item_ids;
+        Ok(std::collections::HashMap::new())
+    }
+
     /// Saves only `item`'s rating: its `OfficialRating` and the parental score
     /// [`update_items`](Self::update_items) would re-derive from it, leaving
     /// the rest of the stored row as it is. A box set or playlist re-rated
@@ -807,6 +837,24 @@ pub trait LibraryManager: Send + Sync {
     /// [`ProviderManager::lock_item_metadata`]: crate::providers::ProviderManager::lock_item_metadata
     fn item_edited(&self, item_id: Uuid) {
         let _ = item_id;
+    }
+
+    /// The fields of an edit whose text the database cannot store
+    /// ([`ItemPersistenceService::indexed_text_limit`]): `item` as the edit
+    /// leaves it, its new credits and its new external ids. An edit with any is
+    /// refused before the first of its writes.
+    ///
+    /// The default finds none: SQLite stores a text of any length.
+    ///
+    /// [`ItemPersistenceService::indexed_text_limit`]: crate::persistence::ItemPersistenceService::indexed_text_limit
+    fn texts_too_long(
+        &self,
+        item: &BaseItemEntity,
+        people: &[ferrofin_db::entities::base_items::PeopleEntity],
+        provider_ids: &[(String, String)],
+    ) -> Vec<&'static str> {
+        let _ = (item, people, provider_ids);
+        Vec::new()
     }
 
     /// The locked metadata fields (upstream's `BaseItem.LockedFields`) of
@@ -2317,6 +2365,13 @@ pub trait UserDataSaveListener: Send + Sync {
         item_id: Uuid,
         reason: ferrofin_model::entities::UserDataSaveReason,
     ) -> Result<(), ServiceError>;
+
+    /// Whether the listener is also told of what a player's progress reports
+    /// save, every few seconds: the item's own state and, for as long as a
+    /// watched video plays again, the watched mark of its other versions.
+    fn hears_progress(&self) -> bool {
+        true
+    }
 }
 
 /// The audio and subtitle tracks a playback progress report names, with the
@@ -2388,16 +2443,19 @@ pub trait UserDataManager: Send + Sync {
         user_data: &UpdateUserItemDataDto,
     ) -> Result<(), ServiceError>;
 
-    /// Saves user data with the caller's source event reason.
+    /// Saves user data with the caller's source event reason. `clear_likes`
+    /// takes the stored like or dislike away, which `user_data` cannot say: a
+    /// field it does not set is left alone.
     /// The default preserves compatibility with implementations without listeners.
     async fn save_user_data_with_reason(
         &self,
         user_id: Uuid,
         item_id: Uuid,
         user_data: &UpdateUserItemDataDto,
+        clear_likes: bool,
         reason: ferrofin_model::entities::UserDataSaveReason,
     ) -> Result<(), ServiceError> {
-        let _ = reason;
+        let _ = (clear_likes, reason);
         self.save_user_data(user_id, item_id, user_data).await
     }
 
@@ -3172,7 +3230,7 @@ pub trait SearchManager: Send + Sync {
     async fn get_search_results(
         &self,
         query: &SearchProviderQuery,
-    ) -> Result<Vec<SearchResult>, ServiceError>;
+    ) -> Result<SearchResults, ServiceError>;
 }
 
 fn _assert_object_safe_search_manager(_: &dyn SearchManager) {}
@@ -3684,6 +3742,12 @@ pub trait RemoteSimilarItemsProvider: Send + Sync {
 
     /// Whether this provider serves `item_kind`.
     fn supports(&self, item_kind: BaseItemKind) -> bool;
+
+    /// Whether the provider takes part at all. One a disabled plugin supplies
+    /// answers `false`: neither it nor what is cached of it is then used.
+    async fn is_enabled(&self) -> bool {
+        true
+    }
 
     /// How long the manager may reuse this provider's results from disk.
     /// `None` disables caching for it. Async because upstream's

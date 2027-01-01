@@ -1,5 +1,6 @@
 //! Records the SQL statements one call runs, for the tests that pin how many
-//! reads a path makes.
+//! reads a path makes. The text is SQLite's: match it only where
+//! `ferrofin_db::test_support::is_sqlite` says so.
 //!
 //! A process-wide subscriber keeps the `sqlx::query` events emitted inside one
 //! call's span (the SQLite worker enters the caller's span), tagged with the

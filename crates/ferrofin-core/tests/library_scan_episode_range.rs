@@ -15,6 +15,8 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_traits::library::VirtualFolderManager;
@@ -44,8 +46,7 @@ async fn episode_library_saving(
         std::fs::write(season.join(stem).with_extension("nfo"), nfo).expect("nfo");
     }
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("views")).with_item_store(persistence.clone()),
@@ -96,8 +97,9 @@ async fn replace_all(scanner: &LibraryScanner) {
 /// Leaves the scanned episode as a replacing refresh once did: without its
 /// number and range end.
 async fn erase_numbers(db: &Database) {
-    sqlx::query(
-        r#"UPDATE "BaseItems" SET "IndexNumber" = NULL, "Data" = json_remove("Data", '$.IndexNumberEnd')
+    sql::query(
+        r#"UPDATE "BaseItems" SET "IndexNumber" = NULL,
+                  "Data" = json_patch("Data", json_object('IndexNumberEnd', NULL))
            WHERE "Type" LIKE '%.Episode'"#,
     )
     .execute(db.writer())
@@ -107,7 +109,7 @@ async fn erase_numbers(db: &Database) {
 
 /// The scanned episode's name, `IndexNumber` and `Data.IndexNumberEnd`.
 async fn episode(db: &Database) -> (String, Option<i64>, Option<i64>) {
-    let (name, index, data): (String, Option<i64>, Option<String>) = sqlx::query_as(
+    let (name, index, data): (String, Option<i64>, Option<String>) = sql::query_as(
         r#"SELECT "Name", "IndexNumber", "Data" FROM "BaseItems" WHERE "Type" LIKE '%.Episode'"#,
     )
     .fetch_one(db.pool())
@@ -121,8 +123,8 @@ async fn episode(db: &Database) -> (String, Option<i64>, Option<i64>) {
 
 /// The scanned episode's air date and year.
 async fn air_date(db: &Database) -> (Option<String>, Option<i64>) {
-    sqlx::query_as(
-        r#"SELECT date("PremiereDate"), "ProductionYear" FROM "BaseItems"
+    sql::query_as(
+        r#"SELECT substr("PremiereDate", 1, 10), "ProductionYear" FROM "BaseItems"
            WHERE "Type" LIKE '%.Episode'"#,
     )
     .fetch_one(db.pool())
@@ -132,11 +134,13 @@ async fn air_date(db: &Database) -> (Option<String>, Option<i64>) {
 
 /// Stores `date` as the scanned episode's air date, with its year.
 async fn set_air_date(db: &Database, date: Option<&str>) {
-    sqlx::query(
-        r#"UPDATE "BaseItems" SET "PremiereDate" = ?1, "ProductionYear" = CAST(strftime('%Y', ?1) AS INTEGER)
+    let year: Option<i64> = date.map(|date| date[..4].parse().expect("a year"));
+    sql::query(
+        r#"UPDATE "BaseItems" SET "PremiereDate" = ?1, "ProductionYear" = ?2
            WHERE "Type" LIKE '%.Episode'"#,
     )
     .bind(date)
+    .bind(year)
     .execute(db.writer())
     .await
     .expect("set the air date");
@@ -179,7 +183,7 @@ async fn a_rescan_clears_a_stored_range_ending_before_the_episode() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (scanner, db) = episode_library(tmp.path(), "Show S01E02.mkv", None).await;
     scanner.scan_all().await.expect("first scan");
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Data" = json_set(COALESCE("Data", '{}'), '$.IndexNumberEnd', 1)
            WHERE "Type" LIKE '%.Episode'"#,
     )
@@ -254,7 +258,7 @@ async fn replace_all_takes_the_names_range_not_the_stored_or_the_nfos() {
                <episodenumberend>4</episodenumberend></episodedetails>";
     let (scanner, db) = episode_library(tmp.path(), "Show S01E03.mkv", Some(nfo)).await;
     scanner.scan_all().await.expect("first scan");
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Data" = json_set(COALESCE("Data", '{}'), '$.IndexNumberEnd', 5)
            WHERE "Type" LIKE '%.Episode'"#,
     )
@@ -326,7 +330,7 @@ async fn replace_all_keeps_a_number_the_file_name_cannot_give() {
     let (scanner, db) =
         episode_library_saving(tmp.path(), "Pilot.mkv", Some(NUMBERLESS_NFO), &[]).await;
     scanner.scan_all().await.expect("first scan");
-    sqlx::query(r#"UPDATE "BaseItems" SET "IndexNumber" = 4 WHERE "Type" LIKE '%.Episode'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IndexNumber" = 4 WHERE "Type" LIKE '%.Episode'"#)
         .execute(db.writer())
         .await
         .expect("edit the number");
@@ -357,7 +361,7 @@ async fn replace_all_keeps_an_absolute_series_episode_number(#[case] file: &str)
     assert_eq!(episode(&db).await.1, Some(12), "replaced");
 
     erase_numbers(&db).await;
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%.Episode'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%.Episode'"#)
         .execute(db.writer())
         .await
         .expect("lock the episode");
@@ -368,7 +372,7 @@ async fn replace_all_keeps_an_absolute_series_episode_number(#[case] file: &str)
         "a locked episode stays as it is"
     );
 
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 0 WHERE "Type" LIKE '%.Episode'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = 0 WHERE "Type" LIKE '%.Episode'"#)
         .execute(db.writer())
         .await
         .expect("unlock the episode");
@@ -429,7 +433,7 @@ async fn replace_all_leaves_a_locked_episodes_air_date(#[case] stored: Option<&s
         episode_library_saving(tmp.path(), "Show 2024-03-01.mkv", Some(NUMBERLESS_NFO), &[]).await;
     scanner.scan_all().await.expect("first scan");
     set_air_date(&db, stored).await;
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%.Episode'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%.Episode'"#)
         .execute(db.writer())
         .await
         .expect("lock the episode");

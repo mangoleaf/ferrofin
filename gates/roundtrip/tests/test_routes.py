@@ -1,7 +1,8 @@
 """routes.sh against the fixtures gates/adoption builds: there is a route for every fixture, and each names a
 fixture build-fixtures.sh builds, the generation Ferrofin adopts it as, the log of Jellyfin's own first start
 on its source that build-fixtures.sh writes, the directories Ferrofin runs in, its kind and the layout Jellyfin
-returns to, which its name carries when it is not the image's, so a fixture can have a route for each."""
+returns to, which its name carries when it is not the image's, so a fixture can have a route for each; and so does
+the way a route goes through PostgreSQL."""
 
 from pathlib import Path
 import subprocess
@@ -19,14 +20,16 @@ from synthetic import DEBIAN, FIRST_STARTS, LAYOUTS, RETURN_RELEASE, VERSIONS  #
 DERIVED = {**{name: (source, "messy") for name, source, _ in messy.DERIVED}, scale.DERIVED[0]: (scale.DERIVED[1], "scale")}
 #: The layouts a route can return Jellyfin to (run.sh): its image's, and the Debian package's.
 RETURNS = ("docker", "debian")
+#: How a route can go through PostgreSQL (run.sh), as its name ends then.
+POSTGRES = {"": "", "direct": "-postgres", "steps": "-postgres-steps"}
 
 
 def routes():
-    """[(route, fixture, generation, first start, data directory, configuration directory, kind, return layout)],
-    as run.sh reads them."""
+    """[(route, fixture, generation, first start, data directory, configuration directory, kind, return layout,
+    way through PostgreSQL)], as run.sh reads them: a record without the last one stays on SQLite."""
     printed = subprocess.run(["bash", "-c", '. "$1"; printf "%s\\n" "${ROUNDTRIP_ROUTES[@]}"', "_",
                               str(ROUNDTRIP / "routes.sh")], check=True, capture_output=True, text=True).stdout
-    return [tuple(line.split("|")) for line in printed.splitlines()]
+    return [tuple([*line.split("|"), ""][:9]) for line in printed.splitlines()]
 
 
 def moved_dirs():
@@ -45,13 +48,13 @@ def debian_dirs():
 
 
 class Routes(unittest.TestCase):
-    def check_route(self, route, fixture, generation, first_start, ran_at, config_at, kind, returns):
+    def check_route(self, route, fixture, generation, first_start, ran_at, config_at, kind, returns, database):
         """One route's record holds for the fixture it names."""
         built = {name: (version, parent) for name, version, parent in VERSIONS}
         self.assertIn(returns, RETURNS)
         # named for its source, and for its return when that is not to the image's layout
         name = fixture.removeprefix("jellyfin-")
-        self.assertEqual(route, name if returns == "docker" else f"{name}-to-{returns}")
+        self.assertEqual(route, (name if returns == "docker" else f"{name}-to-{returns}") + POSTGRES[database])
         source, expected_kind = DERIVED.get(fixture, (fixture, "path"))
         self.assertEqual(kind, expected_kind)
         version, _ = built[source]
@@ -81,18 +84,22 @@ class Routes(unittest.TestCase):
 
     def test_a_fixture_can_have_a_route_for_each_layout_jellyfin_returns_to(self):
         # the Debian-layout fixture's route back to the image's layout, and a second one back to the package's
-        route, *fields, _ = next(record for record in routes() if record[1] in LAYOUTS and record[7] == "docker")
-        self.check_route(f"{route}-to-debian", *fields, "debian")
+        route, *fields, _, _ = next(record for record in routes() if record[1] in LAYOUTS and record[7] == "docker")
+        self.check_route(f"{route}-to-debian", *fields, "debian", "")
         with self.assertRaises(AssertionError):   # the second named for its source alone, as the first is
-            self.check_route(route, *fields, "debian")
+            self.check_route(route, *fields, "debian", "")
+
+    def test_an_adopted_and_a_native_database_return_from_postgresql_at_once_and_an_adopted_one_in_steps(self):
+        through = [(route[6], route[8]) for route in routes() if route[8]]
+        self.assertEqual(sorted(through), [("native", "direct"), ("path", "direct"), ("path", "steps")])
 
     def test_the_debian_layout_is_the_one_the_adoption_gate_models_the_package_with(self):
         self.assertEqual(debian_dirs(), DEBIAN)
 
     def test_the_native_route_has_no_fixture_and_returns_to_a_fresh_install(self):
         native = [route for route in routes() if route[6] == "native"]
-        self.assertEqual(native, [("native", "-", "-", f"jellyfin-{RETURN_RELEASE}-fresh", "/data", "-", "native",
-                                   "docker")])
+        record = ("-", "-", f"jellyfin-{RETURN_RELEASE}-fresh", "/data", "-", "native", "docker")
+        self.assertEqual(native, [("native", *record, ""), ("native-postgres", *record, "direct")])
         # the fresh install of the release every route returns to: the history its export records
         self.assertIn((f"jellyfin-{RETURN_RELEASE}-fresh", RETURN_RELEASE, None), VERSIONS)
 

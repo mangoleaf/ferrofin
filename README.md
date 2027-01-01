@@ -75,8 +75,10 @@ the clients that connect to it, and the server code it ports. Thank you.
   or a flag). Change them there, save to `config.toml` and restart from the same page.
 - **One binary, no runtime.** A single `ferrofin-server` executable plus ffmpeg: no .NET
   runtime, no JIT warm-up. The Docker image, for amd64 and arm64, bundles jellyfin-ffmpeg and
-  the jellyfin-web client, so `docker run` gives you the whole server. A Helm chart, a `.deb`
-  and Linux archives ship with every release, with experimental macOS and Windows builds.
+  the jellyfin-web client, so `docker run` gives you the whole server. So does the AppImage, one
+  file for x86_64 Linux desktops with glibc 2.34 or later
+  ([its limits](docs/INSTALL.md#without-installing-the-appimage)). A Helm chart, a `.deb` and Linux
+  archives ship with every release too, with experimental macOS and Windows builds.
 - **Plugins cannot own your server.** Jellyfin loads plugins as full-trust .NET code inside
   the server process. Ferrofin does not, and will not. Third-party plugins run as
   sandboxed WASM with no filesystem or network access of their own. This is the one place
@@ -179,7 +181,9 @@ curl http://localhost:8096/System/Info/Public   # smoke test
 Configuration is via CLI flags, `FERROFIN_*` environment variables, or
 `{data_dir}/config.toml`, in that order of precedence. The full surface is in
 [`docs/CONFIG.md`](docs/CONFIG.md), which also says how to get back in after
-[losing the administrator's password](docs/CONFIG.md#lost-administrator-password).
+[losing the administrator's password](docs/CONFIG.md#lost-administrator-password). Ferrofin keeps its
+database in a SQLite file; it can also run on a PostgreSQL server
+([`docs/POSTGRESQL.md`](docs/POSTGRESQL.md)).
 
 ## Migrating from Jellyfin
 
@@ -345,23 +349,28 @@ two tiers, and no third:
   [Single Sign-On](docs/SINGLE_SIGN_ON.md) through OpenID Connect and the Ferrofin Settings page.
   They surface through the normal `/Plugins` API: dashboard entries, settings pages,
   enable/disable.
-- **Sandboxed WASM plugins** are how code this repository has never seen gets installed:
-  drop a `.wasm` component into `{data_dir}/plugins/` (or install from a configured plugin
+- **Sandboxed WASM plugins** are how code this repository has never seen gets installed: drop
+  a `.wasm` component into `{data_dir}/plugins/` (or install from a configured plugin
   repository over HTTPS, checksum-verified) and restart. A WASM plugin runs with **no
-  filesystem access, no network sockets, and no view of server memory**. Its whole world
-  is a short, reviewable list of capabilities Ferrofin explicitly exports: logging, its own
-  settings, host-mediated HTTP, read-only library queries, and writing its own media
-  segments. Memory and CPU time are capped per plugin; one that misbehaves is interrupted
-  and disabled while the server keeps serving. One artifact runs on every platform, and
-  plugins can be written in any language that targets the WASM component model.
+  filesystem access, no network sockets, and no view of server memory**. Its whole world is a
+  short, reviewable list of capabilities Ferrofin explicitly exports: logging, its own
+  settings, host-mediated HTTP, library queries, media analysis, the server's events, and
+  some changes: metadata and artwork, watched state, lyrics and subtitles, its own media
+  segments and collections. It names the ones that reach your library, people or web client, and
+  is refused the rest. Memory and CPU time are capped per plugin; one that misbehaves is
+  interrupted and disabled while the server keeps serving. One artifact runs on every
+  platform, and plugins can be written in any language that targets the WASM component model.
 
-Be precise about what the sandbox does *not* remove: a plugin acting as a metadata source
-can read your library's catalogue (titles, ids, file paths) and can ask Ferrofin to make
-outbound HTTP requests on its behalf (destinations logged, bodies bounded, private and
-loopback addresses refused unless you allowlist the plugin). So an actively malicious
-plugin could still ship your movie list somewhere, and you should install plugins you have
-some reason to trust. What it removes is the catastrophic tail every full-trust plugin
-system carries: file access, raw sockets, and the run-anything blast radius.
+Be precise about what the sandbox does *not* remove: a plugin can read your library (titles,
+ids, file paths, and decoded audio, frames and subtitles) and learns who plays what, on which
+device and from which address. It can ask Ferrofin to make outbound HTTP requests
+(destinations logged, bodies bounded, only to the public hosts it declares unless you allow it
+more), it answers its own URLs on your server without a sign-in, and its settings page and
+the scripts it adds to the web client run in the browser, outside the sandbox. So an actively
+malicious plugin could still ship your movie list or your users' viewing history somewhere,
+and you should install plugins you have some reason to trust. What it removes is the
+catastrophic tail every full-trust plugin system carries: file access, raw sockets, and the
+run-anything blast radius.
 
 Rust has no stable ABI, so a .NET-style native loader was never on the table, but that is
 not why the design is this way. Ferrofin will not load untrusted native code into the
@@ -476,8 +485,13 @@ licenses. Every artifact carries their notices in `THIRD-PARTY-NOTICES.txt`, gen
 `Cargo.lock` and the hand-kept notices in `about.hbs` by
 [`scripts/third-party-notices.sh`](scripts/third-party-notices.sh), beside
 [`contrib/debian/copyright`](contrib/debian/copyright): in `/usr/share/doc/ferrofin/` in the
-image and the `.deb`, and at the top of a release archive. The binary links libjpeg-turbo, so
-this software is based in part on the work of the Independent JPEG Group.
+image, the `.deb` and the AppImage, and at the top of a release archive. The image and the AppImage
+also carry jellyfin-web, with its `LICENSE` and the address of its source (`SOURCE.txt`) in
+`/usr/share/ferrofin/web/`. The AppImage adds the notices of the runtime that mounts it
+([`contrib/appimage/RUNTIME-NOTICES.txt`](contrib/appimage/RUNTIME-NOTICES.txt)), whose source is
+attached to the same release, and those of the jellyfin-ffmpeg in it, with the address of its source
+([`contrib/appimage/FFMPEG-NOTICES.txt`](contrib/appimage/FFMPEG-NOTICES.txt)). The binary links
+libjpeg-turbo, so this software is based in part on the work of the Independent JPEG Group.
 
 ## Star history
 

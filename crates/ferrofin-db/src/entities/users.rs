@@ -161,6 +161,7 @@ pub struct ImageInfoEntity {
     /// Surrogate primary key (`Id`).
     pub id: i64,
     /// When the image file was last modified (`LastModified`).
+    #[sqlx(try_from = "crate::entities::date_time_text::NotNullDateTimeText")]
     pub last_modified: DateTime<Utc>,
     /// The image's file path (`Path`).
     pub path: String,
@@ -178,6 +179,7 @@ pub struct ActivityLogEntity {
     /// Surrogate primary key (`Id`).
     pub id: i64,
     /// When the entry was created (`DateCreated`).
+    #[sqlx(try_from = "crate::entities::date_time_text::NotNullDateTimeText")]
     pub date_created: DateTime<Utc>,
     /// The related item's `Guid`, hyphenated (`ItemId`), if any.
     pub item_id: Option<String>,

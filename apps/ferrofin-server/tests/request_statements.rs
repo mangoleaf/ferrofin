@@ -77,13 +77,21 @@
 //!   (`Person.IsVisible`), so for a user with neither, asking for `People`
 //!   reads no person's row; with either, the rows are read and the person
 //!   carrying the tag or the rating leaves the credits.
+//! - Item pages and list pages, for the administrator, a user with a blocked
+//!   tag and an API key (gl-2331): how many statements each page runs. Many of
+//!   them at once, on a pool of one or two readers, answer as each does alone.
+//! - A plugin's `query-items` for 1,000 films and `item-details` for 100
+//!   (gl-2373) run the statements of one film: the watch state, provider ids,
+//!   credits, versions and streams of a page are read in batches of 256. What
+//!   it reads for a user is also compared with what `GET /Items` answers them.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
+use ferrofin_db::sql;
 use ferrofin_model::entities::MediaStreamType;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
@@ -136,6 +144,15 @@ const PLAYLIST_SPAN: &str = "gl1492_playlist_read";
 /// The span the recorded pages with and without credits run in.
 const PEOPLE_SPAN: &str = "gl2182_people_request";
 
+/// The span the recorded pages with many fields run in.
+const PAGE_SPAN: &str = "gl2331_page_request";
+
+/// The span the recorded item reads of a plugin run in.
+const PLUGIN_SPAN: &str = "gl2373_plugin_item_read";
+
+/// The span the recorded pages with hidden details run in.
+const HIDDEN_SPAN: &str = "gl2385_hidden_details_request";
+
 /// The statements recorded inside each test's span, in order, tagged with the
 /// span: `cargo test` runs a binary's tests on threads of one process.
 static STATEMENTS: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
@@ -168,6 +185,9 @@ where
                     UNSCOPED_SPAN,
                     PLAYLIST_SPAN,
                     PEOPLE_SPAN,
+                    PAGE_SPAN,
+                    PLUGIN_SPAN,
+                    HIDDEN_SPAN,
                 ]
                 .into_iter()
                 .find(|name| span.name() == *name)
@@ -195,13 +215,16 @@ fn clear_statements(span: &str) {
         .retain(|(recorded, _)| *recorded != span);
 }
 
-/// The statements recorded inside `span`, in order.
+/// The statements recorded inside `span`, in order, without those that open a
+/// connection: a read that finds every open one in use may open another.
 fn statements_in(span: &str) -> Vec<String> {
     STATEMENTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .filter(|(recorded, _)| *recorded == span)
+        .filter(|(recorded, statement)| {
+            *recorded == span && !statement.contains("PRAGMA journal_mode")
+        })
         .map(|(_, statement)| statement.clone())
         .collect()
 }
@@ -239,12 +262,21 @@ struct Harness {
 /// Boots the composition root over a temp DB and seeds the admin, with a
 /// movies directory holding `files` (paths under it).
 async fn boot(files: &[&str]) -> Harness {
+    boot_with_readers(files, None).await
+}
+
+/// [`boot`] with a reader pool of `readers` connections (`FERROFIN_DB_POOL`).
+async fn boot_with_readers(files: &[&str], readers: Option<u32>) -> Harness {
     let temp = tempfile::tempdir().expect("temp dir");
     std::fs::create_dir_all(temp.path().join("config")).expect("config dir");
     let config = Config {
         server_name: "ferrofin-request-statements".to_owned(),
         admin_user: ADMIN_USER.to_owned(),
         admin_password: ADMIN_PASSWORD.to_owned(),
+        // The longest allowed: at the default 30 seconds, a slow run's caches
+        // can lapse between a warm read and the recorded one after it.
+        auth_cache_ttl_secs: Some(300),
+        row_cache_ttl_secs: Some(300),
         ..Config::test_stub(temp.path())
     };
     let movies_dir = temp.path().join("movies");
@@ -254,7 +286,7 @@ async fn boot(files: &[&str]) -> Harness {
         std::fs::write(path, [0u8; 1024]).expect("movie file");
     }
     std::fs::create_dir_all(&config.data_dir).expect("data dir");
-    let db = Database::connect(&config.database_url())
+    let db = Database::connect_sized(&config.database_url(), readers)
         .await
         .expect("open db");
     db.run_migrations().await.expect("migrations");
@@ -1341,7 +1373,7 @@ async fn a_warm_views_read_finds_its_view_rows_in_its_listing() {
     // Each row deleted is made again by the next read, under the same id.
     for (kind, id) in listed.iter().filter(|(kind, _)| kind != "movies") {
         let id = uuid::Uuid::parse_str(id).expect("view id");
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(ferrofin_db::store::guid_to_db(id))
             .execute(harness.db.writer())
             .await
@@ -1903,6 +1935,144 @@ async fn a_page_s_credits_read_no_person_row_without_a_parental_limit() {
     }
 }
 
+/// The films [`many_pages`] lists: one with a cast, one in two versions.
+const PAGE_FILMS: [&str; 3] = [
+    "Heat (1995) [tmdbid-949]/Heat (1995).mkv",
+    "Ronin (1998)/Ronin (1998) - 1080p.mkv",
+    "Ronin (1998)/Ronin (1998) - 2160p.mkv",
+];
+
+/// Scans [`PAGE_FILMS`] and a show, and returns what to ask for, each a name,
+/// an authorization header and a URI: the page of every item, a list with many
+/// fields and one with none, for the administrator and for a user with a
+/// blocked tag, and the lists for an API key, which has no user.
+async fn many_pages(harness: &Harness, router: &axum::Router) -> Vec<(String, String, String)> {
+    std::fs::write(
+        std::path::Path::new(&harness.movies_dir).join("Heat (1995) [tmdbid-949]/movie.nfo"),
+        "<movie><title>Heat</title><genre>Crime</genre><studio>Regency</studio>\
+         <actor><name>Ada</name><type>Actor</type></actor>\
+         <actor><name>Ben</name><type>Actor</type></actor></movie>",
+    )
+    .expect("nfo");
+    let (admin, admin_id) = sign_in_and_scan(harness, router).await;
+    scan_a_show(harness, router, &admin, &admin_id).await;
+    let blocked = ("BlockedTags", serde_json::json!(["private"]));
+    let (limited, limited_id) = limited_user(router, &admin, "limited", blocked).await;
+    let (status, _) = send(router, &admin, "POST", "/Auth/Keys?app=pages", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, keys) = send(router, &admin, "GET", "/Auth/Keys", None).await;
+    let key = keys["Items"][0]["AccessToken"].as_str().expect("the key");
+    let key = format!(r#"MediaBrowser Token="{key}""#);
+
+    let plain =
+        "/Items?recursive=true&includeItemTypes=Movie,Series,Season,Episode&sortBy=SortName";
+    let many = format!(
+        "{plain}&fields=People,MediaSources,MediaSourceCount,Chapters,Trickplay,ProviderIds,\
+         ExternalUrls,Genres,Studios,SeriesStudio,ChildCount,RecursiveItemCount,\
+         SpecialFeatureCount,CanDelete,CanDownload,Settings,Path,PrimaryImageAspectRatio"
+    );
+    let (status, all) = send(router, &admin, "GET", plain, None).await;
+    assert_eq!(status, StatusCode::OK, "{plain}: {all}");
+    let items = all["Items"].as_array().expect("items");
+    let mut pages = Vec::new();
+    for (who, header, id) in [
+        ("administrator", &admin, &admin_id),
+        ("limited", &limited, &limited_id),
+    ] {
+        for item in items {
+            pages.push((
+                format!("{who}: {}", item["Name"].as_str().expect("name")),
+                header.clone(),
+                format!("/Items/{}?userId={id}", item["Id"].as_str().expect("id")),
+            ));
+        }
+        for (name, list) in [("many fields", many.as_str()), ("no field", plain)] {
+            let uri = format!("{list}&userId={id}");
+            pages.push((format!("{who}: {name}"), header.clone(), uri));
+        }
+    }
+    pages.push(("API key: many fields".into(), key.clone(), many));
+    pages.push(("API key: no field".into(), key, plain.into()));
+    pages
+}
+
+/// A page makes each of its reads once (gl-2331): the numbers are those of the
+/// code before its reads were made into chains, but one lower for a user's
+/// lists, whose folders' total and watched counts became one statement
+/// (gl-2330). This is SQLite, where most of the chains follow one another. A
+/// change that saves or adds a statement changes its number here.
+#[tokio::test]
+async fn a_page_makes_each_of_its_reads_once() {
+    record_statements();
+    let harness = boot(&PAGE_FILMS).await;
+    let router = ferrofin_api::create_router(harness.wired.state.clone());
+    let pages = many_pages(&harness, &router).await;
+    let mut counts = Vec::new();
+    for (name, header, uri) in &pages {
+        // Warm: the policy and library caches the recorded request finds.
+        let (status, warm) = send(&router, header, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {warm}");
+        clear_statements(PAGE_SPAN);
+        let (status, body) = send(&router, header, "GET", uri, None)
+            .instrument(tracing::info_span!(PAGE_SPAN))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert_eq!(body, warm, "{name} answers as the warm request");
+        let statements = statements_in(PAGE_SPAN);
+        println!("{name}: {statements:#?}");
+        counts.push((name.as_str(), statements.len()));
+    }
+    let expected = [
+        ("administrator: Season 1", 20),
+        ("administrator: Show S01E01", 19),
+        ("administrator: Heat", 18),
+        ("administrator: Ronin (1998)", 19),
+        ("administrator: Show", 16),
+        ("administrator: many fields", 34),
+        ("administrator: no field", 13),
+        ("limited: Season 1", 20),
+        ("limited: Show S01E01", 19),
+        ("limited: Heat", 19),
+        ("limited: Ronin (1998)", 19),
+        ("limited: Show", 16),
+        ("limited: many fields", 35),
+        ("limited: no field", 13),
+        ("API key: many fields", 19),
+        ("API key: no field", 5),
+    ];
+    assert_eq!(counts, expected);
+}
+
+/// No read of a page holds a connection while it waits for another read, so a
+/// page cannot wait for itself, nor pages for each other. On a pool of one
+/// reader, and of two, many pages at once answer, each as it does alone.
+#[tokio::test]
+async fn pages_at_once_on_a_small_pool_answer_as_each_does_alone() {
+    for readers in [1, 2] {
+        let harness = boot_with_readers(&PAGE_FILMS, Some(readers)).await;
+        let router = ferrofin_api::create_router(harness.wired.state.clone());
+        let pages = many_pages(&harness, &router).await;
+        let ask = |(_, header, uri): &(String, String, String)| {
+            let (router, header, uri) = (router.clone(), header.clone(), uri.clone());
+            async move { send(&router, &header, "GET", &uri, None).await }
+        };
+        let mut alone = Vec::new();
+        for page in &pages {
+            alone.push(ask(page).await);
+        }
+        let at_once = futures_util::future::join_all((0..5).flat_map(|_| pages.iter().map(ask)));
+        let answers = tokio::time::timeout(std::time::Duration::from_secs(60), at_once)
+            .await
+            .unwrap_or_else(|_| panic!("the pages wait for each other on {readers} readers"));
+        for (n, answer) in answers.iter().enumerate() {
+            let n = n % pages.len();
+            let name = &pages[n].0;
+            assert_eq!(alone[n].0, StatusCode::OK, "{name}: {}", alone[n].1);
+            assert_eq!(answer, &alone[n], "{name} on {readers} readers");
+        }
+    }
+}
+
 /// Sets the member `edit.0` of item `id`'s DTO to `edit.1` through
 /// `POST /Items/{id}`, as the administrator `admin`.
 async fn edit_item(
@@ -1924,6 +2094,203 @@ async fn edit_item(
     dto[edit.0] = edit.1;
     let (status, body) = send(router, admin, "POST", &format!("/Items/{id}"), Some(dto)).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{id} updated: {body}");
+}
+
+/// What a plugin hides of a show is hidden from that user on every screen until
+/// they watched it. It costs a page no read of its own, or as many for one item
+/// as for two where the page has no watched state; and an editor that loaded
+/// the item does not store what it was shown.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn hidden_details_cost_a_page_no_read_and_are_not_saved() {
+    use ferrofin_traits::page_rules::{HiddenDetails, HiddenItems, PageRules};
+    record_statements();
+    let harness = boot(&["Heat (1995)/Heat (1995).mkv"]).await;
+    let second = std::path::Path::new(&harness.movies_dir)
+        .with_file_name("shows/Show (2008) [tmdbid-1396] [tvdbid-81189]/Season 01/Show S01E02.mkv");
+    std::fs::create_dir_all(second.parent().expect("season dir")).expect("season dir");
+    std::fs::write(&second, [0u8; 1024]).expect("episode file");
+    let router = ferrofin_api::create_router(harness.wired.state.clone());
+    let (admin, admin_id) = sign_in_and_scan(&harness, &router).await;
+    let series = scan_a_show(&harness, &router, &admin, &admin_id).await;
+    let limit = ("EnableLiveTvAccess", serde_json::json!(false));
+    let (ben, ben_id) = limited_user(&router, &admin, "ben", limit).await;
+    let get = async |auth: &str, uri: &str| {
+        let (status, body) = send(&router, auth, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        body
+    };
+    let episodes = get(
+        &admin,
+        &format!("/Shows/{series}/Episodes?userId={admin_id}"),
+    )
+    .await;
+    let ids = [0, 1].map(|at| episodes["Items"][at]["Id"].as_str().expect("id").to_owned());
+    let season = episodes["Items"][0]["SeasonId"]
+        .as_str()
+        .expect("its season");
+    let drowning = ("Name", serde_json::json!("The Drowning"));
+    edit_item(&router, &admin, &admin_id, season, drowning).await;
+    for id in &ids {
+        for (field, text) in [
+            ("Name", serde_json::json!("Sour Secret")),
+            ("OriginalTitle", serde_json::json!("Hemlig")),
+            ("ForcedSortName", serde_json::json!("secret")),
+            ("Overview", serde_json::json!("The butler did it.")),
+            ("Taglines", serde_json::json!(["Who did it?"])),
+        ] {
+            edit_item(&router, &admin, &admin_id, id, (field, text)).await;
+        }
+    }
+
+    let items = |kinds: &str| {
+        format!(
+            "/Items?recursive=true&includeItemTypes={kinds}&sortBy=SortName&fields=Overview,Taglines"
+        )
+    };
+    let statements = async |uri: &str| {
+        let uri = format!("{uri}&userId={admin_id}");
+        get(&admin, &uri).await;
+        clear_statements(HIDDEN_SPAN);
+        let (status, body) = send(&router, &admin, "GET", &uri, None)
+            .instrument(tracing::info_span!(HIDDEN_SPAN))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        // A page makes some of its reads at once.
+        let mut statements = statements_in(HIDDEN_SPAN);
+        statements.sort();
+        statements
+    };
+    let film = items("Movie");
+    let pages = [
+        items("Movie,Season,Episode"),
+        film.clone(),
+        format!("{}&enableUserData=false&limit=2", items("Episode")),
+        format!("{}&enableUserData=false&limit=1", items("Episode")),
+    ];
+    let mut before = Vec::new();
+    for uri in &pages {
+        before.push(statements(uri).await);
+    }
+
+    let rules = harness.wired.state.page_rules.clone().expect("wired");
+    let installed = harness
+        .wired
+        .state
+        .plugins
+        .list_plugins()
+        .await
+        .expect("plugins");
+    let plugin = installed
+        .iter()
+        .find(|plugin| plugin.enabled)
+        .expect("one that is on")
+        .id;
+    rules.add_plugin(plugin, PageRules::default(), std::sync::Arc::new(|| true));
+    let movie = get(&admin, &format!("{film}&userId={admin_id}")).await;
+    let movie = movie["Items"][0]["Id"]
+        .as_str()
+        .expect("the film")
+        .parse()
+        .expect("id");
+    let all = HiddenDetails {
+        title: true,
+        description: true,
+    };
+    let hidden = HiddenItems::from([(series.parse().expect("id"), all), (movie, all)]);
+    rules.set_hidden_items(plugin, admin_id.parse().expect("id"), hidden);
+
+    let mut after = Vec::new();
+    for uri in &pages {
+        after.push(statements(uri).await);
+    }
+    assert_eq!(after[0], before[0], "nothing more is read");
+    assert_eq!(after[1], before[1]);
+    let more = |at: usize| after[at].len() - before[at].len();
+    assert_eq!(more(2), more(3), "{:#?}\n{:#?}", after[2], before[2]);
+
+    // Every screen, as whom it is hidden from and as somebody else.
+    let listed = |body: &serde_json::Value, id: &str| {
+        let items = body["Items"].as_array().or(body.as_array()).cloned();
+        let items = items.unwrap_or_else(|| vec![body.clone()]);
+        let dto = items.into_iter().find(|dto| dto["Id"] == id);
+        dto.unwrap_or_else(|| panic!("{id} is listed: {body}"))
+    };
+    let played = async |method: &str, id: &str| {
+        for (auth, user) in [(&admin, &admin_id), (&ben, &ben_id)] {
+            let uri = format!("/UserPlayedItems/{id}?userId={user}");
+            let (status, body) = send(&router, auth, method, &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        }
+    };
+    played("POST", &ids[0]).await;
+    let screens = [
+        format!("/Items/{}?a=b", ids[1]),
+        items("Episode"),
+        format!("/Shows/{series}/Episodes?a=b"),
+        "/Shows/NextUp?a=b".to_owned(),
+        "/Items/Latest?groupItems=false".to_owned(),
+        "/UserItems/Resume?a=b".to_owned(),
+    ];
+    for screen in &screens {
+        if screen.contains("Resume") {
+            for (auth, user) in [(&admin, &admin_id), (&ben, &ben_id)] {
+                let uri = format!("/UserItems/{}/UserData?userId={user}", ids[1]);
+                let half = serde_json::json!({ "PlaybackPositionTicks": 6_000_000_000_i64 });
+                let (status, body) = send(&router, auth, "POST", &uri, Some(half)).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+        }
+        let to_admin = get(&admin, &format!("{screen}&userId={admin_id}")).await;
+        let to_admin = listed(&to_admin, &ids[1]);
+        assert_eq!(to_admin["Name"], "Episode 2", "{screen}");
+        assert_eq!(to_admin.get("Overview"), None, "{screen}");
+        let to_ben = get(&ben, &format!("{screen}&userId={ben_id}")).await;
+        assert_eq!(listed(&to_ben, &ids[1])["Name"], "Sour Secret", "{screen}");
+    }
+    // The first is watched, until it is marked as not; the season, once both are.
+    let first = format!("/Items/{}?userId={admin_id}", ids[0]);
+    let of_season = format!("/Items/{season}?userId={admin_id}");
+    assert_eq!(get(&admin, &first).await["Name"], "Sour Secret");
+    assert_eq!(get(&admin, &of_season).await["Name"], "Season 1");
+    played("POST", &ids[1]).await;
+    assert_eq!(get(&admin, &of_season).await["Name"], "The Drowning");
+    played("DELETE", &ids[0]).await;
+    assert_eq!(get(&admin, &of_season).await["Name"], "Season 1");
+    assert_eq!(get(&admin, &first).await["Name"], "Episode 1");
+
+    // Loaded for whom it is hidden from, and saved by them and by a tool.
+    let (status, _) = send(&router, &admin, "POST", "/Auth/Keys?app=tool", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let keys = get(&admin, "/Auth/Keys").await;
+    let key = keys["Items"][0]["AccessToken"].as_str().expect("the key");
+    let tool = format!(r#"MediaBrowser Token="{key}""#);
+    let of_ben = format!("/Items/{}?userId={ben_id}", ids[0]);
+    let texts = |dto: &serde_json::Value| {
+        [
+            "Name",
+            "OriginalTitle",
+            "SortName",
+            "ForcedSortName",
+            "Overview",
+            "Taglines",
+        ]
+        .map(|field| dto[field].clone())
+    };
+    let stored = texts(&get(&ben, &of_ben).await);
+    let save = async |auth: &str, dto: &serde_json::Value| {
+        let uri = format!("/Items/{}", ids[0]);
+        let (status, body) = send(&router, auth, "POST", &uri, Some(dto.clone())).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        texts(&get(&ben, &of_ben).await)
+    };
+    let mut loaded = get(&admin, &first).await;
+    assert_eq!(loaded["Name"], "Episode 1");
+    for auth in [&admin, &tool] {
+        assert_eq!(save(auth, &loaded).await, stored);
+    }
+    loaded["Name"] = "Sweet Secret".into();
+    assert_eq!(save(&admin, &loaded).await[0], "Sweet Secret");
 }
 
 /// Creates `name` with the policy member `limit.0` set to `limit.1`, through
@@ -1957,4 +2324,407 @@ async fn limited_user(
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{name}'s policy: {body}");
     sign_in(router, name, "limited-pw", &format!("rig-{name}")).await
+}
+
+/// What a plugin's host functions read the library through, as the composition
+/// root wires it.
+fn plugin_collaborators(harness: &Harness) -> ferrofin_wasm::capabilities::Collaborators {
+    let state = &harness.wired.state;
+    ferrofin_wasm::capabilities::Collaborators {
+        handle: tokio::runtime::Handle::current(),
+        library: Arc::clone(&state.library),
+        media_segments: Arc::clone(&state.media_segments),
+        plugins: Arc::clone(&state.plugins),
+        users: Arc::clone(&state.users),
+        user_data: Arc::clone(&state.user_data),
+        dto: Arc::clone(&state.dto),
+        tv: Arc::clone(&state.tv_series),
+        media_streams: Arc::new(ferrofin_core::FerrofinMediaStreamRepository::new(
+            harness.db.clone(),
+        )),
+        lyrics: Arc::clone(&state.lyrics),
+        subtitles: Arc::clone(&state.subtitles),
+        collections: Arc::clone(&state.collections),
+        playlists: Arc::clone(&state.playlists),
+        providers: Arc::clone(&state.providers),
+        activity: Arc::clone(&state.activity),
+        linked_children: Arc::new(ferrofin_core::FerrofinLinkedChildrenService::new(
+            harness.db.clone(),
+        )),
+        similar_items: Arc::clone(&state.similar_items),
+        sessions: Arc::clone(&state.sessions),
+        images: Arc::clone(state.image_processor.as_ref().expect("an image processor")),
+        page_rules: Arc::new(ferrofin_core::page_rules::FerrofinPageRuleStore::new(
+            Arc::clone(&state.plugins),
+        )),
+        extractor: Arc::new(ferrofin_mediaencoding::FfmpegMediaExtractor::new(
+            "ffmpeg".to_owned(),
+        )),
+        analysis: Arc::new(tokio::sync::Semaphore::new(1)),
+    }
+}
+
+/// Adds `count` movies beside the movie `beside`, each with a provider id and a
+/// credit, and played once by the user.
+async fn add_movies(db: &Database, beside: uuid::Uuid, user: &str, count: u32) {
+    let numbers: Vec<String> = (0..count).map(|n| format!("{n:05}")).collect();
+    let numbers = serde_json::json!(numbers).to_string();
+    let person = "00000000-2373-4000-8000-00000000000A";
+    sql::query(
+        r#"INSERT INTO "Peoples" ("Id", "Name", "PersonType") VALUES (?1, 'Al Pacino', 'Actor')"#,
+    )
+    .bind(person)
+    .execute(db.writer())
+    .await
+    .expect("a person");
+    // A credit shows once its person is an item, as a scan makes them.
+    sql::query(
+        r#"INSERT INTO "BaseItems"
+           ("Id", "Type", "Name", "SortName", "CleanName", "PresentationUniqueKey", "IsFolder",
+            "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
+           VALUES (?1, 'MediaBrowser.Controller.Entities.Person', 'Al Pacino', 'al pacino',
+                   'al pacino', 'person-al-pacino', 0, 0, 0, 0, 0, 0, 0)"#,
+    )
+    .bind(person)
+    .execute(db.writer())
+    .await
+    .expect("a person's item");
+    let beside = ferrofin_db::store::guid_to_db(beside);
+    // Each row's id is `000<number>-2373-…`; `?2` is the value beside it.
+    let rows = [
+        (
+            r#"INSERT INTO "BaseItems"
+               ("Id", "Type", "Name", "SortName", "CleanName", "MediaType", "Path", "ParentId",
+                "TopParentId", "PresentationUniqueKey", "IsFolder", "IsInMixedFolder", "IsLocked",
+                "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
+               SELECT '000' || n.value || '-2373-4000-8000-000000000001', b."Type", 'Film ' || n.value,
+                      'film ' || n.value, 'film ' || n.value, b."MediaType", '/movies/' || n.value || '.mkv',
+                      b."ParentId", b."TopParentId", 'film-' || n.value, 0, 0, 0, 1, 0, 0, 0
+               FROM json_each(?1) AS n, "BaseItems" AS b WHERE b."Id" = ?2"#,
+            beside.as_str(),
+        ),
+        (
+            r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
+               SELECT '000' || value || '-2373-4000-8000-000000000001', ?2, value
+               FROM json_each(?1)"#,
+            "Tmdb",
+        ),
+        (
+            r#"INSERT INTO "PeopleBaseItemMap"
+               ("ItemId", "PeopleId", "Role", "SortOrder", "ListOrder")
+               SELECT '000' || value || '-2373-4000-8000-000000000001', ?2, 'Vincent', 0, 0
+               FROM json_each(?1)"#,
+            person,
+        ),
+        (
+            r#"INSERT INTO "UserData"
+               ("ItemId", "UserId", "CustomDataKey", "Played", "PlayCount", "IsFavorite",
+                "PlaybackPositionTicks")
+               SELECT '000' || value || '-2373-4000-8000-000000000001', ?2, value, 1, 1, 0, 0
+               FROM json_each(?1)"#,
+            user,
+        ),
+    ];
+    for (insert, beside) in rows {
+        sql::query(insert)
+            .bind(&numbers)
+            .bind(beside)
+            .execute(db.writer())
+            .await
+            .expect(insert);
+    }
+}
+
+/// A plugin that lists a library gets everything about its items in a fixed
+/// number of statements, however many they are: a page of 1,000 runs what a
+/// page of one does, a read by a list of ids once per 256 of them, and so do
+/// the details of 100 items (gl-2373).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_reads_a_thousand_items_with_the_statements_of_one() {
+    use ferrofin_wasm::bindings::types::ItemQuery;
+    use ferrofin_wasm::capabilities::{item_details, query_items};
+    const COUNT: u32 = 1_000;
+
+    record_statements();
+    let harness = boot(&[
+        "Heat (1995)/Heat (1995) - 1080p.mkv",
+        "Heat (1995)/Heat (1995) - 2160p.mkv",
+    ])
+    .await;
+    let router = ferrofin_api::create_router(harness.wired.state.clone());
+    let (auth_header, user_id) = sign_in_and_scan(&harness, &router).await;
+    let uri = format!("/Items?userId={user_id}&recursive=true&includeItemTypes=Movie");
+    let (status, page) = send(&router, &auth_header, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "movies: {page}");
+    let heat: uuid::Uuid = page["Items"][0]["Id"].as_str().unwrap().parse().unwrap();
+    save_video_and_audio(&harness.db, &[heat]).await;
+    let user = ferrofin_db::store::guid_to_db(user_id.parse().unwrap());
+    add_movies(&harness.db, heat, &user, COUNT).await;
+
+    let cx = plugin_collaborators(&harness);
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let movies = |user_id: Option<&str>, limit| {
+            let query = ItemQuery {
+                kinds: vec!["Movie".to_owned()],
+                limit: Some(limit),
+                sort_by: Some("SortName".to_owned()),
+                ..plugin_query(user_id)
+            };
+            query_items(&cx, deadline, &query).unwrap().items
+        };
+        let recorded = |read: &dyn Fn() -> usize, want: usize| {
+            read(); // what a first read caches
+            clear_statements(PLUGIN_SPAN);
+            assert_eq!(
+                tracing::info_span!("gl2373_plugin_item_read").in_scope(read),
+                want
+            );
+            let statements = statements_in(PLUGIN_SPAN);
+            assert!(!statements.is_empty(), "nothing was recorded");
+            statements
+        };
+        // What each statement reads, and how often one runs.
+        let reads = |statements: &[String]| {
+            let mut reads: Vec<(String, usize)> = Vec::new();
+            for statement in statements {
+                let read = statement.split(" IN (").next().unwrap();
+                match reads.iter_mut().find(|(known, _)| known == read) {
+                    Some((_, times)) => *times += 1,
+                    None => reads.push((read.to_owned(), 1)),
+                }
+            }
+            reads
+        };
+        for user_id in [None, Some(user_id.as_str())] {
+            let one = recorded(&|| movies(user_id, 1).len(), 1);
+            let all = recorded(&|| movies(user_id, COUNT).len(), COUNT as usize);
+            let (one, all) = (reads(&one), reads(&all));
+            assert_eq!(one.len(), all.len(), "one:\n{one:#?}\nall:\n{all:#?}");
+            for ((read, once), (same, times)) in one.iter().zip(&all) {
+                assert_eq!(read, same);
+                assert!(*times <= once * 4, "{times} times: {read}");
+            }
+
+            let page = movies(user_id, COUNT);
+            let film = page.iter().find(|item| item.name == "Film 00500").unwrap();
+            assert_eq!(film.provider_ids, [("Tmdb".to_owned(), "00500".to_owned())]);
+            assert_eq!(film.play_count, user_id.map(|_| 1));
+
+            let ids: Vec<String> = page.into_iter().take(100).map(|item| item.id).collect();
+            let details = |ids: &[String]| item_details(&cx, deadline, user_id, ids).unwrap();
+            let one = recorded(&|| details(&ids[..1]).len(), 1);
+            let all = recorded(&|| details(&ids).len(), 100);
+            assert_eq!(all.len(), one.len(), "one:\n{one:#?}\nall:\n{all:#?}");
+            assert_eq!(details(&ids)[50].people[0].name, "Al Pacino");
+
+            let heat = &details(&[heat.to_string()])[0];
+            assert_eq!(heat.versions.len(), 2, "{heat:?}");
+            let kinds = heat.versions[0]
+                .streams
+                .iter()
+                .map(|stream| stream.kind.as_str());
+            assert_eq!(kinds.collect::<Vec<_>>(), ["Video", "Audio"]);
+            assert_eq!(heat.versions[1].size, Some(1024));
+            let printed = format!("{heat:?}");
+            assert!(
+                !printed.contains("Heat (1995)"),
+                "a path or file name: {printed}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A film in two versions with two credits and a show, by id. The film's other
+/// version and its second credit are rated above PG-13, and only the other
+/// version has streams.
+struct Rated {
+    heat: String,
+    other: String,
+    show: String,
+}
+
+async fn rated_library(harness: &Harness, router: &axum::Router) -> (Rated, String, String) {
+    std::fs::write(
+        std::path::Path::new(&harness.movies_dir).join("Heat (1995)/movie.nfo"),
+        "<movie><title>Heat</title>\
+         <actor><name>Ada</name><type>Actor</type></actor>\
+         <actor><name>Cy</name><type>Actor</type></actor></movie>",
+    )
+    .expect("nfo");
+    let (admin, admin_id) = sign_in_and_scan(harness, router).await;
+    let show = scan_a_show(harness, router, &admin, &admin_id).await;
+    let uri = format!(
+        "/Items?userId={admin_id}&recursive=true&includeItemTypes=Movie&fields=People,MediaSources"
+    );
+    let (status, films) = send(router, &admin, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "films: {films}");
+    let film = &films["Items"][0];
+    let heat = film["Id"].as_str().expect("the film").to_owned();
+    let id_in = |list: &str, wanted: &dyn Fn(&serde_json::Value) -> bool| {
+        let list = film[list].as_array().expect("a list");
+        let found = list.iter().find(|one| wanted(one)).expect("one of them");
+        found["Id"].as_str().expect("an id").to_owned()
+    };
+    let other = id_in("MediaSources", &|source| source["Id"] != heat.as_str());
+    let second = id_in("People", &|person| person["Name"] == "Cy");
+    save_video_and_audio(&harness.db, &[other.parse().unwrap()]).await;
+    for id in [&other, &second] {
+        let edit = ("OfficialRating", serde_json::json!("R"));
+        edit_item(router, &admin, &admin_id, id, edit).await;
+    }
+    (Rated { heat, other, show }, admin, admin_id)
+}
+
+/// A plugin's query for everything the user may open, or the whole server.
+fn plugin_query(user_id: Option<&str>) -> ferrofin_wasm::bindings::types::ItemQuery {
+    use ferrofin_wasm::bindings::types::{ItemQuery, ItemScope};
+    ItemQuery {
+        scope: user_id.map_or(ItemScope::Server, |id| ItemScope::User(id.to_owned())),
+        kinds: Vec::new(),
+        parent_id: None,
+        recursive: false,
+        search_term: None,
+        name: None,
+        provider_ids: Vec::new(),
+        studios: Vec::new(),
+        tags: Vec::new(),
+        person: None,
+        limit: None,
+        start_index: 0,
+        count_total: false,
+        is_played: None,
+        is_favorite: None,
+        is_resumable: None,
+        genres: Vec::new(),
+        sort_by: None,
+        sort_descending: false,
+        ids: Vec::new(),
+    }
+}
+
+/// An item's name, whether it is watched, its resume position and when it was
+/// last played.
+type WatchState = (String, bool, i64, Option<chrono::DateTime<chrono::Utc>>);
+
+/// What a plugin reads about `ids` for a user: their watch states sorted by
+/// name, and their details.
+fn read_as_plugin(
+    cx: &ferrofin_wasm::capabilities::Collaborators,
+    user_id: &str,
+    ids: &[String],
+) -> (
+    Vec<WatchState>,
+    Vec<ferrofin_wasm::bindings::types::ItemDetail>,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let query = ferrofin_wasm::bindings::types::ItemQuery {
+        ids: ids.to_vec(),
+        ..plugin_query(Some(user_id))
+    };
+    let page = ferrofin_wasm::capabilities::query_items(cx, deadline, &query).unwrap();
+    let mut states: Vec<WatchState> = page
+        .items
+        .into_iter()
+        .map(|item| {
+            (
+                item.name,
+                item.played.unwrap(),
+                item.playback_position_ticks.unwrap(),
+                item.last_played_date.map(|date| date.parse().unwrap()),
+            )
+        })
+        .collect();
+    states.sort();
+    let details = ferrofin_wasm::capabilities::item_details(cx, deadline, Some(user_id), ids);
+    (states, details.unwrap())
+}
+
+/// What a plugin reads about an item for someone is what `GET /Items` answers
+/// them (gl-2373): a film watched on another of its versions and a show with
+/// every episode watched are watched, the version they are part-way through
+/// leads, and a version or a credited person above their parental limit is
+/// left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_reads_what_the_api_answers_the_same_user() {
+    let harness = boot(&[
+        "Heat (1995)/Heat (1995) - 1080p.mkv",
+        "Heat (1995)/Heat (1995) - 2160p.mkv",
+    ])
+    .await;
+    let router = ferrofin_api::create_router(harness.wired.state.clone());
+    let (Rated { heat, other, show }, admin, admin_id) = rated_library(&harness, &router).await;
+    let limit = ("MaxParentalRating", serde_json::json!(13));
+    let (limited, limited_id) = limited_user(&router, &admin, "rated", limit).await;
+    let post = async |auth_header: &str, uri: String, body: Option<serde_json::Value>| {
+        let (status, answer) = send(&router, auth_header, "POST", &uri, body).await;
+        assert!(status.is_success(), "{uri}: {status} {answer}");
+    };
+    let uri = format!("/Shows/{show}/Episodes?userId={admin_id}");
+    let (_, episodes) = send(&router, &admin, "GET", &uri, None).await;
+    let episode = episodes["Items"][0]["Id"].as_str().expect("the episode");
+    for (auth_header, user_id) in [(&admin, &admin_id), (&limited, &limited_id)] {
+        let uri = format!("/UserPlayedItems/{episode}?userId={user_id}");
+        post(auth_header, uri, None).await;
+    }
+
+    let cx = Arc::new(plugin_collaborators(&harness));
+    // Finished on the other version, then part-way through it again.
+    for position in [0_i64, 6_000_000_000] {
+        let watched = serde_json::json!({
+            "Played": true, "PlayCount": 1, "PlaybackPositionTicks": position,
+            "LastPlayedDate": "2026-12-24T20:15:00Z",
+        });
+        let uri = format!("/UserItems/{other}/UserData?userId={admin_id}");
+        post(&admin, uri, Some(watched)).await;
+        for (auth_header, user_id, files, credits) in [
+            (&admin, &admin_id, 2, &["Ada", "Cy"][..]),
+            (&limited, &limited_id, 1, &["Ada"][..]),
+        ] {
+            let uri =
+                format!("/Items?userId={user_id}&ids={heat},{show}&fields=People,MediaSources");
+            let (status, page) = send(&router, auth_header, "GET", &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {page}");
+            let page = page["Items"].as_array().expect("Items");
+            let mut shown: Vec<WatchState> = page
+                .iter()
+                .map(|item| {
+                    let state = &item["UserData"];
+                    (
+                        item["Name"].as_str().unwrap().to_owned(),
+                        state["Played"].as_bool().unwrap(),
+                        state["PlaybackPositionTicks"].as_i64().unwrap(),
+                        state["LastPlayedDate"].as_str().map(|d| d.parse().unwrap()),
+                    )
+                })
+                .collect();
+            shown.sort();
+
+            let (cx, user_id) = (Arc::clone(&cx), user_id.clone());
+            let ids = [heat.clone(), show.clone()];
+            let read = tokio::task::spawn_blocking(move || read_as_plugin(&cx, &user_id, &ids));
+            let (told, details) = read.await.unwrap();
+            assert_eq!(told, shown, "{files} files, at {position}");
+            assert_eq!(told[0].1, files == 2, "the film, on its other version");
+            assert!(told[1].1, "every episode of the show is watched");
+
+            let film = page.iter().find(|item| item["Id"] == heat.as_str());
+            let sources = film.unwrap()["MediaSources"].as_array().unwrap().iter();
+            let shown: Vec<usize> = sources
+                .map(|source| source["MediaStreams"].as_array().unwrap().len())
+                .collect();
+            let versions = details[0].versions.iter();
+            let told: Vec<usize> = versions.map(|version| version.streams.len()).collect();
+            assert_eq!(told, shown);
+            assert_eq!(told.len(), files);
+            if files == 2 {
+                assert_eq!(told[0] == 2, position > 0, "the part-watched version leads");
+            }
+            let people = details[0].people.iter();
+            let told: Vec<&str> = people.map(|person| person.name.as_str()).collect();
+            assert_eq!(told, credits);
+        }
+    }
 }

@@ -79,6 +79,8 @@ const LABELS: &[&str] = &[
     "action",
     "page",
     "endpoint",
+    // The database's part of a request.
+    "part",
     // Sampler-fed gauges.
     "pool",
     "type",

@@ -18,7 +18,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::file_db;
 use ferrofin_model::entities::ImageType;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
@@ -64,10 +66,7 @@ async fn fixture() -> Fixture {
         admin_password: String::new(),
         ..Config::test_stub(temp.path())
     };
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: PathBuf::from("ffmpeg"),
@@ -252,11 +251,12 @@ async fn an_unknown_timer_is_200_null_to_get_and_404_to_delete_with_no_push() {
 
     // A recording that finished: only the capture marks a timer Completed.
     let done = f.create(json!({ "Name": "done" })).await;
-    sqlx::query(
-        r#"UPDATE "FerrofinLiveTvTimers" SET "Status" = 'Completed',
-           "Data" = json_set("Data", '$.Status', 'Completed') WHERE "Id" = ?1"#,
+    sql::query(
+        r#"UPDATE "FerrofinLiveTvTimers" SET "Status" = ?2,
+           "Data" = json_set("Data", '$.Status', ?2) WHERE "Id" = ?1"#,
     )
     .bind(&done)
+    .bind("Completed")
     .execute(f.db.pool())
     .await
     .expect("complete the timer");
@@ -469,7 +469,7 @@ async fn a_timer_carries_its_programme_and_channel_as_they_are_now() {
     }
 
     // The channel's name is read with the timer, not copied into it.
-    sqlx::query(r#"UPDATE "FerrofinLiveTvChannels" SET "Name" = 'renamed'"#)
+    sql::query(r#"UPDATE "FerrofinLiveTvChannels" SET "Name" = 'renamed'"#)
         .execute(f.db.pool())
         .await
         .expect("rename the channel");

@@ -77,7 +77,7 @@ impl UserPolicyRows {
 /// keyed by row id.
 #[derive(Debug, Clone, Default)]
 pub struct LibrarySet {
-    /// The `CollectionFolder` rows.
+    /// The `CollectionFolder` rows, by sort name.
     pub rows: Vec<BaseItemEntity>,
     /// The `UserView`, `PlaylistsFolder` and `ManualPlaylistsFolder` rows: what an unscoped
     /// query's scope (`AddUserToQuery`) lists beside the libraries.

@@ -298,13 +298,16 @@ async fn finish_playback_stop(
     auth: ferrofin_traits::options::AuthorizationInfo,
     info: PlaybackStopInfo,
 ) -> Result<(), ApiError> {
-    // In the request's span: the request awaits it (LOGGING.md §4).
-    tokio::spawn(tracing::Instrument::in_current_span(async move {
+    let stop = async move {
         kill_session_transcodes(&state, &auth, info.play_session_id.as_deref()).await;
         state.sessions.on_playback_stopped(&info).await?;
         record_metrics_stopped(&state, info.play_session_id.as_deref(), info.position_ticks).await;
         Ok(())
-    }))
+    };
+    // In the request's span and database time: the request awaits it (LOGGING.md §4).
+    tokio::spawn(tracing::Instrument::in_current_span(
+        ferrofin_db::request_time::inherited(stop),
+    ))
     .await
     .map_err(|error| {
         ApiError::Service(ferrofin_traits::error::ServiceError::backend(format!(

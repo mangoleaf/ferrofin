@@ -27,8 +27,8 @@ branches (`release-x.y`) exist, this section will list the supported window.
 
 From v1.5.1, every `ferrofin-server` binary a release ships carries the exact list of
 crates it was built from, embedded by [cargo-auditable](https://github.com/rust-secure-code/cargo-auditable).
-That covers the one in the container image, the one in the `.deb` and the ones in the
-release archives. The release workflow checks each binary against the RustSec advisory
+That covers the one in the container image, the one in the `.deb`, the ones in the
+release archives and, from v1.7.0, the one in the AppImage. The release workflow checks each binary against the RustSec advisory
 database and does not publish one with a known vulnerability that [`deny.toml`](deny.toml)
 has not accepted (see below). To check an installed binary against advisories published
 since:
@@ -48,6 +48,18 @@ docker create --name ferrofin-audit ghcr.io/mangoleaf/ferrofin:latest
 docker cp ferrofin-audit:/usr/local/bin/ferrofin-server . && docker rm ferrofin-audit
 cargo audit bin --max-binary-size "$(stat -c %s ferrofin-server)" ./ferrofin-server
 ```
+
+The AppImage unpacks itself into `squashfs-root`, with the binary at
+`squashfs-root/usr/bin/ferrofin-server`:
+
+```sh
+chmod +x ferrofin-vX.Y.Z-x86_64.AppImage && ./ferrofin-vX.Y.Z-x86_64.AppImage --appimage-extract > /dev/null
+B=squashfs-root/usr/bin/ferrofin-server
+cargo audit bin --max-binary-size "$(stat -c %s "$B")" "$B"
+```
+
+cargo-audit does not see the AppImage's own runtime, the small program that mounts it, or the ffmpeg it
+carries: [`docs/SUPPLY_CHAIN.md`](docs/SUPPLY_CHAIN.md) records what is known about both.
 
 An advisory in [`deny.toml`](deny.toml)'s `ignore` list is expected in the output:
 unmaintained and unsound notices appear as warnings, a vulnerability as an error that

@@ -79,7 +79,7 @@ async fn the_rebuild_keeps_every_channel_column_and_the_airings() {
                   "StreamUrl","SortIndex","DateCreated","ExternalId","IsHd","VideoCodec","AudioCodec"
            FROM "FerrofinLiveTvChannels""#,
     )
-    .fetch_one(db.pool())
+    .fetch_one(db.sqlite_pool().expect("SQLite"))
     .await
     .expect("the channel survives");
     assert_eq!(row.get::<String, _>("Id"), "CHANNEL-1");
@@ -115,7 +115,7 @@ async fn the_rebuild_keeps_every_channel_column_and_the_airings() {
         Some("aac")
     );
     let programs: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinLiveTvPrograms""#)
-        .fetch_one(db.pool())
+        .fetch_one(db.sqlite_pool().expect("SQLite"))
         .await
         .expect("count");
     assert_eq!(programs, 1, "the rebuild cascades nothing");
@@ -125,7 +125,7 @@ async fn the_rebuild_keeps_every_channel_column_and_the_airings() {
            WHERE type = 'index' AND tbl_name = 'FerrofinLiveTvChannels' AND sql IS NOT NULL
            ORDER BY name",
     )
-    .fetch_all(db.pool())
+    .fetch_all(db.sqlite_pool().expect("SQLite"))
     .await
     .expect("indexes");
     assert_eq!(
@@ -150,7 +150,7 @@ async fn a_deleted_tuner_leaves_its_channels_and_a_deleted_channel_takes_its_air
     let channel_keys: Vec<String> = sqlx::query_scalar(
         r#"SELECT "table" FROM pragma_foreign_key_list('FerrofinLiveTvChannels')"#,
     )
-    .fetch_all(db.pool())
+    .fetch_all(db.sqlite_pool().expect("SQLite"))
     .await
     .expect("keys");
     assert!(channel_keys.is_empty(), "{channel_keys:?}");
@@ -160,7 +160,7 @@ async fn a_deleted_tuner_leaves_its_channels_and_a_deleted_channel_takes_its_air
         .await
         .expect("delete hosts");
     let channels: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinLiveTvChannels""#)
-        .fetch_one(db.pool())
+        .fetch_one(db.sqlite_pool().expect("SQLite"))
         .await
         .expect("count");
     assert_eq!(
@@ -169,18 +169,18 @@ async fn a_deleted_tuner_leaves_its_channels_and_a_deleted_channel_takes_its_air
     );
     let violations: Vec<String> =
         sqlx::query_scalar(r#"SELECT "table" FROM pragma_foreign_key_check"#)
-            .fetch_all(db.pool())
+            .fetch_all(db.sqlite_pool().expect("SQLite"))
             .await
             .expect("check");
     assert!(violations.is_empty(), "{violations:?}");
 
     // The programme key still cascades.
     sqlx::query(r#"DELETE FROM "FerrofinLiveTvChannels" WHERE "Id" = 'CHANNEL-1'"#)
-        .execute(db.writer())
+        .execute(db.sqlite_writer().expect("SQLite"))
         .await
         .expect("delete channel");
     let programs: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinLiveTvPrograms""#)
-        .fetch_one(db.pool())
+        .fetch_one(db.sqlite_pool().expect("SQLite"))
         .await
         .expect("count");
     assert_eq!(programs, 0);

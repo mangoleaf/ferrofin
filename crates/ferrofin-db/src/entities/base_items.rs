@@ -361,10 +361,16 @@ pub struct PeopleEntity {
     /// path. Not a column; `#[sqlx(default)]` so reads ignore it.
     #[sqlx(default)]
     pub primary_image_url: Option<String>,
-    /// The remote provider id (TMDB person id) for a biography lookup, on the
-    /// write path. Not a column; `#[sqlx(default)]` so reads ignore it.
-    #[sqlx(default)]
-    pub provider_id: Option<i64>,
+    /// Whether a plugin named `primary_image_url`, on the write path: its
+    /// download follows no redirect, which could lead past the hosts the
+    /// plugin declared. Not a column.
+    #[sqlx(skip)]
+    pub image_from_plugin: bool,
+    /// The person's external ids, as (provider name, id) pairs
+    /// (`PersonInfo.ProviderIds`), on the write path. Not a column:
+    /// `update_people` stores them on the person's own item.
+    #[sqlx(skip)]
+    pub provider_ids: Vec<(String, String)>,
     /// The credit's sort order (`PersonInfo.SortOrder`: TMDB's billing
     /// `order`, an NFO's `<sortorder>`), on the write path. Not a `Peoples`
     /// column — `update_people` stores it as the credit's

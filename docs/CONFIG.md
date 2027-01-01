@@ -8,11 +8,12 @@ are set where the server is started.
 
 Ferrofin is configured three ways, **highest precedence first**:
 
-1. **CLI flags** — `--data-dir`, `--bind`, `--port`, `--published-url`, `--ffmpeg`, `--config`.
+1. **CLI flags** — `--data-dir`, `--bind`, `--port`, `--published-url`, `--ffmpeg`, `--config`, and
+   the [database](#database) flags, `--database-backend` to `--database-ssl-root-cert`.
 2. **`FERROFIN_*` environment variables** — the full surface, below.
 3. **`config.toml`** — an optional file at `{data_dir}/config.toml` (or `--config`/
    `FERROFIN_CONFIG_FILE`). Each key is its variable's stem, lower-cased and prefix-stripped
-   (`FERROFIN_BIND_ADDR` → `bind_addr`), except the six in the table below. The whole file is
+   (`FERROFIN_BIND_ADDR` → `bind_addr`), except those in the table below. The whole file is
    optional; a missing one is not an error. It is TOML and must be named `*.toml`: any other
    name (`config.json`, `config.yaml`, …) is refused.
 
@@ -24,15 +25,25 @@ Ferrofin is configured three ways, **highest precedence first**:
 | `FERROFIN_TVDB_PIN` | `tvdb_subscriber_pin` |
 | `FERROFIN_FANART_KEY` | `fanart_personal_api_key` |
 | `FERROFIN_MUSICBRAINZ_URL` | `musicbrainz_base_url` |
+| `FERROFIN_DATABASE_BACKEND` | `database.backend` |
+| `FERROFIN_DATABASE_HOST` | `database.host` |
+| `FERROFIN_DATABASE_PORT` | `database.port` |
+| `FERROFIN_DATABASE_USER` | `database.user` |
+| `FERROFIN_DATABASE_NAME` | `database.name` |
+| `FERROFIN_DATABASE_PASSWORD` | `database.password` |
+| `FERROFIN_DATABASE_PASSWORD_FILE` | `database.password_file` |
+| `FERROFIN_DATABASE_SSL_MODE` | `database.ssl_mode` |
+| `FERROFIN_DATABASE_SSL_ROOT_CERT` | `database.ssl_root_cert` |
 
-Each setting has exactly one key; the variable's stem is not accepted for these six.
+Each setting has exactly one key; the variable's stem is not accepted for these. The `database.*`
+keys go in a `[database]` section, which comes after every other key ([Database](#database)).
 `FERROFIN_CONFIG_FILE` has no key: it names the file. A key the file cannot hold is ignored with
 a warning at startup that names it, and a key spelled as its variable's stem (`tvdb_pin`) is
 told the key to use (`tvdb_subscriber_pin`). A number or on/off variable whose value does not
 parse (`FERROFIN_PORT=80g`) is ignored with a warning naming it, so what it would outrank
 applies, and a blank one counts as unset; the rows that say so (`FERROFIN_DB_POOL`,
 `FERROFIN_DB_STATEMENT_CACHE`, the cache lifetimes, `FERROFIN_TRICKPLAY_CONCURRENCY`, the login
-backoff's numbers) stop the server on a bad value instead.
+backoff's numbers, the [database](#database) settings) stop the server on a bad value instead.
 
 The file is `--config`, else `FERROFIN_CONFIG_FILE` (blank counts as unset), else `config.toml` in the data directory
 that `--data-dir`, `FERROFIN_DATA_DIR` or the default location names, in that order. A
@@ -61,16 +72,17 @@ whether the Ferrofin settings page may change it, and when it may not, why: a fl
 sets it (change those where the server is started), or it is one the web never changes (the
 directories, the ffmpeg and ffprobe executables, the first-boot seed settings,
 `disable_extensions`, `wasm_private_http_allow`, `image_private_http_allow`,
-`subtitle_private_http_allow`), or one
+`subtitle_private_http_allow`, the [database](#database) settings), or one
 jellyfin-web's own Networking and General pages cover. Secrets (the provider keys, the TheTVDB
 PIN, the seed admin password) are reported in plain text, as Jellyfin's plugin settings are, and
-never logged. The route belongs
+never logged. The database password is the exception: it and `database.password_file` are only
+ever reported as `set, not shown`. The route belongs
 to the **Ferrofin Settings** plugin under Dashboard → Plugins and answers `404` while that plugin is
 disabled.
 
 That plugin's settings page shows the report: open it from the plugin's Settings link or the
-dashboard menu's **Ferrofin Settings** entry. It lists the settings in nine tabs (Network, Library,
-Trickplay, Images, Providers, Performance, Logging, Plugins, System), the first open, in a pane
+dashboard menu's **Ferrofin Settings** entry. It lists the settings in ten tabs (Network, Library,
+Trickplay, Images, Providers, Performance, Logging, Plugins, System, Database), the first open, in a pane
 on the left (a row above the settings on a narrow screen). Each setting
 is headed by a readable name, with its `config.toml` key, variable, flag and default on a small
 line below, then its description. A badge beside the name says what sets it, when anything does
@@ -137,12 +149,15 @@ changed. These have no field whatever sets them, each with its reason on the pag
 - the first-boot seed settings (`library_roots`, `admin_user`, `admin_password`): they are used
   only when the database is created;
 - `disable_extensions`: a measurement switch, set where a benchmark starts the server;
-- `wasm_private_http_allow`: it lets the plugins it names reach private addresses, so it is set by
+- `wasm_private_http_allow`: it lets the plugins it names reach private addresses, one it lists or
+  all of them, so it is set by
   hand in `config.toml` or its variable, and an admin session alone cannot grant it;
 - `image_private_http_allow`: it lets image downloads reach the private addresses it lists, so it
   is set the same way, for the same reason;
 - `subtitle_private_http_allow`: it lets OpenSubtitles download links reach the private addresses
   it lists, so it is set the same way, for the same reason;
+- the [database](#database) settings: changing one from the web could move the server to another
+  database;
 - the settings jellyfin-web's own pages cover: `bind_addr`, `published_url`, `port`, `https_port`
   and `base_url` under Dashboard → Networking, `server_name` and `enable_metrics` under
   Dashboard → General;
@@ -172,10 +187,11 @@ held for the life of the process, so they need the process itself to restart:
 - `metrics_scan_duration_buckets` (the metrics pipeline is set up once per process).
 
 When one of them has changed, the in-process restart keeps its current value and logs a warning
-naming it. When `config.toml` no longer loads (a syntax error, an invalid value), the in-process
-restart logs an error naming the file and comes back on the configuration it was running; at a
-process start the same file stops the server. Environment variables and flags are read from the
-process, so a change to one applies only when the process restarts.
+naming it. When `config.toml` no longer loads (a syntax error, an invalid value), or would take a
+server that ran on PostgreSQL [back to SQLite](#copying-the-database-to-postgresql-and-back), the
+in-process restart logs an error naming the file and comes back on the configuration it was
+running; at a process start the same file stops the server. Environment variables and flags are
+read from the process, so a change to one applies only when the process restarts.
 
 ### Saving from the web
 
@@ -354,13 +370,184 @@ This is for accounts whose password Ferrofin keeps. One that signs in through
 | `FERROFIN_MAX_TRANSCODES` | `0` | The most streaming jobs that re-encode the whole server runs at once, `0` to `1024` (a value outside logs a warning and is clamped). `0` means no cap. A job counts when it re-encodes any stream, video or audio, so a copied video with re-encoded audio counts and so does a music transcode; only a job copying every stream, a direct stream or remux, is free. It counts until its ffmpeg exits. Trickplay, chapter images, recordings and library analysis are other work and are not counted. Past the cap, a new job of a signed-in user first ends an idle job of that user on the same device (see `FERROFIN_MAX_TRANSCODES_PER_USER`). If that makes no room the request is refused with `503` and `Retry-After: 10`, before anything is started, and the stream can play once a job ends. Refusals log at `debug`. A job started with an API key counts here, and has no user whose jobs could be ended. Jellyfin has no such cap. The `config.toml` key is `max_transcodes`. |
 | `FERROFIN_MAX_TRANSCODES_PER_USER` | `0` | The most streaming jobs that re-encode one signed-in user runs at once, `0` to `1024`, counted as for `FERROFIN_MAX_TRANSCODES`. `0` means no cap. The user comes from the sign-in, never the request's `userId`, so accounts shared between devices share this cap. An API key has no user and is outside it. Past the cap, the user's idle jobs on the same device are ended first, longest idle first and no more than needed, so "next episode" works while the last episode's job waits to be reaped; if none is idle the request is refused with `503` and `Retry-After: 10`. Idle means no request is reading from the job at that moment. The device is the request's `DeviceId`, which the stream URL from playback info carries from the client's sign-in; a request without one ends nothing. Another device's job is never ended, since a player between two segment requests is idle too: with a cap below the number of devices playing on one account, the next device is refused until a stream ends (a stopped one at once, an abandoned one when it is reaped, about a minute for HLS). Players that share one `DeviceId`, such as two tabs of one browser, count as one device and can still end each other's idle job. Jellyfin has no such cap. The `config.toml` key is `max_transcodes_per_user`. |
 
+## Database
+
+Ferrofin runs on a SQLite file in the data directory, and that needs no setting here. The settings
+below are for running it on a PostgreSQL server, version 17 or later; [PostgreSQL](POSTGRESQL.md) has
+the steps, from creating the database to every start error. Name an empty database: the
+server creates its tables there and starts as a new server. One that has been set up before needs
+[its database copied there](#copying-the-database-to-postgresql-and-back) first: it does not start on
+a database without a user, and says what to do instead.
+
+```toml
+[database]
+backend = "sqlite"
+```
+
+In `config.toml` the section comes after every other key: TOML puts a key below a `[section]`
+line in that section. The settings are read-only on the settings page, and a change applies after
+a restart.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `FERROFIN_DATABASE_BACKEND` | `sqlite` | The database to run on: `sqlite` or `postgres`. Also `--database-backend`. |
+| `FERROFIN_DATABASE_HOST` | none | Host name or address of the PostgreSQL server, or the directory of its Unix socket; `postgres` needs it. Also `--database-host`. |
+| `FERROFIN_DATABASE_PORT` | `5432` | Port of the PostgreSQL server, `1` to `65535`. A value that starts with `tcp://` is ignored with a warning, since Kubernetes sets this variable to such a URL when a Service is named `ferrofin-database`; any other that is no port number stops the server. Also `--database-port`. |
+| `FERROFIN_DATABASE_USER` | none | The PostgreSQL user to connect as; `postgres` needs it. Also `--database-user`. |
+| `FERROFIN_DATABASE_NAME` | none | Name of the database on the PostgreSQL server; `postgres` needs it. Also `--database-name`. |
+| `FERROFIN_DATABASE_PASSWORD` | none | The PostgreSQL user's password, taken exactly as written. It has no flag, since every user of the host can read a command line, and it is never logged or reported. |
+| `FERROFIN_DATABASE_PASSWORD_FILE` | none | A file that holds the password instead, such as a mounted secret. It is read on every start, and one line end at its end is dropped. It has no flag; its path is never reported. |
+| `FERROFIN_DATABASE_SSL_MODE` | `prefer` | TLS to the PostgreSQL server, by libpq's names: `disable`, `prefer` (when the server offers it), `require`, `verify-ca` (and the certificate is signed by a trusted authority) or `verify-full` (and it names the host). With a root certificate, `require` checks the authority too, as `verify-ca`. Also `--database-ssl-mode`. |
+| `FERROFIN_DATABASE_SSL_ROOT_CERT` | none | A PEM file with a certificate authority to trust for the PostgreSQL server's certificate, besides those of the operating system (libpq's `sslrootcert` trusts only the file's). `disable` and `prefer` check no certificate, so the server logs a warning when it is set with one of them. Also `--database-ssl-root-cert`. |
+
+A blank value counts as unset. The server stops, naming the setting, on an unknown backend or TLS
+mode, on a port that is no number from `1` to `65535`, on any other of these settings while the
+backend is `sqlite`, on a missing host, user or name while it is `postgres`, and on a password and a
+password file both set. With `postgres` it also stops while one of these variables of PostgreSQL's
+own clients is in its environment (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+`PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS`): they
+would change the connection unseen.
+
+The user needs the right to create tables in the database, whose encoding has to be `UTF8`.
+The PostgreSQL server has to be up first: when it does not answer at the start, Ferrofin exits with an
+error and does not try again, so have systemd, Docker or Kubernetes start it again.
+`FERROFIN_DB_POOL` and `FERROFIN_DB_STATEMENT_CACHE`, [below](#library--database), size the
+connection pool, which has one connection more, for writes. The "Optimize database" task opens
+another one while it runs, and so does a library scan for a moment, when it has added many items.
+
+### Copying the database to PostgreSQL and back
+
+`ferrofin-server database copy` copies every row of a stopped install's database to the other kind
+of database. The source is the database the server would run on, so give the command the server's
+own settings; `--to` says what to copy it to:
+
+```bash
+# From the SQLite file in the data directory to an empty PostgreSQL database.
+FERROFIN_DATABASE_TO_PASSWORD=… ferrofin-server --data-dir /var/lib/ferrofin \
+  database copy --to postgres --to-host db.example --to-user ferrofin --to-name ferrofin
+
+# From the PostgreSQL database the [database] settings name to a new file in the data directory.
+ferrofin-server --data-dir /var/lib/ferrofin database copy --to sqlite
+```
+
+| Option | Variable | The target's |
+|---|---|---|
+| `--to-host` | `FERROFIN_DATABASE_TO_HOST` | host name or address |
+| `--to-port` | `FERROFIN_DATABASE_TO_PORT` | port, `5432` when unset |
+| `--to-user` | `FERROFIN_DATABASE_TO_USER` | user, who has to be allowed to create tables |
+| `--to-name` | `FERROFIN_DATABASE_TO_NAME` | database, which has to exist and to be empty |
+| none | `FERROFIN_DATABASE_TO_PASSWORD` | password; it has no option, since every user of the host can read a command line |
+| `--to-password-file` | `FERROFIN_DATABASE_TO_PASSWORD_FILE` | file that holds the password instead |
+| `--to-ssl-mode` | `FERROFIN_DATABASE_TO_SSL_MODE` | TLS mode, as `FERROFIN_DATABASE_SSL_MODE` |
+| `--to-ssl-root-cert` | `FERROFIN_DATABASE_TO_SSL_ROOT_CERT` | root certificate, as `FERROFIN_DATABASE_SSL_ROOT_CERT` |
+
+They belong to this command alone: `config.toml` has no keys for them, and the server does not read
+them.
+
+- **The source is never changed, and the target gets everything or nothing.** PostgreSQL gets the
+  rows in one transaction; a new SQLite file has another name until it is whole. Before the copy is
+  kept, every table is read back and compared with the source, and any difference stops it. A copy
+  that stops exits with an error and leaves the target as it was.
+- **Stop the server first.** The command refuses a database that a server is using, on either side,
+  and a server that is started on the PostgreSQL database during the copy waits for it. It does not
+  wait without end: during a long copy it gives up with an error about the lock, and you start it
+  again.
+- **Start this release on the source once before you copy.** The command refuses a database that
+  this exact build has not started on, because that start is what brings the rows up to date.
+- **The target has to be empty.** The command creates the tables itself, so do not start a server on
+  the new database first: that adds an administrator. It never replaces a SQLite file. After a copy
+  to PostgreSQL the old file is still in the data directory, and reading it can leave a `-wal` and a
+  `-shm` file beside it; move all of them away before you copy back.
+- **A server that ran on PostgreSQL does not start on SQLite by mistake.** It leaves the file
+  `ferrofin-on-postgresql` in the data directory. While that file is there, a server without the
+  `[database]` settings, which would use the old SQLite database or make a new one, does not start
+  and says why, and the command does not copy the old database to PostgreSQL again. A finished copy
+  back to SQLite removes the file. Delete it yourself only to use the old SQLite database as it is,
+  without anything that was done on PostgreSQL.
+- **It refuses what the target cannot hold** before it copies anything, and names the table, the
+  column and the first row: text with a NUL character for PostgreSQL, a `NaN` for SQLite, a value of
+  the wrong type. Of a reference to a row that does not exist it names the table, and SQLite's
+  `PRAGMA foreign_key_check` lists the rows. Correct them in the source, with the server stopped and
+  the file backed up, then copy again. This statement replaces the NUL characters in one
+  column by `U+FFFD`, the character that stands for an unreadable one (and, in the same rows, the
+  six characters `\u0000`, should they be written out in a text):
+
+  ```sql
+  UPDATE "BaseItems"
+  SET "Overview" = json_extract(replace(json_quote("Overview"), '\u0000', '\ufffd'), '$')
+  WHERE instr("Overview", char(0)) > 0;
+  ```
+
+  SQLite cannot store `-0.0` either; it becomes `0.0`, and the command says how many there were.
+- **Tables or columns that are not Ferrofin's**, such as one a Jellyfin plugin made, are left out and
+  named when they are empty. With rows in them the command refuses, and says how to go on.
+- A text longer than about 2,700 bytes, other than an item's path, may not fit one of PostgreSQL's
+  indexes. On the way to PostgreSQL the command warns about each such column and tries; if
+  PostgreSQL refuses the row, the copy stops and names it.
+- **After the rows are in PostgreSQL the command has it collect statistics on them** (`ANALYZE`), and
+  so does a restore of a backup. Without them a list of a large library can take longer than a
+  minute. If that fails the command says so; the copy is good all the same, and PostgreSQL collects
+  them by itself within minutes.
+- Run it as the user the server runs as, who then owns the new SQLite file. Only the owner can
+  read or write that file, since it holds password hashes and tokens. After a copy as another user
+  (with `sudo`, say, or in a container that runs as root), give the file to the server's user with
+  `chown` before you start the server.
+
+Only the database is copied. Everything else, such as artwork and settings files, stays in the data
+directory, which the server needs with either database.
+
+To go back to Jellyfin you need no copy: [`export-jellyfin`](EXPORT.md#with-the-database-on-postgresql)
+reads a database on PostgreSQL itself. On either database it leaves `config.toml` out of the
+directory it makes for Jellyfin, and the settings and stored data of the plugins that Jellyfin has no
+version of (Single Sign-On, WASM plugins): Jellyfin could not read them, and they can hold passwords
+and keys.
+
+### Backups on PostgreSQL
+
+**Dashboard → Backups** works on PostgreSQL as it does on SQLite. The archive holds the database as a
+SQLite file either way, so one made on PostgreSQL restores on a server that runs on SQLite, and the
+other way round.
+
+- **A backup holds one moment of the database**, and the server goes on reading and writing
+  meanwhile. It needs free space in the data directory: twice what the tables and indexes take on
+  the PostgreSQL server, and at least 5 GiB.
+- **A restore replaces the rows of Ferrofin's tables in one transaction**, then the settings and
+  other files. If it fails or is killed while the rows go in, the database and the files stay as
+  they were, the server starts on them, and the activity log (**Dashboard → Activity**) says so. If
+  it is killed or loses PostgreSQL at the commit or after it, the server can have the backup's rows
+  and only some of its files. The activity log says so there too, and restoring the backup again
+  completes it. Until the rows are in, the PostgreSQL server holds the old and the new ones, so it
+  needs room for both.
+- **No other server may use the database during a restore**, such as the old one in a rolling update.
+  The restore waits 5 seconds for another server's connections to end, and as long for another
+  program that holds a lock on a table. Then it gives up and changes nothing.
+- **PostgreSQL takes a backup that version 1.7.0 or a later one made**, but none whose database is
+  newer than the server knows. Restore an older one on a server that runs on SQLite, start this
+  release there once, then [copy the database](#copying-the-database-to-postgresql-and-back).
+
+When the PostgreSQL database itself is lost, the server does not start on the empty one that takes
+its place, so there is no dashboard to restore from. `ferrofin-server database restore` fills that
+database from a backup. Run it with the server's own settings, and with the server stopped:
+
+```bash
+ferrofin-server --data-dir /var/lib/ferrofin database restore \
+  /var/lib/ferrofin/data/backups/ferrofin-backup-20260101-000000.zip
+```
+
+The database has to exist and to be empty; the command creates the tables. It restores the database
+alone, not the settings and other files in the backup. To bring those back as well, start the server
+afterwards and restore the same backup from the dashboard.
+
 ## Library & database
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `FERROFIN_LIBRARY_ROOTS` | none | Folders a fresh install starts with as libraries, separated by the OS path-list separator (`:` on Linux); in `config.toml`, `library_roots` is an array of paths. On the boot that creates the database's administrator, each folder becomes a library named after it (`/media/Movies` → `Movies`; a name already taken gets a number, `Movies2`), with no content type (mixed content) and Jellyfin's default library options (real-time monitoring off), both changeable in the dashboard; then one library scan starts in the background. A folder that does not exist, is not a directory or is already a library's location is skipped with a warning. Every later boot, and an adopted Jellyfin database, ignores the setting, so a library removed in the dashboard does not come back. |
-| `FERROFIN_DB_POOL` | `auto` | SQLite connection count, or `auto` (sizes to cores — the measured optimum). |
-| `FERROFIN_DB_STATEMENT_CACHE` | `150` | How many prepared statements each SQLite connection keeps, in the reader and writer pools alike. A statement the cache no longer holds is prepared again the next time it runs. Every connection keeps its own statements, so a larger cache costs memory on each connection of the pool. The `IN (…)` lists are padded to a few lengths, so a browse of a library of 3,000 movies, 250 series and 800 albums runs 146 distinct read statements: on an 8-core server, 150 holds them all, so a repeat browse prepares none again, for 6 to 13 MiB more than 100. That count was taken while a list was one statement whatever its page size; the size is now part of the statement, so each further page size a list is asked for adds one. `100` to `1024`. The `config.toml` key is `db_statement_cache`. |
+| `FERROFIN_DB_POOL` | `auto` | How many connections read the database, or `auto` (sizes to cores — the measured optimum on SQLite). |
+| `FERROFIN_DB_STATEMENT_CACHE` | `150` | How many prepared statements each database connection keeps, in the reader and writer pools alike. A statement the cache no longer holds is prepared again the next time it runs. Every connection keeps its own statements, so a larger cache costs memory on each connection of the pool. The `IN (…)` lists are padded to a few lengths, so a browse of a library of 3,000 movies, 250 series and 800 albums runs 146 distinct read statements: on an 8-core server, 150 holds them all, so a repeat browse prepares none again, for 6 to 13 MiB more than 100. That count was taken while a list was one statement whatever its page size; the size is now part of the statement, so each further page size a list is asked for adds one. `100` to `1024`. The `config.toml` key is `db_statement_cache`. |
+| `FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB` | `128` | On SQLite only: the size, in MiB, that the database's write-ahead log (the `-wal` file beside the database) is cut back to after a burst of writes made it larger. The cut comes when the log starts over: at the first write after a checkpoint has copied all of the log into the database and nothing reads the log any more. This size also roughly bounds the log's growth: once a burst takes the log past it, the server checkpoints on the writer so the log restarts near this size instead of growing without bound. The log can still pass this size while a long-lived reader holds it open, or within one large transaction (a library scan batch, a migration) that cannot restart mid-way. A smaller value gives more of the space back and restarts the log more often; a larger one keeps the file for the next burst to reuse and restarts less often. The default is Jellyfin's. The `journalsizelimit` of an adopted Jellyfin's `database.xml` is not imported: set it here. `16` to `1024` (a value outside logs a warning and the default is used). PostgreSQL ignores the setting. The `config.toml` key is `db_journal_size_limit_mib`. |
+| `FERROFIN_DB_BUSY_TIMEOUT_SECS` | `30` | On SQLite only: how many seconds a statement waits for a lock on the database before its request fails. Mostly that lock is held by another program that has the file open, or by the other version during a rolling update; the server's own maintenance can hold it too. A smaller value lets such a request fail sooner; a larger one lets it outlast a longer lock, and a write that waits holds up the ones behind it. Ferrofin's own writes take turns before they reach SQLite, and one that waits more than 30 seconds for its turn fails whatever this is set to. `5` to `120` (a value outside logs a warning and the default is used). PostgreSQL ignores the setting. The `config.toml` key is `db_busy_timeout_secs`. |
+| `FERROFIN_DB_STATISTICS_AFTER_ITEMS` | `500` | On PostgreSQL only: once a library scan has added this many items to a library, it has PostgreSQL gather statistics about all of Ferrofin's tables (`ANALYZE`), once per scan and library. The scan waits for that, about a second on a library of 38,000 items; nothing else does. Until PostgreSQL knows a library's items, the lists of artists, genres and studios can take several seconds, and other lists, item pages and home rows are slower too; its own autovacuum gets there later, a minute or more after the items came. A library that gets fewer items in a scan is left to autovacuum. `100` to `2000` (a value outside logs a warning and is clamped). SQLite ignores the setting. The `config.toml` key is `db_statistics_after_items`. |
 | `FERROFIN_ITEM_VALUES_WRITE_CHUNK` | `500` | How many items' genre, studio, tag and artist links one database transaction rewrites when a metadata edit saves many items at once: a lock set on a folder reaches every item under it, and a series', season's or album's tags and ratings reach its seasons, episodes or tracks. The server has one database writer, so a smaller value holds it for shorter stretches (other writes, such as playback progress, wait behind it) and a larger one finishes a big edit in fewer transactions. `1` writes each item's links in its own transaction, as Jellyfin's per-item saves of such an edit do. `1` to `5000` (a value outside logs a warning and is clamped). The `config.toml` key is `item_values_write_chunk`. |
 | `FERROFIN_SCAN_PROGRESS_EVERY` | built-in | Items between scan-progress log lines, `0` to `100000` (a value outside logs a warning and is clamped); `0` turns them off. |
 | `FERROFIN_PLAYBACK_METRICS_QUEUE` | `1024` | Depth of the playback-metrics write queue, in events. Each PlaybackInfo decision and playstate start/stop is handed to this queue and written by one background task, so a SQLite WAL checkpoint can never stall a playback request. A full queue drops the event with a warning rather than blocking — raise it if `playback-metrics queue full` appears in the log under a load spike. `64` to `65536` (a value outside logs a warning and is clamped); `0` means the default. Whatever this is set to, the rows the queue writes (one per decision, with its user and device) expire with the activity log: the "Optimize database" task deletes those older than the server configuration's `ActivityLogRetentionDays` (30 days by default; unset keeps them). |
@@ -553,17 +740,17 @@ and is clamped. Zero is treated as unset; defaults apply.
 
 | Variable | Purpose |
 |---|---|
-| `FERROFIN_WASM_CALL_TIMEOUT_SECS` | Per-guest-call deadline in seconds (default 30, `1` to `600`). A plugin call past the deadline is interrupted; repeated failures sideline the plugin until restart. The deadline covers the host functions the plugin calls too: `http-fetch`, the media extractions (`extract-audio`, `extract-frames`, `extract-subtitle-track`, including the wait for a decode slot) and the library reads (`query-items`, `next-up`, `media-info`) get only the time left in the call, and one cut at the deadline fails the call like any other overrun. Library writes run to completion. The `config.toml` key is `wasm_call_timeout_secs`. |
+| `FERROFIN_WASM_CALL_TIMEOUT_SECS` | Per-guest-call deadline in seconds (default 30, `1` to `600`). A plugin call past the deadline is interrupted; repeated failures sideline the plugin until restart. The deadline covers the host functions the plugin calls too: `http-fetch`, the media extractions (`extract-audio`, `extract-frames`, `extract-subtitle-track`, including the wait for a decode slot) and the library reads (`query-items`, `next-up`, `item-details`, `media-info`) get only the time left in the call, and one cut at the deadline fails the call like any other overrun. Library writes run to completion. The `config.toml` key is `wasm_call_timeout_secs`. |
 | `FERROFIN_WASM_CALL_GRACE_SECS` | How long, in seconds, a caller waits past a plugin call's deadline before the call counts as stuck (default 10, `2` to `600`). A stuck call, one blocked in a host function that does not end with the deadline, disables the plugin until restart: its caller and every call queued behind it fail, and the stuck thread is abandoned. The wait starts when the call starts running, not when it is queued. Loading a plugin at startup and validating one at install are timed the same way: a stuck plugin is skipped at startup and refused at install. The `config.toml` key is `wasm_call_grace_secs`. |
 | `FERROFIN_WASM_MEMORY_LIMIT_MB` | Per-plugin linear-memory cap in MiB (default 128, `16` to `4096`). A `memory.grow` ceiling, never a reservation — small plugins use a few MiB. Also caps `http-fetch` response bodies. |
-| `FERROFIN_WASM_EVENT_QUEUE_CAPACITY` | Per-plugin event queue depth (default 256, `16` to `65536`). A full queue drops events for that plugin only. Requests to a plugin's own URL space (`/Plugins/{id}/web/…`) may hold at most half of it, queued or running; past that, or when the queue is full, they get `503` at once instead of waiting. |
+| `FERROFIN_WASM_EVENT_QUEUE_CAPACITY` | Per-plugin event queue depth (default 256, `16` to `65536`). A full queue drops events for that plugin only. Requests to a plugin's own URL space (`/Plugins/{id}/web/…`) may hold at most half of it, queued or running, and those without a sign-in at most half of that half (64 by default); past that, or when the queue is full, they get `503` at once instead of waiting. |
 | `FERROFIN_WASM_STATE_LIMIT_MB` | Per-plugin key/value state cap in MiB (default 8, `1` to `256`). Settings and cursors fit easily; raise for stats-heavy plugins (e.g. playback reporting). Each plugin's state is also kept parsed in memory while the server runs (roughly twice the logical bytes when values dominate, since they are hex-encoded, plus per-entry overhead), so raising the cap raises that too. |
 | `FERROFIN_WASM_IMAGE_DOWNLOAD_MB` | Cap on one plugin-artwork download in MiB (default 20, `1` to `256`). Posters/backdrops are single-digit MiB; anything larger is not artwork. |
 | `FERROFIN_WASM_IMAGE_TIMEOUT_SECS` | Wall-clock bound on one plugin-artwork download in seconds (default 30, `5` to `300`). A CDN GET, not a transfer job. |
 | `FERROFIN_WASM_WRITE_CONTENT_MB` | Cap on one plugin `write-lyrics`/`write-subtitles` payload in MiB (default 2, `1` to `64`). Settings-class writes, not media. |
 | `FERROFIN_WASM_SUBTITLE_EXTRACT_MB` | Cap on one plugin-extracted subtitle track in MiB (default 10, `1` to `128`). Generous for SRT text. |
 | `FERROFIN_WASM_ANALYSIS_CONCURRENCY` | Concurrent media-decode budget shared by all analysis plugins (`extract-audio`/`extract-frames`). Default: a quarter of the visible cores, at least one — analysis must never starve transcodes; a small NAS may want `1`, a big host more. `1` to `64`. |
-| `FERROFIN_WASM_PRIVATE_HTTP_ALLOW` | Plugins allowed to `http-fetch` private/loopback/link-local destinations: comma-separated plugin UUIDs, or `*` for all. Default: denied for every plugin (public destinations are always allowed). Plugin UUIDs appear in `/Plugins` and the load log line. (Accepting plugin names here is a planned improvement.) |
+| `FERROFIN_WASM_PRIVATE_HTTP_ALLOW` | The private, loopback and link-local destinations plugins may `http-fetch`, comma-separated. `<plugin id>=<destination>` allows one plugin one destination, in the form `FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW` takes: a host name (`nas.lan`), an address (`192.168.1.20`) or a network in CIDR form (`192.168.1.0/24`); repeat the id for each further one (`<id>=nas.lan,<id>=10.0.0.5`). The plugin need not declare a host or private address listed for it. A listed name is opened at whatever address it has; a listed address or network opens private addresses only, however wide it is. A name that only resolves to listed addresses must be one it declares, and every private address the name has must be listed. A plugin id alone allows that plugin every destination, public ones included, whatever it declares, and `*` allows every plugin that. An entry of any other form logs a warning and allows nothing. Default: denied for every plugin, which then reaches only the public destinations it declares. Plugin ids appear in `/Plugins` and the load log line. (Accepting plugin names here is a planned improvement.) |
 | `FERROFIN_MAX_PLUGIN_DOWNLOAD_MB` | Size cap, in MiB, on a plugin downloaded from a plugin repository during an install (default 128, sized for interpreter-language guests that bundle their runtime; `8` to `1024`). An abuse guard, not a tuning knob: a larger download is refused. `0` means the default. |
 
 ## Build- and test-time only

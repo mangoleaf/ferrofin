@@ -41,8 +41,8 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{LibraryManager, SelfWrite, SelfWriteGuard, VirtualFolderManager};
 use ferrofin_traits::persistence::{MediaStreamQuery, MediaStreamRepository};
 use ferrofin_traits::subtitles::{
-    ProviderLogin, SubtitleManager, SubtitleMediaType, SubtitleProvider, SubtitleResponse,
-    SubtitleSearchRequest, is_rate_limit_exceeded,
+    ProviderLogin, SUBTITLE_FORMATS, SubtitleManager, SubtitleMediaType, SubtitleProvider,
+    SubtitleResponse, SubtitleSearchRequest, is_rate_limit_exceeded,
 };
 
 use crate::db_error::media_stream_type_disc;
@@ -450,16 +450,11 @@ async fn write_sidecar(
     }
 }
 
-/// `NamingOptions.SubtitleFileExtensions` at the pinned upstream revision.
-const SUBTITLE_EXTENSIONS: &[&str] = &[
-    "ass", "mks", "sami", "smi", "srt", "ssa", "sub", "sup", "vtt",
-];
-
 /// Validates the format before using it as a filename extension. Upstream
 /// accepts these names case-insensitively without trimming or adding a dot.
 fn subtitle_extension(format: &str) -> Result<String, ServiceError> {
     let extension = format.to_ascii_lowercase();
-    if SUBTITLE_EXTENSIONS.contains(&extension.as_str()) {
+    if SUBTITLE_FORMATS.contains(&extension.as_str()) {
         Ok(extension)
     } else {
         Err(ServiceError::invalid_input(format!(
@@ -788,6 +783,7 @@ async fn settle_unlink(
 #[cfg(test)]
 mod tests {
     use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
+    use ferrofin_db::sql;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::MediaStreamType;
     use ferrofin_traits::persistence::{ItemPersistenceService as _, MediaStreamRepository};
@@ -846,7 +842,7 @@ mod tests {
     /// so each test doesn't add its own raw query (the ferrofin-db sql_boundary
     /// ratchet counts them).
     async fn set_item_path(db: &Database, item: Uuid, media: &std::path::Path) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Path" = ?1 WHERE "Id" = ?2"#)
             .bind(media.to_str().unwrap())
             .bind(guid_to_db(item))
             .execute(db.writer())
@@ -1333,7 +1329,7 @@ mod tests {
         response.language = "pt-BR".to_owned();
         response.is_forced = true;
         response.is_hearing_impaired = true;
-        for extension in SUBTITLE_EXTENSIONS {
+        for extension in SUBTITLE_FORMATS {
             response.format = extension.to_ascii_uppercase();
             assert_eq!(
                 sidecar_name("/library/movie/Movie.mkv", &response).unwrap(),

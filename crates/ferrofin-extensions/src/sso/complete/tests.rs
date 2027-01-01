@@ -340,7 +340,7 @@ async fn each_account_rule_refuses_with_its_message_and_an_activity_entry(
 
 /// B7: a sign-in refused at the callback, before any account is known,
 /// writes the `AuthenticationFailed` entry a refused password sign-in does,
-/// named by the identity's username claim, or by the provider when the
+/// and is announced as one, named by the identity's username claim, or by the provider when the
 /// callback fails its checks (no identity is verified), with the caller's
 /// address.
 #[rstest::rstest]
@@ -360,6 +360,15 @@ async fn each_callback_refusal_writes_an_activity_entry(
     if let Some(local) = local {
         harness.users.create_user(local).await.expect("created");
     }
+    let announced = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&announced);
+    harness.events.subscribe(
+        ferrofin_traits::events::AUTHENTICATION_FAILED,
+        Arc::new(move |payload: &str| {
+            sink.lock().unwrap().push(payload.to_owned());
+            ferrofin_traits::events::consumer_done()
+        }),
+    );
     let started = harness.start().await;
     let mut callback = harness.callback(&started).await;
     if tampered {
@@ -376,6 +385,10 @@ async fn each_callback_refusal_writes_an_activity_entry(
     assert_eq!(log.len(), 1, "{log:?}");
     assert_eq!(log[0].name, format!("Failed login attempt from {named}"));
     assert_eq!(log[0].type_, "AuthenticationFailed");
+    assert_eq!(
+        *announced.lock().unwrap(),
+        [serde_json::json!({ "UserName": named }).to_string()]
+    );
     assert_eq!(log[0].user_id, Uuid::nil(), "no account is known");
     assert_eq!(
         log[0].short_overview.as_deref(),

@@ -123,7 +123,7 @@ async fn save_and_return(
 ) -> Result<Json<UserItemDataDto>, ApiError> {
     state
         .user_data
-        .save_user_data_with_reason(user_id, item_id, update, reason)
+        .save_user_data_with_reason(user_id, item_id, update, false, reason)
         .await?;
     let dto = state
         .user_data

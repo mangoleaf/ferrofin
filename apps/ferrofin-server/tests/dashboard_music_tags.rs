@@ -64,15 +64,17 @@ impl Api {
         }
     }
 
-    /// Polls the song until it has these tags and, when given, this
-    /// `MusicBrainzAlbum` id, which the scan writes after the tags.
+    /// The item once a refresh has written these tags, and `album_id` as its
+    /// `MusicBrainzAlbum`. One answer comes from several reads, the ids before
+    /// the artists, so during a refresh it can hold the new artists and the
+    /// old ids.
     async fn await_tags(
         &self,
         id: &str,
         artists: &[&str],
         album_artists: &[&str],
         genres: &[&str],
-        release: Option<&str>,
+        album_id: Option<&str>,
     ) -> Value {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -88,13 +90,13 @@ impl Api {
             if item["Artists"] == json!(artists)
                 && album_names == album_artists
                 && item["Genres"] == json!(genres)
-                && release.is_none_or(|id| item["ProviderIds"]["MusicBrainzAlbum"] == id)
+                && album_id.is_none_or(|id| item["ProviderIds"]["MusicBrainzAlbum"] == id)
             {
                 return item;
             }
             assert!(
                 Instant::now() < deadline,
-                "expected {artists:?}/{album_artists:?}/{genres:?}/{release:?}: {item}"
+                "expected {artists:?}/{album_artists:?}/{genres:?}/{album_id:?}: {item}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -291,9 +293,9 @@ async fn saved_artist_and_delimiter_options_change_http_music_metadata_without_r
         )
         .await;
         api.post(&refresh, &Value::Null).await;
-        let release =
+        let album_id =
             (custom && delimiters.contains(&";")).then_some("11111111-1111-4111-8111-111111111111");
-        api.await_tags(id, &artists, &album_artists, &genres, release)
+        api.await_tags(id, &artists, &album_artists, &genres, album_id)
             .await;
     }
     api.post("/System/Shutdown", &Value::Null).await;

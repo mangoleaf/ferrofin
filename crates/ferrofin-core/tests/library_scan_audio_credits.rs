@@ -17,6 +17,9 @@ use ferrofin_core::{
     FerrofinMediaStreamRepository, FerrofinVirtualFolderManager, LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{record_table_writes, record_writes, take_writes};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, MediaStreamType, Video3DFormat};
@@ -116,8 +119,7 @@ async fn harness() -> Harness {
     std::fs::create_dir_all(&album).unwrap();
     let track = album.join("01 Song.mp3");
     std::fs::write(&track, b"").unwrap();
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -201,7 +203,7 @@ impl Harness {
 
     async fn track_id(&self) -> Uuid {
         let id: String =
-            sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%Audio.Audio'"#)
+            sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%Audio.Audio'"#)
                 .fetch_one(self.db.pool())
                 .await
                 .expect("the scanned track");
@@ -209,7 +211,7 @@ impl Harness {
     }
 
     async fn album_id(&self) -> Uuid {
-        let id: String = sqlx::query_scalar(
+        let id: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%Audio.MusicAlbum'"#,
         )
         .fetch_one(self.db.pool())
@@ -221,7 +223,7 @@ impl Harness {
     /// The album's credit rows as Jellyfin stores them: name, type,
     /// `ListOrder`, `SortOrder` and `Role`, in `ListOrder`.
     async fn album_credits(&self) -> Vec<(String, String, i64, Option<i64>, String)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT p."Name", p."PersonType", m."ListOrder", m."SortOrder", m."Role"
                FROM "PeopleBaseItemMap" m JOIN "Peoples" p ON p."Id" = m."PeopleId"
                WHERE m."ItemId" = ?1 ORDER BY m."ListOrder""#,
@@ -300,7 +302,7 @@ async fn a_cast_lock_keeps_the_stored_credits() {
 
     // Lock Cast, then re-tag.
     let id = h.track_id().await;
-    sqlx::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (?1, ?2)"#)
+    sql::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (?1, ?2)"#)
         .bind(ferrofin_db::enums::metadata_field::to_i32(
             ferrofin_model::entities::MetadataField::Cast,
         ))
@@ -320,24 +322,13 @@ async fn a_cast_lock_keeps_the_stored_credits() {
 /// credit row and every new `Peoples` row is counted, a delete-and-reinsert of
 /// identical rows included.
 async fn audit_credit_writes(h: &Harness) {
-    sqlx::raw_sql(
-        r#"CREATE TABLE "Writes" ("TableName" TEXT);
-           CREATE TRIGGER "MapInsert" AFTER INSERT ON "PeopleBaseItemMap" BEGIN INSERT INTO "Writes" VALUES ('map'); END;
-           CREATE TRIGGER "MapUpdate" AFTER UPDATE ON "PeopleBaseItemMap" BEGIN INSERT INTO "Writes" VALUES ('map'); END;
-           CREATE TRIGGER "MapDelete" AFTER DELETE ON "PeopleBaseItemMap" BEGIN INSERT INTO "Writes" VALUES ('map'); END;
-           CREATE TRIGGER "PeopleInsert" AFTER INSERT ON "Peoples" BEGIN INSERT INTO "Writes" VALUES ('people'); END;"#,
-    )
-    .execute(h.db.pool())
-    .await
-    .unwrap();
+    record_table_writes(&h.db, "PeopleBaseItemMap", "NULL").await;
+    record_writes(&h.db, r#"INSERT ON "Peoples""#, "TRUE", "NULL").await;
 }
 
-/// The writes counted since [`audit_credit_writes`].
-async fn credit_writes(h: &Harness) -> i64 {
-    sqlx::query_scalar(r#"SELECT count(*) FROM "Writes""#)
-        .fetch_one(h.db.pool())
-        .await
-        .unwrap()
+/// The writes counted since [`audit_credit_writes`], or since the last call.
+async fn credit_writes(h: &Harness) -> usize {
+    take_writes(&h.db).await.len()
 }
 
 /// A scan of the unchanged library: nothing created or updated, nothing probed.
@@ -376,14 +367,13 @@ async fn every_album_refresh_credits_its_album_artists_then_its_artists() {
     assert_eq!(h.album_credits().await, expected);
 
     // An adopted 10.11 database: no artist credit and no artist `Peoples` row.
-    sqlx::raw_sql(
+    for delete in [
         r#"DELETE FROM "PeopleBaseItemMap" WHERE "PeopleId" IN
-             (SELECT "Id" FROM "Peoples" WHERE "PersonType" IN ('Artist', 'AlbumArtist'));
-           DELETE FROM "Peoples" WHERE "PersonType" IN ('Artist', 'AlbumArtist');"#,
-    )
-    .execute(h.db.pool())
-    .await
-    .unwrap();
+             (SELECT "Id" FROM "Peoples" WHERE "PersonType" IN ('Artist', 'AlbumArtist'))"#,
+        r#"DELETE FROM "Peoples" WHERE "PersonType" IN ('Artist', 'AlbumArtist')"#,
+    ] {
+        sql::query(delete).execute(h.db.writer()).await.unwrap();
+    }
     audit_credit_writes(&h).await;
     unchanged_rescan(&h).await;
     assert_eq!(
@@ -391,13 +381,15 @@ async fn every_album_refresh_credits_its_album_artists_then_its_artists() {
         expected,
         "an unchanged album is credited"
     );
-    let written = credit_writes(&h).await;
-    assert!(written > 0, "the audit counts the credits just written");
+    assert!(
+        credit_writes(&h).await > 0,
+        "the audit counts the credits just written"
+    );
 
     unchanged_rescan(&h).await;
     assert_eq!(
         credit_writes(&h).await,
-        written,
+        0,
         "nothing to change, nothing written"
     );
     assert_eq!(h.album_credits().await, expected);
@@ -452,7 +444,7 @@ async fn an_artist_nfo_credits_nobody() {
     )
     .unwrap();
     h.scanner.scan_all().await.unwrap();
-    let (artist, overview): (String, Option<String>) = sqlx::query_as(
+    let (artist, overview): (String, Option<String>) = sql::query_as(
         r#"SELECT "Id", "Overview" FROM "BaseItems" WHERE "Type" LIKE '%Audio.MusicArtist'"#,
     )
     .fetch_one(h.db.pool())
@@ -479,7 +471,7 @@ async fn an_artist_nfo_credits_nobody() {
         Vec::<String>::new(),
         "the artist is credited with nobody"
     );
-    let named: Vec<String> = sqlx::query_scalar(
+    let named: Vec<String> = sql::query_scalar(
         r#"SELECT "Name" FROM "Peoples" WHERE "Name" IN ('Nfo Actor', 'Nfo Director')"#,
     )
     .fetch_all(h.db.pool())

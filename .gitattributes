@@ -3,3 +3,5 @@
 # and renders about.hbs, whose lines would otherwise end CRLF among the LF license texts.
 *.sh text eol=lf
 about.hbs text eol=lf
+# Written by scripts/ffmpeg-notices.sh: GitHub folds it in diffs.
+contrib/appimage/FFMPEG-NOTICES.txt linguist-generated

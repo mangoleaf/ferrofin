@@ -57,7 +57,8 @@
       (i32.store (i32.const 580) (i32.const 7))
       i32.const 576)
 
-    ;; tasks: () -> list<task-descriptor>; one element of 4 strings at 640
+    ;; tasks: () -> list<task-descriptor>; two elements of 40 bytes at 640:
+    ;; 4 strings, then the default triggers, which stay ptr 0 and len 0
     (func (export "tasks") (result i32)
       (i32.store (i32.const 640) (i32.const 144))
       (i32.store (i32.const 644) (i32.const 5))
@@ -67,18 +68,18 @@
       (i32.store (i32.const 660) (i32.const 7))
       (i32.store (i32.const 664) (i32.const 192))
       (i32.store (i32.const 668) (i32.const 4))
-      ;; element 2 (contiguous at 672): the always-ok task
-      (i32.store (i32.const 672) (i32.const 352))
-      (i32.store (i32.const 676) (i32.const 2))
-      (i32.store (i32.const 680) (i32.const 360))
-      (i32.store (i32.const 684) (i32.const 4))
-      (i32.store (i32.const 688) (i32.const 368))
-      (i32.store (i32.const 692) (i32.const 9))
-      (i32.store (i32.const 696) (i32.const 192))
-      (i32.store (i32.const 700) (i32.const 4))
-      (i32.store (i32.const 704) (i32.const 640))
-      (i32.store (i32.const 708) (i32.const 2))
-      i32.const 704)
+      ;; element 2 (contiguous at 680): the always-ok task
+      (i32.store (i32.const 680) (i32.const 352))
+      (i32.store (i32.const 684) (i32.const 2))
+      (i32.store (i32.const 688) (i32.const 360))
+      (i32.store (i32.const 692) (i32.const 4))
+      (i32.store (i32.const 696) (i32.const 368))
+      (i32.store (i32.const 700) (i32.const 9))
+      (i32.store (i32.const 704) (i32.const 192))
+      (i32.store (i32.const 708) (i32.const 4))
+      (i32.store (i32.const 720) (i32.const 640))
+      (i32.store (i32.const 724) (i32.const 2))
+      i32.const 720)
 
     ;; config-pages: () -> list<config-page>; one element (name ptr/len,
     ;; content ptr/len, enable-in-main-menu bool) at 960, list pair at 984
@@ -92,9 +93,12 @@
       (i32.store (i32.const 988) (i32.const 1))
       i32.const 984)
 
-    ;; run-task: (string) -> result<_, string>
-    ;; ret area: tag @768, err ptr @772, err len @776
-    (func (export "run-task") (param $ptr i32) (param $len i32) (result i32)
+    ;; run-task: (string, option<string>) -> result<task-step, string>
+    ;; ret area: tag @768, then err ptr @772 and len @776, or the step: tag
+    ;; @772 (0 is done), percent @776, cursor ptr @780 and len @784
+    (func (export "run-task")
+      (param $ptr i32) (param $len i32) (param $more i32) (param $cptr i32) (param $clen i32)
+      (result i32)
       ;; "ok" (len 2) -> ok
       (if (i32.eq (local.get $len) (i32.const 2))
         (then
@@ -141,9 +145,9 @@
       (i32.store (i32.const 776) (i32.const 6))
       i32.const 768)
 
-    ;; metadata-lookup: (item-summary, list) -> result<option<metadata-result>, string>
-    ;; item-summary's flat size now exceeds 16, so the canonical ABI passes
-    ;; the args INDIRECTLY: one pointer to the arg area. We ignore the args.
+    ;; metadata-lookup: (metadata-request) -> result<option<metadata-result>, string>
+    ;; The request's flat size exceeds 16, so the canonical ABI passes it
+    ;; INDIRECTLY: one pointer to it. We ignore it.
     ;; Always ok(none): result tag 0 @832, option tag 0 @840 (payload is
     ;; 8-aligned because metadata-result carries an f64).
     (func (export "metadata-lookup")
@@ -195,7 +199,7 @@
       (i32.store (i32.const 1176) (i32.const 0))
       i32.const 1168)
 
-    ;; remote-images: (item-summary) -> result<list<image-candidate>, string>;
+    ;; remote-images: (metadata-request) -> result<list<image-candidate>, string>;
     ;; args indirect like scan-media; always ok([]). Ret area @1216:
     ;; tag ok, list ptr/len 0.
     (func (export "remote-images") (param i32) (result i32)
@@ -203,6 +207,24 @@
       (i32.store (i32.const 1220) (i32.const 0))
       (i32.store (i32.const 1224) (i32.const 0))
       i32.const 1216)
+
+    ;; declared-access: () -> list<string>; every group. Static data: the
+    ;; list's ptr/len at 3056, its (ptr, len) pairs at 3072, the names at 3200.
+    (data (i32.const 3056) "\00\0c\00\00\09\00\00\00")
+    (data (i32.const 3072) "\80\0c\00\00\12\00\00\00\92\0c\00\00\05\00\00\00\97\0c\00\00\0b\00\00\00\a2\0c\00\00\11\00\00\00\b3\0c\00\00\08\00\00\00\bb\0c\00\00\09\00\00\00\c4\0c\00\00\0a\00\00\00\ce\0c\00\00\0b\00\00\00\d9\0c\00\00\0d\00\00\00")
+    (data (i32.const 3200) "library-backgroundusersnow-playingwatch-state-writemessagesown-listspage-rulesweb-scriptsmedia-content")
+    (func (export "declared-access") (result i32)
+      i32.const 3056)
+
+    ;; web-access: () -> list<web-access-rule>; "/admin" is for administrators
+    ;; (2), "/members" for signed-in users (1). Static data: the list's
+    ;; ptr/len at 3440, its (ptr, len, access) triples at 3456, the paths at
+    ;; 3520.
+    (data (i32.const 3440) "\80\0d\00\00\02\00\00\00")
+    (data (i32.const 3456) "\c0\0d\00\00\06\00\00\00\02\00\00\00\c6\0d\00\00\08\00\00\00\01\00\00\00")
+    (data (i32.const 3520) "/admin/members")
+    (func (export "web-access") (result i32)
+      i32.const 3440)
 
     ;; handle-request: (plugin-request) -> plugin-response
     ;; plugin-request flattens to exactly 16 params (the direct-passing
@@ -246,9 +268,21 @@
     (field "id" string) (field "name" string)
     (field "version" string) (field "description" string)))
   (export $descriptor "plugin-descriptor" (type $descriptor0))
+  (type $day0 (enum "sunday" "monday" "tuesday" "wednesday" "thursday" "friday" "saturday"))
+  (export $day "weekday" (type $day0))
+  (type $wtime0 (record (field "day" $day) (field "minute" u32)))
+  (export $wtime "weekly-time" (type $wtime0))
+  (type $trigger0 (variant
+    (case "interval" u32) (case "daily" u32) (case "weekly" $wtime) (case "startup")))
+  (export $trigger "task-trigger" (type $trigger0))
+  (type $cont0 (record (field "percent" f32) (field "cursor" string)))
+  (export $cont "task-continuation" (type $cont0))
+  (type $step0 (variant (case "done") (case "more" $cont)))
+  (export $step "task-step" (type $step0))
   (type $task0 (record
     (field "id" string) (field "name" string)
-    (field "description" string) (field "category" string)))
+    (field "description" string) (field "category" string)
+    (field "default-triggers" (list $trigger))))
   (export $task "task-descriptor" (type $task0))
   (type $page0 (record
     (field "name" string) (field "content" (list u8))
@@ -266,7 +300,32 @@
     (field "is-folder" bool)
     (field "played" (option bool))
     (field "is-favorite" (option bool))
-    (field "playback-position-ticks" (option s64))))
+    (field "playback-position-ticks" (option s64))
+    (field "play-count" (option s32))
+    (field "last-played-date" (option string))
+    (field "likes" (option bool))
+    (field "artists" (list string))
+    (field "album-artists" (list string))
+    (field "album" (option string))
+    (field "index-number" (option s32))
+    (field "index-number-end" (option s32))
+    (field "parent-index-number" (option s32))
+    (field "tags" (list string))
+    (field "provider-ids" (list (tuple string string)))
+    (field "media-type" (option string))
+    (field "overview" (option string))
+    (field "tagline" (option string))
+    (field "official-rating" (option string))
+    (field "critic-rating" (option f64))
+    (field "original-title" (option string))
+    (field "sort-name" (option string))
+    (field "studios" (list string))
+    (field "series-id" (option string))
+    (field "series-name" (option string))
+    (field "season-id" (option string))
+    (field "season-name" (option string))
+    (field "episode-title" (option string))
+    (field "is-missing" bool)))
   (export $item "item-summary" (type $item0))
   (type $req0 (record
     (field "method" string) (field "path" string) (field "query" string)
@@ -281,19 +340,36 @@
     (field "body" (list u8))))
   (export $resp "plugin-response" (type $resp0))
   (type $pd0 (record
-    (field "name" string) (field "supported-kinds" (list string))))
+    (field "name" string) (field "supported-kinds" (list string))
+    (field "image-types" (list string))))
   (export $pd "provider-descriptor" (type $pd0))
   (type $wt0 (record
     (field "path-pattern" string) (field "search" string)
     (field "replace" string)))
   (export $wt "web-transform" (type $wt0))
+  (type $pa0 (enum "anonymous" "signed-in" "administrator"))
+  (export $pa "page-access" (type $pa0))
+  (type $war0 (record (field "path-prefix" string) (field "access" $pa)))
+  (export $war "web-access-rule" (type $war0))
+  (type $person0 (record
+    (field "name" string) (field "role" (option string)) (field "kind" string)
+    (field "provider-ids" (list (tuple string string)))
+    (field "image-url" (option string))))
+  (export $person "credited-person" (type $person0))
+  (type $mreq0 (record
+    (field "item" $item) (field "language" string) (field "country" string)
+    (field "series-provider-ids" (list (tuple string string)))))
+  (export $mreq "metadata-request" (type $mreq0))
   (type $meta0 (record
     (field "overview" (option string)) (field "production-year" (option s32))
     (field "community-rating" (option f64)) (field "genres" (list string))
     (field "provider-ids" (list (tuple string string)))
     (field "tagline" (option string)) (field "studios" (list string))
     (field "tags" (list string)) (field "official-rating" (option string))
-    (field "end-date" (option string))))
+    (field "end-date" (option string))
+    (field "name" (option string)) (field "original-title" (option string))
+    (field "sort-name" (option string)) (field "premiere-date" (option string))
+    (field "critic-rating" (option f64)) (field "people" (list $person))))
   (export $meta "metadata-result" (type $meta0))
   (type $ic0 (record
     (field "kind" string) (field "url" string)
@@ -320,20 +396,25 @@
       (realloc (core func $i "realloc")) string-encoding=utf8))
   (func $declared-egress (result (list string))
     (canon lift (core func $i "declared-egress") (memory (core memory $i "memory")) string-encoding=utf8))
+  (func $declared-access (result (list string))
+    (canon lift (core func $i "declared-access") (memory (core memory $i "memory")) string-encoding=utf8))
+  (func $web-access (result (list $war))
+    (canon lift (core func $i "web-access") (memory (core memory $i "memory")) string-encoding=utf8))
   (func $handle-request (param "request" $req) (result $resp)
     (canon lift (core func $i "handle-request") (memory (core memory $i "memory"))
       (realloc (core func $i "realloc")) string-encoding=utf8))
-  (func $run-task (param "task-id" string) (result (result (error string)))
+  (func $run-task (param "task-id" string) (param "cursor" (option string))
+    (result (result $step (error string)))
     (canon lift (core func $i "run-task") (memory (core memory $i "memory"))
       (realloc (core func $i "realloc")) string-encoding=utf8))
   (func $on-event (param "event-name" string) (param "event-json" string)
     (canon lift (core func $i "on-event") (memory (core memory $i "memory"))
       (realloc (core func $i "realloc")) string-encoding=utf8))
-  (func $remote-images (param "item" $item) (result (result (list $ic) (error string)))
+  (func $remote-images (param "request" $mreq) (result (result (list $ic) (error string)))
     (canon lift (core func $i "remote-images") (memory (core memory $i "memory"))
       (realloc (core func $i "realloc")) string-encoding=utf8))
   (func $metadata-lookup
-    (param "item" $item) (param "provider-ids" (list (tuple string string)))
+    (param "request" $mreq)
     (result (result (option $meta) (error string)))
     (canon lift (core func $i "metadata-lookup") (memory (core memory $i "memory"))
       (realloc (core func $i "realloc")) string-encoding=utf8))
@@ -347,6 +428,8 @@
   (export "scan-targets" (func $scan-targets))
   (export "scan-media" (func $scan-media))
   (export "declared-egress" (func $declared-egress))
+  (export "declared-access" (func $declared-access))
+  (export "web-access" (func $web-access))
   (export "handle-request" (func $handle-request))
   (export "run-task" (func $run-task))
   (export "on-event" (func $on-event))

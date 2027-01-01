@@ -7,7 +7,6 @@
 use std::io::{Read as _, Write as _};
 use std::sync::{Arc, Mutex};
 
-use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_providers::rate_limit::count_request_failures;
 
@@ -93,8 +92,7 @@ fn tvdb_stand_in() -> (String, Arc<Mutex<Vec<String>>>) {
 /// display order reads as none), and a cache recording series 5 as the
 /// series `SERIES`'s TheTVDB id.
 async fn scanner(base: &str) -> (LibraryScanner, ArtworkCache) {
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = crate::test_support::test_db().await;
     let tmp = tempfile::tempdir().unwrap();
     let vf = Arc::new(FerrofinVirtualFolderManager::new(tmp.path().join("views")));
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db));

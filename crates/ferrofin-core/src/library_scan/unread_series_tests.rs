@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_providers::rate_limit::count_request_failures;
 
@@ -16,8 +15,7 @@ use crate::virtual_folder_manager::FerrofinVirtualFolderManager;
 
 #[tokio::test]
 async fn an_unreadable_series_counts_no_failure_against_its_children() {
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = crate::test_support::test_db().await;
     let tmp = tempfile::tempdir().unwrap();
     let vf = Arc::new(FerrofinVirtualFolderManager::new(tmp.path().join("views")));
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
@@ -62,8 +60,7 @@ async fn an_unreadable_series_counts_no_failure_against_its_children() {
 /// upstream's lookup has no series ids without a series.
 #[tokio::test]
 async fn an_unreadable_series_asks_tmdb_nothing_for_its_episodes() {
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = crate::test_support::test_db().await;
     let tmp = tempfile::tempdir().unwrap();
     let vf = Arc::new(FerrofinVirtualFolderManager::new(tmp.path().join("views")));
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));

@@ -62,7 +62,8 @@ import soak
 GATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate.toml")
 ORACLE = "jellyfin"
 ORACLE_LABEL = "Jellyfin reference"
-SERVERS = [("jellyfin", "Jellyfin"), ("ferrofin", "Ferrofin")]
+#: `ferrofin-postgres` is the same Ferrofin on a PostgreSQL of its own (`run.sh --servers`).
+SERVERS = [("jellyfin", "Jellyfin"), ("ferrofin", "Ferrofin"), ("ferrofin-postgres", "Ferrofin on PostgreSQL")]
 SCREENS = ["home", "movies", "detail", "series", "search", "playback"]
 #: The load levels a run may contain, lightest first. A run that skipped one (`--only`)
 #: has no entry for it in `windows.json`, and the renderers drop the level.
@@ -686,6 +687,8 @@ def image_id(d):
 def server_label(d, server):
     if server == "ferrofin":
         return "Ferrofin"
+    if server == "ferrofin-postgres":
+        return f"Ferrofin on PostgreSQL {(load(os.path.join(d, 'database.json')) or {}).get('version', '(version unknown)')}"
     info = load(os.path.join(d, "system-info.json")) or {}
     if info.get("Version"):
         return f"Jellyfin {info['Version']}"
@@ -695,6 +698,14 @@ def server_label(d, server):
     if "@" not in ref and ":" in ref.rsplit("/", 1)[-1] and not ref.startswith("sha256:"):
         return "Jellyfin " + ref.rsplit(":", 1)[-1]
     return "Jellyfin (version unknown)"
+
+
+def database_note(m):
+    """What a Ferrofin on PostgreSQL ran on in each run and how its database was filled, None without one."""
+    docs = [(i, load(os.path.join(run, "ferrofin-postgres", "database.json"))) for i, run in enumerate(m["runs"], 1)]
+    return " ".join(f"Run {i}: {d['image']} on the server's own cores, filled from the scanned SQLite database by "
+                    f"`database copy` in {d['copy_s']:.1f} s and then vacuumed in {d['vacuum_s']:.1f} s, both before anything was "
+                    "timed; its memory is Ferrofin's and PostgreSQL's together." for i, d in docs if d) or None
 
 
 def incompatible(runs, compare_builds=False):
@@ -709,7 +720,7 @@ def incompatible(runs, compare_builds=False):
         # A missing server is incomplete evidence, not a different build.
         if len({frozenset(run_levels(d)) for d in present}) > 1:
             issues.append(f"{k} load levels")
-        if not (compare_builds and k == "ferrofin") and len({image_id(d) for d in present}) > 1:
+        if not (compare_builds and k.startswith("ferrofin")) and len({image_id(d) for d in present}) > 1:
             issues.append(f"{k} image")
         if k != "ferrofin" and len({server_label(d, k) for d in present}) > 1:
             issues.append(f"{k} reported version")
@@ -1012,7 +1023,7 @@ def cpu_tables(m):
             if window != "steady":
                 per_screen.append((label, costs))
                 for reference, reference_label in m["servers"]:
-                    if reference == "ferrofin":
+                    if reference != ORACLE:
                         continue
                     base = numeric_costs.get(reference)
                     ratios = {}
@@ -1216,6 +1227,8 @@ def render_md(m):
       f"and note `n` says why. `X.Y× faster` compares the cell with {oracle_label} on the same row. It is "
       "shown on flagged cells too — the note says the two servers did not do identical work, so read it as "
       "an indication rather than a like-for-like result.\n")
+    if note := database_note(m):
+        p(f"PostgreSQL. {note}\n")
     head = "| {} | " + " | ".join(f"{label} p50 / p95 / p99 ms (err)" for _, label in servers) + " |\n|" + "---|" * (len(servers) + 1)
     for level, lv in m["levels"].items():
         p(f"### Latency — {level} ({lv['rate']} screens/s)\n")
@@ -1351,7 +1364,7 @@ h3{font:600 12.5px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;text-transf
 .stat .val .ratio::before,.stat .val .delta::before{content:"\\A";white-space:pre}
 .stat .val sup.fn{font-size:11.5px}
 .stat .unit{font-size:12px;color:var(--muted);margin-left:4px}
-.stat.ferrofin .val{color:var(--accent-ink)}
+.stat.ferrofin .val,.stat.ferrofin-postgres .val{color:var(--accent-ink)}
 .stat .ratio,.ratio{font:12px ui-monospace,"SF Mono",Menlo,Consolas,monospace;color:var(--muted);margin-left:6px;white-space:nowrap}
 .ratio.win{color:var(--good);font-weight:600}
 .ratio.provisional,.delta.provisional{color:var(--flag);font-style:italic;font-weight:500}
@@ -1362,7 +1375,7 @@ h3{font:600 12.5px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;text-transf
 table{border-collapse:collapse;width:100%;font-size:13.5px}
 th,td{padding:8px 12px;border-bottom:1px solid var(--rule-soft);text-align:left;vertical-align:top}
 thead th{font:600 11.5px/1.3 system-ui,-apple-system,"Segoe UI",sans-serif;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);border-bottom:1px solid var(--rule)}
-thead th.ferrofin{color:var(--accent-ink)}
+thead th.ferrofin,thead th.ferrofin-postgres{color:var(--accent-ink)}
 tbody th{font-weight:500;white-space:nowrap}
 td.num{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
 .p50{font-weight:500}.tail{color:var(--muted)}
@@ -1683,6 +1696,8 @@ def render_html(m, base=None, picker="", gate=None, verdicts=None):
              + (f" · Jellyfin oracle {e(o['tag'])} ({e(o['image'])})" if (o := meta.get("oracle")) else "")
              + (f" — {e(o['note'])}" if o and o.get("note") else "")
              + (f" · baseline, median of {run_list(base['runs'], 'run')}" if base else "") + "</p>"]
+    if note := database_note(m):
+        parts.append(f"<p class='meta'>PostgreSQL. {e(note)}</p>")
     # tiles: the four headline numbers
     tiles = []
     for name, cells in m["ttfs"][:2] + m["memory"][:2]:
@@ -2163,9 +2178,10 @@ def cell_json(c):
 def row_json(name, cells, servers):
     """A row of every server's numbers; `ratio`, the oracle's number over Ferrofin's as the reports
     print them (above 1: Ferrofin faster or lighter), None when there is nothing comparable; and
-    `withheld`, each server's reason when either cell cannot be published (the servers did different
+    `withheld`, each of those two servers' reason when either cell cannot be published (the servers did different
     work, or the evidence is incomplete), as the README withholds it."""
-    withheld = reasons(*(f"{label}: {cells[k].flag}" for k, label in servers if k in cells and cells[k].flag))
+    compared = [(k, label) for k, label in servers if k in ("ferrofin", ORACLE)]  # the two that `ratio` sets side by side
+    withheld = reasons(*(f"{label}: {cells[k].flag}" for k, label in compared if k in cells and cells[k].flag))
     return {"name": name, "servers": {k: cell_json(cells[k]) for k, _ in servers if k in cells},
             "ratio": _ratio(cells.get("ferrofin"), cells.get(ORACLE)), "withheld": withheld}
 

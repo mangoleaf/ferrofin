@@ -13,7 +13,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, header};
 use axum::response::Response;
 use ferrofin_api::state::AppState;
-use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
 use ferrofin_extensions::sso::EXTENSION_ID;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::build_app_state;
@@ -69,10 +69,7 @@ pub async fn boot(config: &Config) -> SsoServer {
     for dir in [&config.config_dir, &config.data_dir, &config.cache_dir] {
         std::fs::create_dir_all(dir).expect("dir");
     }
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: std::path::PathBuf::from("ffmpeg"),

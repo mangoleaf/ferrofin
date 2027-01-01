@@ -40,9 +40,9 @@
 //!   order comes from the last watched episode), so it runs on the page's
 //!   picks only, in `page_rows`, and only for those whose last watched episode
 //!   was played as an alternate version
-//!   ([`NextUpEpisodeUserData::played_version`]).
+//!   ([`NextUpEpisodeUserData::played_versions`]).
 //!
-//! [`NextUpEpisodeUserData::played_version`]: ferrofin_traits::persistence::NextUpEpisodeUserData::played_version
+//! [`NextUpEpisodeUserData::played_versions`]: ferrofin_traits::persistence::NextUpEpisodeUserData::played_versions
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -90,8 +90,8 @@ impl std::fmt::Debug for FerrofinTvSeriesManager {
 
 /// A series' pick, an episode or a special of its batch result, whose full row
 /// is read once the page is known, with its last watched episode's id and
-/// played version when that version is an alternate ([`played_alternate`]).
-type Pick<'a> = (&'a NextUpEpisode, Option<(uuid::Uuid, uuid::Uuid)>);
+/// played versions when those are alternates ([`played_alternates`]).
+type Pick<'a> = (&'a NextUpEpisode, Option<(uuid::Uuid, &'a [uuid::Uuid])>);
 
 /// A [`Pick`] and the date it is ordered by: C#'s
 /// `(DateTime LastWatchedDate, Episode Episode)` tuple.
@@ -260,7 +260,7 @@ impl FerrofinTvSeriesManager {
             {
                 next_up_list.push((
                     last_watched_date(result, false),
-                    (next, played_alternate(result, false)),
+                    (next, played_alternates(result, false)),
                 ));
             }
             if include_rewatching
@@ -269,7 +269,7 @@ impl FerrofinTvSeriesManager {
             {
                 next_up_list.push((
                     last_watched_date(result, true),
-                    (next_played, played_alternate(result, true)),
+                    (next_played, played_alternates(result, true)),
                 ));
             }
         }
@@ -338,13 +338,13 @@ impl FerrofinTvSeriesManager {
             .iter()
             .map(|(pick, _)| uuid::Uuid::parse_str(&pick.id).ok())
             .collect();
-        let asks: Vec<(usize, (uuid::Uuid, uuid::Uuid, uuid::Uuid))> = page
+        let asks: Vec<(usize, _)> = page
             .iter()
             .zip(&ids)
             .enumerate()
             .filter_map(|(at, ((_, played), id))| {
-                let (last, version) = (*played)?;
-                Some((at, ((*id)?, last, version)))
+                let (last, versions) = (*played)?;
+                Some((at, ((*id)?, last, versions)))
             })
             .collect();
         if !asks.is_empty() {
@@ -475,23 +475,23 @@ fn determine_next_episode(
     Some(next)
 }
 
-/// The last watched episode's id and `GetMostRecentlyPlayedVersion`'s played
-/// version, when that version is an alternate: the one case in which
-/// `GetPreferredVersion` looks for another version of the pick.
-fn played_alternate(
+/// The last watched episode's id and its versions played last, when those are
+/// alternates: the one case in which `GetPreferredVersion` looks for another
+/// version of the pick.
+fn played_alternates(
     result: &NextUpEpisodeBatchResult,
     rewatching: bool,
-) -> Option<(uuid::Uuid, uuid::Uuid)> {
+) -> Option<(uuid::Uuid, &[uuid::Uuid])> {
     let last = if rewatching {
         result.last_watched_for_rewatching.as_ref()
     } else {
         result.last_watched.as_ref()
     }?;
-    let version = result
-        .user_data
-        .get(&last.id)
-        .and_then(|ud| ud.played_version)?;
-    Some((uuid::Uuid::parse_str(&last.id).ok()?, version))
+    let versions = &result.user_data.get(&last.id)?.played_versions;
+    if versions.is_empty() {
+        return None;
+    }
+    Some((uuid::Uuid::parse_str(&last.id).ok()?, versions))
 }
 
 /// The date a pick is ordered by — `GetNextUpBatched`'s `lastWatchedDate`:
@@ -626,7 +626,10 @@ mod tests {
     use ferrofin_traits::tv::{NextUpQuery, TvSeriesManager};
 
     use crate::item_type_lookup::stored_type_name;
-    use crate::test_support::{seed_user, test_db};
+    use crate::next_up_service::FerrofinNextUpService;
+    use crate::test_support::{
+        fetch_item, save_item, seed_episode, seed_user, seed_user_data, test_db,
+    };
 
     use super::{AiredOrder, FerrofinTvSeriesManager, aired_order, determine_next_episode};
 
@@ -958,6 +961,10 @@ mod tests {
         }
     }
 
+    /// A `get_preferred_versions` pick: the episode, the last watched one, and its
+    /// versions played last.
+    type PreferredAsk = (Uuid, Uuid, Vec<Uuid>);
+
     /// A next-up service that answers with canned keys and batch results and
     /// records the keys query and the row reads it was handed.
     struct FakeNextUpService {
@@ -970,7 +977,7 @@ mod tests {
         /// The version `get_preferred_versions` names for a pick.
         preferred: HashMap<Uuid, Uuid>,
         /// Every `get_preferred_versions` call's picks.
-        preferred_asks: Mutex<Vec<Vec<(Uuid, Uuid, Uuid)>>>,
+        preferred_asks: Mutex<Vec<Vec<PreferredAsk>>>,
     }
     impl FakeNextUpService {
         fn new(keys: Vec<String>, batch: HashMap<String, NextUpEpisodeBatchResult>) -> Self {
@@ -1024,9 +1031,13 @@ mod tests {
         }
         async fn get_preferred_versions(
             &self,
-            picks: &[(Uuid, Uuid, Uuid)],
+            picks: &[(Uuid, Uuid, &[Uuid])],
         ) -> Result<Vec<Option<Uuid>>, ServiceError> {
-            self.preferred_asks.lock().unwrap().push(picks.to_vec());
+            let asks = picks
+                .iter()
+                .map(|(next, last, played)| (*next, *last, played.to_vec()))
+                .collect();
+            self.preferred_asks.lock().unwrap().push(asks);
             Ok(picks
                 .iter()
                 .map(|(next, _, _)| self.preferred.get(next).copied())
@@ -1331,7 +1342,7 @@ mod tests {
             Some(episode(next, 1, 2)),
         );
         if let Some(facts) = alternate.user_data.get_mut(&guid_to_db(last)) {
-            facts.played_version = Some(played);
+            facts.played_versions = vec![played];
         }
         let primary_next = Uuid::new_v4();
         let primary = batch_result(
@@ -1366,12 +1377,80 @@ mod tests {
         assert_eq!(ids, vec![next_version, primary_next]);
         assert_eq!(
             *next_up.preferred_asks.lock().unwrap(),
-            vec![vec![(next, last, played)]],
+            vec![vec![(next, last, vec![played])]],
             "only the pick after an alternate is asked about"
         );
         let mut read = vec![next_version, primary_next];
         read.sort_unstable();
         assert_eq!(next_up.row_reads(), vec![read], "the version's row is read");
+    }
+
+    /// Of two alternate versions of the last watched episode played at one
+    /// instant, the pick continues in the one `GetAllVersions` lists first (linked
+    /// ones by sort name), here the one with the higher id.
+    #[rstest]
+    #[tokio::test]
+    async fn a_pick_continues_in_the_first_listed_of_two_versions_played_together(
+        #[values(false, true)] reversed: bool,
+    ) {
+        let db = test_db().await;
+        let user_id = Uuid::new_v4();
+        let user = seed_user(&db, user_id).await;
+        let (top, library) = one_library();
+        // (id, episode, version, its primary), the versions' labels in sort order.
+        let mut episodes = [
+            (0x10, 1, "1080p", None),
+            (0x12, 1, "2160p", Some(0x10)),
+            (0x11, 1, "720p", Some(0x10)),
+            (0x20, 2, "1080p", None),
+            (0x22, 2, "2160p", Some(0x20)),
+            (0x21, 2, "720p", Some(0x20)),
+        ];
+        if reversed {
+            episodes.reverse();
+        }
+        for (id, episode, version, _) in episodes {
+            let id = Uuid::from_u128(id);
+            seed_episode(&db, id, "a", 1, episode, false, Some(top)).await;
+            if episode == 1 {
+                let watched = (version != "1080p").then(|| ts("2024-01-02T00:00:00Z"));
+                seed_user_data(&db, user_id, id, true, watched).await;
+            }
+        }
+        for (id, episode, version, primary) in episodes {
+            let mut row = fetch_item(&db, Uuid::from_u128(id)).await;
+            row.path = Some(format!(
+                "/tv/Show/Season 1/Show S01E0{episode} - {version}.mkv"
+            ));
+            row.sort_name = Some(version.to_owned());
+            row.primary_version_id = primary.map(|primary| guid_to_db(Uuid::from_u128(primary)));
+            save_item(&db, &row).await;
+        }
+        let mgr = FerrofinTvSeriesManager::new(
+            Arc::new(FakeUserManager {
+                user,
+                latest_item_excludes: Vec::new(),
+            }),
+            Arc::new(library),
+            Arc::new(FerrofinNextUpService::new(db)),
+            Arc::new(FakeDtoService),
+            Arc::new(FakeConfigManager {
+                include_specials: false,
+            }),
+        );
+
+        let query = NextUpQuery {
+            user_id,
+            ..NextUpQuery::default()
+        };
+        let result = mgr.get_next_up(&query, &DtoOptions::default()).await;
+        let ids: Vec<Uuid> = result
+            .expect("next up")
+            .items
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, vec![Uuid::from_u128(0x22)]);
     }
 
     /// The rewatching pick continues in the alternate version too, asked for
@@ -1399,7 +1478,7 @@ mod tests {
             NextUpEpisodeUserData {
                 played: true,
                 last_played_date: Some(ts("2024-01-02T00:00:00Z")),
-                played_version: Some(played),
+                played_versions: vec![played],
                 ..NextUpEpisodeUserData::default()
             },
         );
@@ -1427,7 +1506,7 @@ mod tests {
         assert_eq!(ids, vec![next_version]);
         assert_eq!(
             *next_up.preferred_asks.lock().unwrap(),
-            vec![vec![(next, last, played)]]
+            vec![vec![(next, last, vec![played])]]
         );
     }
 

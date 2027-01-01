@@ -211,10 +211,7 @@ impl Harness {
             dir.path().to_path_buf(),
         ));
         plugins.enable_plugin(EXTENSION_ID).await.expect("enable");
-        let db = ferrofin_db::Database::connect_in_memory()
-            .await
-            .expect("connect");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::test_db().await;
         // The user manager announces its saves where the sessions publish,
         // as the server wires them.
         let events = Arc::new(FerrofinEventManager::new());
@@ -237,7 +234,8 @@ impl Harness {
             Arc::clone(&activity) as Arc<dyn ActivityManager>,
             Arc::new(ferrofin_core::LocalizationManager::default()),
             published_url.map(str::to_owned),
-        );
+        )
+        .with_events(Arc::clone(&events) as Arc<dyn ferrofin_traits::events::EventManager>);
         sso.save_oidc_provider("fake", fake_provider(&fake, edit))
             .await
             .expect("the provider saves");

@@ -85,7 +85,7 @@ impl ScanTrickplay {
 
 /// TrickplayProvider only honors replacement above Default, regardless of
 /// ReplaceAllMetadata or the image refresh mode.
-fn replace(options: &MetadataRefreshOptions) -> bool {
+pub(super) fn replace(options: &MetadataRefreshOptions) -> bool {
     options.regenerate_trickplay
         && options.metadata_refresh_mode == MetadataRefreshMode::FullRefresh
 }

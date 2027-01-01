@@ -7,7 +7,6 @@ use std::io::{Read as _, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::configuration::{ImageOption, LibraryOptions, TypeOptions};
 use ferrofin_model::entities::ImageType;
@@ -99,8 +98,7 @@ impl Tvdb {
 
     /// A scanner that asks this TheTVDB, and writes artwork under `dir`.
     async fn scanner(&self, dir: &std::path::Path) -> LibraryScanner {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let vf = Arc::new(FerrofinVirtualFolderManager::new(dir.join("views")));
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence)

@@ -26,7 +26,7 @@ use crate::database::JellyfinGeneration;
 
 /// The Jellyfin history of a database Ferrofin adopted, as the checks read it
 /// from the staged copy.
-pub(super) struct SourceHistory {
+pub(crate) struct SourceHistory {
     /// The release whose history it matches.
     pub(super) generation: &'static JellyfinGeneration,
     /// Its `__EFMigrationsHistory` ids.
@@ -52,7 +52,7 @@ pub struct HistoryRewrite {
 /// Jellyfin's bookkeeping tables as a fresh Jellyfin 12.4 database holds them
 /// (their `sqlite_master` text, as EF Core creates them), which a
 /// Ferrofin-native database lacks.
-const EF_TABLES: [&str; 2] = [
+pub(crate) const EF_TABLES: [&str; 2] = [
     "CREATE TABLE \"__EFMigrationsHistory\" (\n    \"MigrationId\" TEXT NOT NULL CONSTRAINT \"PK___EFMigrationsHistory\" PRIMARY KEY,\n    \"ProductVersion\" TEXT NOT NULL\n)",
     "CREATE TABLE \"__EFMigrationsLock\" (\n    \"Id\" INTEGER NOT NULL CONSTRAINT \"PK___EFMigrationsLock\" PRIMARY KEY,\n    \"Timestamp\" TEXT NOT NULL\n)",
 ];

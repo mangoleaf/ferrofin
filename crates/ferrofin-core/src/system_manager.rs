@@ -572,9 +572,18 @@ impl ferrofin_traits::system::SystemManager for FerrofinSystemManager {
         let Some(db) = &self.db else {
             return Ok(());
         };
-        db.snapshot_to(dest)
+        db.backup_to(dest, ferrofin_health::build_version())
             .await
             .map_err(|e| ServiceError::backend(format!("database snapshot: {e}")))
+    }
+
+    async fn postgres_table_bytes(&self) -> Result<i64, ServiceError> {
+        let Some(db) = &self.db else {
+            return Ok(0);
+        };
+        db.postgres_table_bytes()
+            .await
+            .map_err(|e| ServiceError::backend(format!("database size: {e}")))
     }
 
     async fn free_space_of(&self, path: &std::path::Path) -> i64 {

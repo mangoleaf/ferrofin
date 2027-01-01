@@ -23,6 +23,11 @@ pub struct RemoteImageQuery {
 
     /// Gets or sets a value indicating whether to include all languages.
     pub include_all_languages: bool,
+
+    /// Whether an administrator asks: only then are plugins asked, which read
+    /// the library for nobody. Ferrofin's own, never on the wire.
+    #[serde(skip)]
+    pub by_administrator: bool,
 }
 
 impl RemoteImageQuery {

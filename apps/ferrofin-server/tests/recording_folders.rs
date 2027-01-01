@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
 use ferrofin_model::tasks::{TaskCompletionStatus, TaskState};
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
@@ -36,10 +36,7 @@ async fn boot(root: &Path) -> WiredApp {
         admin_password: ADMIN_PASSWORD.to_owned(),
         ..Config::test_stub(root)
     };
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: PathBuf::from("ffmpeg"),

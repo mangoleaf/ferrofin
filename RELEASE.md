@@ -2,7 +2,7 @@
 
 Ferrofin ships three artifacts from this repo: the **server image**
 (`ghcr.io/mangoleaf/ferrofin`), the **Helm chart** (`oci://ghcr.io/mangoleaf/ferrofin/charts/ferrofin`)
-and **binary tarballs** attached to the GitHub Release. Image and chart are versioned
+and **binary tarballs** (plus a `.deb` and an x86_64 AppImage) attached to the GitHub Release. Image and chart are versioned
 **independently**. This is the operational checklist.
 
 **GitHub is the source of truth.** Public releases are cut by the `Release` workflow in
@@ -60,6 +60,21 @@ from.
    its `ChangeLog.md` down to the pinned version: an entry that fixes compression,
    decompression or the TurboJPEG API (a CVE, an overrun, a hardening) moves the pin before
    the release, as the script's header describes; anything else can wait for the next one.
+
+   **So is the AppImage runtime**, the small program at the head of the AppImage
+   (`scripts/appimage.sh` pins its release). Compare the pin with the newest dated release: the same
+   job prints a warning when they differ, and by hand it is
+   `gh api 'repos/AppImage/type2-runtime/releases?per_page=100' --jq '.[].tag_name'` (its
+   `releases/latest` answers `continuous`, which is rebuilt in place and never pinned). When a newer
+   one is out, read what changed in it and in the libfuse and squashfuse it links; a security fix
+   that reaches an AppImage of ours moves the pin before the release, as the script's header
+   describes. `docs/SUPPLY_CHAIN.md` says which known advisories do not reach one.
+
+   **And its ffmpeg**, Jellyfin's portable build of jellyfin-ffmpeg (the same script pins its release).
+   The image and the `.deb` take the newest jellyfin-ffmpeg from Jellyfin's apt repository on their own;
+   the AppImage keeps its pin. When the same job warns that a newer release of the same major version is
+   out (by hand, `gh release list -R jellyfin/jellyfin-ffmpeg --exclude-pre-releases`), move the pin
+   before the release, as the script's header describes.
 2. **Freeze and measure the release branch.** PRs are not benchmarked individually, so this
    is the only performance gate.
 
@@ -74,6 +89,14 @@ from.
    by who has to act or when, a line or two each, or "Nothing to do." when no pull request has
    one. It lands through a pull request into the branch you release from. The
    `github-release-overview` skill drafts it, for a patch release too, which has no overview.
+
+   **Plugin contract.** Before the freeze, compare `crates/ferrofin-wasm/wit/ferrofin-plugin.wit`
+   with the copy of its version in `crates/ferrofin-wasm/wit/<version>/`:
+   - no copy: this release is the first to ship that version. Copy the file there without its
+     "not released yet" line (dropped from both), and add it to `released_contracts_are_frozen`
+     in `crates/ferrofin-wasm/tests/validator.rs`;
+   - a difference: it may only add host functions or optional exports, since the released part
+     never changes. Copy the file again and update its hash in that test.
 
    **Freeze.** From here until the tag exists, nothing merges into the release branch. If its
    head moves anyway, start again from step 1: the workflow tags the head at the time it
@@ -229,6 +252,14 @@ from.
    leaves the combinations out. Whether the release session does that is still open: the
    owner decides.
 
+   **PostgreSQL.** Every release that ships PostgreSQL also measures Ferrofin on it, on the candidate and in
+   the same window as the gate:
+   `FERROFIN_BENCH_IMAGE=ferrofin:vX.Y.Z-rc gates/bench/run.sh --servers ferrofin,ferrofin-postgres`
+   ([`gates/bench/README.md`](gates/bench/README.md#ferrofin-on-postgresql)). The first such release makes one
+   run: its numbers are recorded only (step 5) and block nothing. Every later release makes three runs, judged
+   as SQLite's are. `gates/bench/gate.py` cannot judge `ferrofin-postgres` yet: it has to learn that before the
+   second such release.
+
    **Run the publication inputs.** Every release publishes its results in the root README
    (step 6) from local runs of the release candidate's image, all of one commit: one full gates
    session, `make run-gates IMAGE=<candidate>` without `PREVIOUS=` (its adoption and parity gates give the README's
@@ -266,8 +297,9 @@ from.
    it does **not** commit to the branch. A release branch merges back into `main` with a merge
    commit (never squash or rebase), so the release tag stays reachable from `main`.
 4. The tag push re-triggers the workflow: `docker-image-arch` → `docker-image` → `helm-chart`,
-   and beside it `binaries` → `audit-binaries` → `github-release` (which also waits for
-   `docker-image`). `docker-image-arch` has one leg per platform, `linux/amd64` and
+   and beside it `binaries` → `appimage` → `audit-binaries` → `github-release` (which also waits for
+   `docker-image`). `appimage` waits for `docker-image-arch` too: it takes the web client out of the
+   amd64 image. `docker-image-arch` has one leg per platform, `linux/amd64` and
    `linux/arm64`, each on a runner of that architecture: a leg builds the image, audits its
    binary, pushes it by digest with no tag, and boots what it pushed (the amd64 leg also runs
    the upgrade check). `docker-image` then puts the tags on the two digests, after a dry run
@@ -294,8 +326,15 @@ from.
    skill collects every commit and merged PR since the previous final tag, drafts notes by
    area with each PR linked, and on approval edits the Release and publishes it. Do this
    after the verification below and before announcing the release.
+   When `appimage`, which packs the x86_64 tarball's binary, the image's web client and jellyfin-ffmpeg,
+   then starts the result and encodes a second of video with it, fails, the Release is created all the
+   same, without an AppImage, and the placeholder notes start with a line saying so. To add it while
+   the Release is still a draft, delete the draft first (`gh release delete vX.Y.Z`, which keeps the
+   tag; copy its notes if they are already written), then re-run the failed job: `github-release` runs
+   again after it and creates a new draft. Otherwise release without it, and keep that line in the real
+   notes.
 5. **Record the results** after the tag, so the record never moves the frozen head: attach
-   the benchmark gate's `report.md` files (A/B, scan, endpoints and, when it was run, ramp) to the release
+   the benchmark gate's `report.md` files (A/B, scan, endpoints, PostgreSQL and, when it was run, ramp) to the release
    PR (release branch → `main`), or to the GitHub Release for a patch release from `main`, and
    update the adoption test record in `gates/adoption/README.md` with the link to the green
    `Adoption` run from step 2.
@@ -355,7 +394,9 @@ docker run --rm -p 8096:8096 ghcr.io/mangoleaf/ferrofin:vX.Y.Z &
 curl -s localhost:8096/System/Info/Public | jq .Version      # the server answers; prints the Jellyfin version, not vX.Y.Z
 helm pull oci://ghcr.io/mangoleaf/ferrofin/charts/ferrofin --version X.Y.Z
 gh release list --limit 3 --json tagName,isDraft           # vX.Y.Z is a draft until published
-gh release view vX.Y.Z --json assets -q '.assets[].name'    # tarballs + checksums
+gh release view vX.Y.Z --json assets -q '.assets[].name'    # tarballs, .deb, AppImage and its sources + checksums
+gh release download vX.Y.Z -p '*.AppImage*' && sha256sum -c ./*.AppImage.sha256
+chmod +x ./*.AppImage && ./*.AppImage --version             # prints ferrofin-server vX.Y.Z
 ```
 
 `/System/Info/Public` reports the Jellyfin release Ferrofin emulates (`JELLYFIN_API_VERSION` in

@@ -62,6 +62,7 @@ fn manager(state_dir: &Path, plugins: &[BuiltinPlugin]) -> FerrofinPluginManager
                     has_image: false,
                     can_uninstall: false,
                     configuration_file_name: Some(p.configuration_file_name.to_owned()),
+                    not_supported: false,
                 },
                 None,
             )
@@ -333,6 +334,7 @@ fn manager_of(state_dir: &Path, id: uuid::Uuid, default_config: &str) -> Ferrofi
             has_image: false,
             can_uninstall: false,
             configuration_file_name: None,
+            not_supported: false,
         },
         None,
     )

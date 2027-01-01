@@ -238,6 +238,7 @@ impl Extension for IntroSkipperExtension {
             has_image: false,
             can_uninstall: false,
             configuration_file_name: Some(CONFIGURATION_FILE_NAME.to_owned()),
+            not_supported: false,
         }
     }
 
@@ -1247,12 +1248,9 @@ impl DetectSegmentsTask {
         }
         // As the first-episode filter finds a season's episodes: by ancestry.
         let query = ferrofin_traits::options::InternalItemsQuery {
-            ancestor_ids: vec![season_id],
-            include_item_types: vec![BaseItemKind::Episode],
-            recursive: true,
             is_virtual_item: Some(false),
             limit: Some(1),
-            ..ferrofin_traits::options::InternalItemsQuery::default()
+            ..queue::episodes_below(season_id)
         };
         let series = match self.library.get_item_list(&query).await {
             Ok(episodes) => episodes
@@ -1436,16 +1434,13 @@ impl DetectSegmentsTask {
         // By ancestry, not `ParentId`: an episode of a virtual season is
         // stored under its series, with the season among its ancestors.
         let query = ferrofin_traits::options::InternalItemsQuery {
-            ancestor_ids: vec![season_id],
-            include_item_types: vec![ferrofin_model::data::BaseItemKind::Episode],
-            recursive: true,
             is_virtual_item: Some(false),
             order_by: vec![(
                 ferrofin_model::live_tv::ItemSortBy::IndexNumber,
                 ferrofin_model::dto::SortOrder::Ascending,
             )],
             limit: Some(1),
-            ..ferrofin_traits::options::InternalItemsQuery::default()
+            ..queue::episodes_below(season_id)
         };
         let first = match self.library.get_item_list(&query).await {
             Ok(items) => items
@@ -2515,10 +2510,7 @@ mod tests {
             std::fs::write(&file, b"").expect("media file");
             file.to_string_lossy().into_owned()
         };
-        let db = ferrofin_db::Database::connect_in_memory()
-            .await
-            .expect("connect");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::test_db().await;
 
         let persistence = Arc::new(ferrofin_core::FerrofinItemPersistenceService::new(
             db.clone(),
@@ -3310,10 +3302,7 @@ mod tests {
         ferrofin_core::FerrofinLibraryManager,
         Arc<crate::library_pages::tests::OnePageAtATime>,
     ) {
-        let db = ferrofin_db::Database::connect_in_memory()
-            .await
-            .expect("connect");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::test_db().await;
         let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
             Arc::new(ferrofin_core::item_type_lookup::ItemTypeLookup::new());
         let items = Arc::new(crate::library_pages::tests::OnePageAtATime::new(Arc::new(
@@ -3813,6 +3802,96 @@ mod tests {
         let ids: Vec<Uuid> = specials.shown.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, [hosted, plain]);
         assert_eq!(specials.episodes, [hosted, plain]);
+    }
+
+    /// Episodes with the same numbers and name, here one file in each folder
+    /// of a season, are shown as they were stored, whatever their ids. Upstream
+    /// sorts them by nothing more.
+    #[tokio::test]
+    async fn the_dashboard_shows_episodes_that_tie_as_stored() {
+        let id = Uuid::from_u128;
+        let (folder_a, folder_b) = (id(0xA1), id(0xA2));
+        let (first, second, third) = (id(0xB9), id(0xB3), id(0xB6));
+        let (_p, library) = seed_show(&[
+            season_row(folder_a, 1),
+            season_row(folder_b, 1),
+            episode_row(first, Some(folder_b), Some(1), 1),
+            episode_row(second, Some(folder_a), Some(1), 1),
+            episode_row(third, Some(folder_b), Some(1), 1),
+        ])
+        .await;
+        let season = queue::displayed(
+            &library,
+            &media_library(None),
+            &IntroSkipperConfig::default(),
+            true,
+            folder_a,
+        )
+        .await
+        .expect("read")
+        .expect("known");
+        let shown: Vec<Uuid> = season.shown.iter().map(|(id, _)| *id).collect();
+        assert_eq!(shown, [first, second, third]);
+        assert_eq!(season.episodes, shown);
+    }
+
+    /// The questions about one series or season read its own episodes by id,
+    /// not every episode on the server (gl-2242).
+    #[tokio::test]
+    async fn the_episodes_below_a_folder_are_reached_by_id() {
+        use ferrofin_core::translate_query::{QueryShape, build_query};
+        use ferrofin_db::sql::QueryBuilder;
+        use ferrofin_model::dto::SortOrder::{Ascending, Descending};
+        use ferrofin_model::live_tv::ItemSortBy::{IndexNumber, ParentIndexNumber};
+        use ferrofin_traits::options::InternalItemsQuery;
+        let db = ferrofin_db::test_support::test_db().await;
+        let shown = InternalItemsQuery {
+            order_by: vec![(ParentIndexNumber, Descending), (IndexNumber, Ascending)],
+            ..queue::episodes_below(SHOW)
+        };
+        let any = InternalItemsQuery {
+            is_virtual_item: Some(false),
+            limit: Some(1),
+            ..queue::episodes_below(SHOW)
+        };
+        let first = InternalItemsQuery {
+            order_by: vec![(IndexNumber, Ascending)],
+            ..any.clone()
+        };
+        let in_scope = queue::below(
+            &[SHOW, SERIES, SEASON],
+            &InternalItemsQuery {
+                include_item_types: vec![BaseItemKind::Episode, BaseItemKind::Movie],
+                recursive: true,
+                is_virtual_item: Some(false),
+                ..InternalItemsQuery::default()
+            },
+        );
+        for query in [shown, any, first, in_scope] {
+            let (sql, binds) = build_query(&query, QueryShape::FullRows)
+                .build()
+                .into_parts();
+            let explain = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan: Vec<String> = QueryBuilder::with_arguments(explain, binds)
+                .build()
+                .fetch_all(db.pool())
+                .await
+                .expect("plan")
+                .iter()
+                .map(|row| row.get("detail"))
+                .collect();
+            let reads: Vec<&String> = plan
+                .iter()
+                .filter(|step| step.starts_with("SCAN bi") || step.starts_with("SEARCH bi"))
+                .collect();
+            assert!(
+                !reads.is_empty()
+                    && reads
+                        .iter()
+                        .all(|step| step.ends_with("(Id=?)") || step.ends_with("(rowid=?)")),
+                "{plan:#?}"
+            );
+        }
     }
 
     /// `ResolveDisplayed` and `IsKnownKey`: a movie is its own season (not
@@ -5615,6 +5694,28 @@ mod tests {
                 h.task.hides_intros(EP_B).await
             ],
             expected
+        );
+    }
+
+    /// Of two files of the premiere, the first is the one stored first,
+    /// whatever their ids. Upstream sorts them by nothing more.
+    #[tokio::test]
+    async fn the_first_of_two_premieres_is_the_one_stored_first() {
+        let [a, b] = TWO_EPISODES;
+        let h = numbered_harness(
+            &[b, a],
+            &[1, 1],
+            true,
+            r#"{"FirstEpisodeIntroMode":"Ignore"}"#,
+            true,
+        )
+        .await;
+        assert_eq!(
+            [
+                h.task.hides_intros(EP_A).await,
+                h.task.hides_intros(EP_B).await
+            ],
+            [false, true]
         );
     }
 

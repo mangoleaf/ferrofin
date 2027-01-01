@@ -592,7 +592,6 @@ pub fn people_entities(
     people: &[TmdbPerson],
 ) -> Vec<ferrofin_db::entities::base_items::PeopleEntity> {
     use crate::container_types::{PersonInfo, add_person};
-    const TMDB: &str = "Tmdb";
     let mut merged = Vec::with_capacity(people.len());
     for p in people {
         let mut person = PersonInfo {
@@ -605,22 +604,11 @@ pub fn people_entities(
         };
         // `if (actor.Id > 0) personInfo.SetProviderId(Tmdb, …)`.
         if p.tmdb_id > 0 {
-            person.set_provider_id(TMDB, &p.tmdb_id.to_string());
+            person.set_provider_id("Tmdb", &p.tmdb_id.to_string());
         }
         add_person(&mut merged, person);
     }
-    merged
-        .into_iter()
-        .map(|p| ferrofin_db::entities::base_items::PeopleEntity {
-            id: ferrofin_db::store::guid_to_db(uuid::Uuid::new_v4()),
-            person_type: Some(p.type_.json_name().into_owned()),
-            provider_id: p.provider_ids.get(TMDB).and_then(|id| id.parse().ok()),
-            sort_order: p.sort_order.map(i64::from),
-            name: p.name,
-            role: p.role,
-            primary_image_url: p.image_url,
-        })
-        .collect()
+    merged.into_iter().map(Into::into).collect()
 }
 
 /// A person's biographical detail, from TMDB `/person/{id}`.
@@ -3041,7 +3029,14 @@ impl TmdbClient {
     /// Downloads an image URL: its bytes and the media type they are stored
     /// under, or `None` on any failure, a response that is no image included.
     pub async fn download(&self, url: &str) -> Option<(Vec<u8>, String)> {
-        crate::image_download::download_image_or_none(url).await
+        crate::image_download::download_image_or_none(url, true).await
+    }
+
+    /// [`download`](Self::download) for an address a plugin named: one that
+    /// answers with a redirect gives no image, since the redirect may lead to
+    /// a host the plugin may not contact.
+    pub async fn download_unredirected(&self, url: &str) -> Option<(Vec<u8>, String)> {
+        crate::image_download::download_image_or_none(url, false).await
     }
 }
 
@@ -4737,20 +4732,20 @@ mod tests {
                     r.person_type.as_deref().unwrap_or_default(),
                     r.role.as_deref().unwrap_or_default(),
                     r.sort_order,
-                    r.provider_id,
+                    r.provider_ids.first().map(|(_, id)| id),
                 )
             })
             .collect();
         assert_eq!(
             got,
             [
-                "Both Lists|GuestStar|Mayor|Some(510)|Some(1)",
-                "Roleless Later|Actor|Clerk|Some(511)|Some(2)",
-                "Role Filled|Actor|Barber|Some(512)|Some(3)",
-                "Two Parts|Actor|Twin A|Some(3)|Some(5)",
-                "Two Parts|Actor|Twin B|Some(4)|Some(5)",
-                "Padded|Actor|Guard|Some(5)|Some(6)",
-                "Ep Director|Director|Director|None|Some(4)",
+                "Both Lists|GuestStar|Mayor|Some(510)|Some(\"1\")",
+                "Roleless Later|Actor|Clerk|Some(511)|Some(\"2\")",
+                "Role Filled|Actor|Barber|Some(512)|Some(\"3\")",
+                "Two Parts|Actor|Twin A|Some(3)|Some(\"5\")",
+                "Two Parts|Actor|Twin B|Some(4)|Some(\"5\")",
+                "Padded|Actor|Guard|Some(5)|Some(\"6\")",
+                "Ep Director|Director|Director|None|Some(\"4\")",
                 "No Id|Actor|Extra|Some(7)|None",
             ]
         );

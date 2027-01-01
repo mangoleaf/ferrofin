@@ -1,16 +1,19 @@
 /// The Ferrofin WASM plugin contract — Tier 1b of the plugin architecture
 /// (see docs/EXTENSIONS.md).
 ///
-/// STABILITY: this world is 0.x and UNSTABLE. It freezes (additive evolution
-/// only, like the vendored OpenAPI contract) once two or three real
-/// third-party plugins exist against it. Until then a minor bump may break
-/// guests; the host refuses to load a component built against a different
-/// version and names both versions in its error.
+/// STABILITY: released versions are frozen, each kept under `wit/<version>/`
+/// with its hash pinned by a test. The host runs the newest version and the
+/// two before it side by side, so a breaking change gets a new version and an
+/// adapter for the old one. New host functions and optional exports
+/// need no new version. A component built for a version the host does not
+/// speak is listed with the reason and never started.
+///
+/// 0.6.0 is not released yet: it may still change.
 ///
 /// SECURITY MODEL: guests get no filesystem and no network. Every effect a
 /// plugin can have on the outside world goes through the `host` interface
 /// below — this file IS the reviewable attack surface.
-package ferrofin:plugin@0.5.0;
+package ferrofin:plugin@0.6.0;
 
 /// Data types shared by both sides of the boundary.
 interface types {
@@ -69,8 +72,9 @@ interface types {
     ///
     /// TRUST NOTE: this URL space is reachable WITHOUT authentication
     /// (plugin assets are loaded via plain `<script src>` tags), so
-    /// `handle-request` is an anonymous attack surface. Check
-    /// `is-authenticated` / `is-admin` before doing anything sensitive.
+    /// `handle-request` is an anonymous attack surface. Name the pages that
+    /// need a sign-in or an administrator in `web-access`: the host refuses
+    /// everyone else before the guest runs.
     /// The identity has passed Jellyfin's default authorization policy: a
     /// disabled account, a remote caller without remote access, or a user
     /// outside their access schedule arrives as anonymous.
@@ -86,13 +90,33 @@ interface types {
         /// The request body (the host caps it at 1 MiB).
         body: option<list<u8>>,
         /// The authenticated caller's user id, when there is one. An anonymous
-        /// caller and an API key have none, and `query-items` with `none` asks
-        /// for the whole server.
+        /// caller and an API key have none.
         user-id: option<string>,
         /// Whether the caller is an administrator (or an API key).
         is-admin: bool,
         /// Whether the caller presented valid credentials at all.
         is-authenticated: bool,
+    }
+
+    /// Who may open a page of the plugin's own URL space.
+    enum page-access {
+        /// Anyone, signed in or not.
+        anonymous,
+        /// Any signed-in user, and an API key.
+        signed-in,
+        /// An administrator, and an API key.
+        administrator,
+    }
+
+    /// Who may open the pages under one path (see `web-access`).
+    record web-access-rule {
+        /// The path, relative to the plugin's prefix, leading `/` included.
+        /// `/admin` covers `/admin` and all of `/admin/…`, not `/admin.js`.
+        /// Written plainly: no `%`, `?`, `#`, `;`, `\` or control character,
+        /// no empty, `.` or `..` segment, no space at either end of one.
+        path-prefix: string,
+        /// Who may open it.
+        access: page-access,
     }
 
     /// The response to a `plugin-request`. Bodies larger than the plugin's
@@ -223,8 +247,54 @@ interface types {
         container: string,
     }
 
+    /// What `set-user-data` does with a user's like.
+    enum like-change {
+        /// The user likes the item.
+        like,
+        /// The user dislikes the item.
+        dislike,
+        /// Takes a like or dislike away.
+        clear,
+    }
+
+    /// What `update-own-collection` changes. What is `none` stays as it is.
+    record collection-changes {
+        /// The name, at most 256 bytes.
+        name: option<string>,
+        /// The name it is sorted by, at most 256 bytes. An empty one goes back
+        /// to the name.
+        sort-name: option<string>,
+        /// The description, at most 10,000 characters, of plain text with line
+        /// breaks; any other control character is an error. An empty one takes it
+        /// away.
+        overview: option<string>,
+        /// All its items, at most 5000, in the order to show them in: they
+        /// replace those it has, in one step. An item is listed once.
+        item-ids: option<list<string>>,
+        /// The poster: a JPEG, PNG or WebP file of at most 5 MiB, which the
+        /// server must be able to decode under its own limits on images.
+        image: option<list<u8>>,
+    }
+
+    /// The tags a plugin wants on an item.
+    record item-tags {
+        /// The item.
+        item-id: string,
+        /// At most 20 tags of at most 100 characters, without a `|`.
+        tags: list<string>,
+    }
+
+    /// Who `send-message` sends to.
+    variant message-target {
+        /// The user with this id, on every connected device they signed in on.
+        user(string),
+        /// Everybody who is playing something now, on the device that plays it.
+        now-playing,
+    }
+
     /// A per-user watch-state update for `set-user-data`. Unset fields are
-    /// left untouched.
+    /// left untouched, and none is worked out from another: an item marked
+    /// played keeps the play count and the date it had, so set all three.
     record user-data-update {
         /// Mark played / unplayed.
         played: option<bool>,
@@ -232,6 +302,53 @@ interface types {
         favorite: option<bool>,
         /// Set the resume position, in ticks.
         playback-position-ticks: option<s64>,
+        /// When the user last played the item, ISO-8601 with an offset, or a
+        /// plain date for midnight UTC. A time still to come is an error.
+        last-played-date: option<string>,
+        /// How often the user has played the item, at most 2147483647.
+        play-count: option<u32>,
+        /// Set or take away the like or dislike.
+        likes: option<like-change>,
+    }
+
+    /// A link `set-item-links` puts on item pages. Of a plugin's links with the
+    /// same name an item gets only the first it has the id for.
+    record item-link {
+        /// What the link is called: 1 to 40 characters, without `<`, `>`, `"`,
+        /// control characters or any that turn the direction of text.
+        name: string,
+        /// The kinds of item it is for (`Movie`, `Series`, …); empty = all
+        /// kinds.
+        item-kinds: list<string>,
+        /// The external id it is made of, as `item-summary.provider-ids` names
+        /// it (`Tmdb`), at most 40 characters. An item without that id, or
+        /// with one over 512 bytes, does not get the link.
+        provider: string,
+        /// The address, with `{id}` once, where the item's id goes, which the
+        /// host percent-encodes: `https://example.org/movies/{id}`. `https`
+        /// only, on a fixed host (no `{id}` in it), at most 500 bytes of
+        /// ASCII.
+        template: string,
+    }
+
+    /// What `set-hidden-details` hides of an item.
+    flags hidden-details {
+        /// The title, original title and sort title. The host shows "Episode 5",
+        /// "Season 2" or "Movie" instead.
+        title,
+        /// The description and tagline: there are none, as on an item without.
+        description,
+    }
+
+    /// One thing `set-hidden-details` hides from a user.
+    record hide-rule {
+        /// A movie or an episode, which is hidden itself; or a season or series,
+        /// for everything in it and not itself: the user picked it from a list,
+        /// and has to find it there again. An id that is none of these hides
+        /// nothing, and is no error.
+        item-id: string,
+        /// What to hide.
+        hide: hidden-details,
     }
 
     /// One remote-artwork candidate a provider offers. The HOST downloads
@@ -239,25 +356,74 @@ interface types {
     /// (a provider plugin declares its API and image-CDN hosts) — raw
     /// image bytes never cross the guest boundary.
     record image-candidate {
-        /// The image slot (`Primary`, `Backdrop`, `Logo`, `Thumb`, …).
+        /// The image type, one of the plugin's
+        /// `provider-descriptor.image-types`.
         kind: string,
         /// The image URL (must sit inside the plugin's declared egress).
         url: string,
-        /// Pixel width, when known.
+        /// Pixel width, when known. A candidate narrower than the library's
+        /// minimum for its type is passed over; one of unknown width is not.
         width: option<u32>,
         /// Pixel height, when known.
         height: option<u32>,
-        /// BCP-47 language of any embedded text, when known.
+        /// BCP-47 language of any embedded text, when known. A backdrop
+        /// without one is preferred. The image dialog shows only images in
+        /// exactly the item's preferred language, in `en` or without a
+        /// language, unless all languages are asked for: give `en` or `sv`
+        /// rather than `en-US` or `sv-SE`. One with anything but letters,
+        /// digits, `-` and `_` counts as not given.
         language: option<string>,
     }
 
     /// A named metadata provider's identity: how the plugin appears in
     /// the library-options provider lists (Dashboard → Libraries).
     record provider-descriptor {
-        /// The provider's display name (e.g. `HelloDb`, `Douban`).
+        /// The provider's display name (e.g. `HelloDb`, `Douban`), without
+        /// `<`, `>` or `"`.
         name: string,
-        /// The item kinds it offers metadata for (`Movie`, `Series`, …).
+        /// The item kinds it offers metadata and images for (`Movie`,
+        /// `Series`, …).
         supported-kinds: list<string>,
+        /// The image types it can supply (`remote-images`), by Jellyfin's
+        /// names: `Primary`, `Backdrop`, `Logo`, `Thumb`, `Banner`, `Art`,
+        /// `Disc`, `Box`, `BoxRear`, `Menu`. Empty for a plugin that offers no
+        /// images: it is in no library's image fetcher list and is never asked
+        /// for one. Another name is left out with a warning.
+        image-types: list<string>,
+    }
+
+    /// A day of the week.
+    enum weekday {
+        sunday,
+        monday,
+        tuesday,
+        wednesday,
+        thursday,
+        friday,
+        saturday,
+    }
+
+    /// A time in the week, on the server's clock.
+    record weekly-time {
+        /// The day.
+        day: weekday,
+        /// Minutes after midnight, below 1440.
+        minute: u32,
+    }
+
+    /// When the server runs a task without being asked.
+    variant task-trigger {
+        /// So many minutes after the task last ended, and an hour or two after
+        /// the server starts when it never ran. At least 15: a shorter
+        /// interval is raised to that.
+        interval(u32),
+        /// Every day, so many minutes after midnight on the server's clock,
+        /// below 1440.
+        daily(u32),
+        /// Every week.
+        weekly(weekly-time),
+        /// Each time the server starts.
+        startup,
     }
 
     /// A background task the plugin offers to the scheduled-task registry.
@@ -270,6 +436,29 @@ interface types {
         description: string,
         /// Dashboard category the task is grouped under.
         category: string,
+        /// The schedule the task comes with, at most 5 triggers; empty for a
+        /// task that runs only when an administrator starts it. It counts
+        /// until an administrator saves another schedule, an empty one too,
+        /// which then stays through updates of the plugin.
+        default-triggers: list<task-trigger>,
+    }
+
+    /// Where a task stands that has more to do.
+    record task-continuation {
+        /// How far the whole task is, from 0 to 100, as the dashboard shows
+        /// it.
+        percent: f32,
+        /// What the next step needs to know, at most 64 KiB. It is gone when
+        /// the run ends: keep what must last in `set-state`.
+        cursor: string,
+    }
+
+    /// The outcome of one step of a task.
+    variant task-step {
+        /// The task is finished.
+        done,
+        /// There is more to do: the host calls `run-task` again.
+        more(task-continuation),
     }
 
     /// An outbound HTTP request, executed BY THE HOST on the plugin's behalf
@@ -331,38 +520,203 @@ interface types {
         is-favorite: option<bool>,
         /// Per-user: resume position in ticks (query `user-id` required).
         playback-position-ticks: option<s64>,
+        /// Per-user: how often the user played the item (query `user-id`
+        /// required).
+        play-count: option<s32>,
+        /// Per-user: when the user last played the item, ISO-8601; `none` for
+        /// one they never played too (query `user-id` required).
+        last-played-date: option<string>,
+        /// Per-user: `true` for a thumbs up, `false` for a thumbs down, `none`
+        /// for neither (query `user-id` required).
+        likes: option<bool>,
+        /// Artist names, in stored order (music).
+        artists: list<string>,
+        /// Album artist names, in stored order (music).
+        album-artists: list<string>,
+        /// Album name (music).
+        album: option<string>,
+        /// Number of a season, of an episode in its season, or of a track on
+        /// its disc.
+        index-number: option<s32>,
+        /// Last episode number of a file that holds several episodes.
+        index-number-end: option<s32>,
+        /// Season number of an episode, or disc number of a track.
+        parent-index-number: option<s32>,
+        /// Tags.
+        tags: list<string>,
+        /// Ids at external providers, as (provider, id) pairs sorted by
+        /// provider: `("Tmdb", "603")`, `("MusicBrainzRecording", "…")`.
+        provider-ids: list<tuple<string, string>>,
+        /// The media type (`Video`, `Audio`, `Book`, `Photo`), when it has one.
+        media-type: option<string>,
+        /// Plot or description.
+        overview: option<string>,
+        /// Tagline.
+        tagline: option<string>,
+        /// Parental rating, e.g. `PG-13`.
+        official-rating: option<string>,
+        /// Critics' rating on Jellyfin's 0–100 scale.
+        critic-rating: option<f64>,
+        /// The title in its original language.
+        original-title: option<string>,
+        /// The name the item is sorted by.
+        sort-name: option<string>,
+        /// Studio names.
+        studios: list<string>,
+        /// Canonical UUID of the series (episodes and seasons).
+        series-id: option<string>,
+        /// Name of the series (episodes and seasons).
+        series-name: option<string>,
+        /// Canonical UUID of the season (episodes).
+        season-id: option<string>,
+        /// Name of the season (episodes).
+        season-name: option<string>,
+        /// Title of the episode shown (Live TV programmes).
+        episode-title: option<string>,
+        /// Whether the item is listed without a file, as an episode the
+        /// library does not have is.
+        is-missing: bool,
     }
 
-    /// Filters for `query-items`. Empty/absent fields mean "no filter".
+    /// What `item-details` tells about an item beyond its `item-summary`.
+    record item-detail {
+        /// Canonical UUID string of the item.
+        id: string,
+        /// The cast and crew, in billing order.
+        people: list<item-person>,
+        /// The item's images as (type, tag) pairs, sorted by type:
+        /// `("Primary", "…")`, and one `Backdrop` for each, in order. A tag
+        /// changes when its image does.
+        image-tags: list<tuple<string, string>>,
+        /// The files the item plays from: more than one when it has several
+        /// versions, none for a series or an album. Its own is first, or the
+        /// one the user asking is part-way through. An item that `is-missing`
+        /// may have one that says nothing.
+        versions: list<item-version>,
+        /// Its chapters, by start.
+        chapters: list<item-chapter>,
+    }
+
+    /// One chapter of an item.
+    record item-chapter {
+        /// Its name.
+        name: option<string>,
+        /// Where it starts, in ticks.
+        start-ticks: s64,
+        /// Its picture's tag, when one was made: read the picture with
+        /// `item-image`, type `Chapter`, by the chapter's place in the list.
+        image-tag: option<string>,
+    }
+
+    /// Someone credited on an item.
+    record item-person {
+        /// Their name.
+        name: string,
+        /// The character played, or the job done.
+        role: option<string>,
+        /// The kind of credit: `Actor`, `Director`, `Writer`, `GuestStar`, …
+        kind: string,
+    }
+
+    /// One file an item plays from.
+    record item-version {
+        /// Container, e.g. `mkv`.
+        container: option<string>,
+        /// Size in bytes.
+        size: option<s64>,
+        /// Overall bitrate in bits per second.
+        bitrate: option<s32>,
+        /// Its streams, in file order, subtitle files beside it included.
+        streams: list<item-stream>,
+    }
+
+    /// One stream of a file.
+    record item-stream {
+        /// `Video`, `Audio`, `Subtitle`, `EmbeddedImage`, …
+        kind: string,
+        /// Codec, e.g. `hevc` or `truehd`.
+        codec: option<string>,
+        /// Three-letter language code.
+        language: option<string>,
+        /// Width in pixels (video).
+        width: option<s32>,
+        /// Height in pixels (video).
+        height: option<s32>,
+        /// Dynamic range (video): `SDR`, `HDR10`, `HDR10Plus`, `HLG`, `DOVI`
+        /// for Dolby Vision, or both, as in `DOVIWithHDR10`.
+        video-range: option<string>,
+        /// Number of channels (audio).
+        channels: option<s32>,
+        /// Codec profile (audio), e.g. `DTS-HD MA` or
+        /// `Dolby TrueHD + Dolby Atmos`.
+        audio-profile: option<string>,
+    }
+
+    /// Whose view of the library a query answers.
+    variant item-scope {
+        /// This user's (canonical UUID string): only the items they may open
+        /// are returned and counted, by library access and parental limits,
+        /// whatever the filters ask for. A parent they may not open answers
+        /// like a missing one, with no items. Fills the per-user fields of
+        /// `item-summary` and enables the per-user filters. An empty string is
+        /// an error.
+        user(string),
+        /// The server's own: every library, no parental limits. While a user's
+        /// web request is answered it is that user's view instead, and another
+        /// user's id is an error; an anonymous request cannot query at all
+        /// (see `host`).
+        server,
+    }
+
+    /// What `query-items` returns: the items that pass every filter. An absent
+    /// filter, an empty list and a blank `search-term`, `name` or `person` let
+    /// everything pass, so check what a page's visitor typed before it becomes
+    /// one. The lists `provider-ids`, `studios` and `tags` take at most 1000
+    /// entries each.
     record item-query {
+        /// Whose view of the library to answer.
+        scope: item-scope,
         /// Item kinds to include (`Movie`, `Episode`, …); empty = all kinds.
         kinds: list<string>,
-        /// Restrict to children of this parent (canonical UUID string).
+        /// Only what is directly in this item (canonical UUID string): a
+        /// library's titles, a season's episodes, a collection's members.
         parent-id: option<string>,
+        /// With `parent-id`: everything below it, as every episode of a
+        /// series, not only what is directly in it.
+        recursive: bool,
         /// Case-insensitive name search.
         search-term: option<string>,
+        /// Only items of exactly this title, ignoring case, accents and
+        /// punctuation.
+        name: option<string>,
+        /// Only items with one of these external ids, as (provider name, id)
+        /// pairs spelled as in `item-summary.provider-ids`:
+        /// `("Tmdb", "949")`. An empty id stands for any id of that provider.
+        provider-ids: list<tuple<string, string>>,
+        /// Only items of one of these studios, by name.
+        studios: list<string>,
+        /// Only items with one of these tags.
+        tags: list<string>,
+        /// Only items this person is credited in, by the name `item-details`
+        /// gives.
+        person: option<string>,
         /// Maximum number of rows (the host caps this at 1000 per call).
         limit: option<u32>,
-        /// Scope the query to this user (canonical UUID string): only the
-        /// items the user may open are returned, by library access and
-        /// parental limits, whatever `ids`, `parent-id` and the other filters
-        /// ask for, and a parent they may not open answers like a missing one,
-        /// with no items. Enables the per-user fields on item-summary and the
-        /// per-user filters below. An empty string is an error.
-        ///
-        /// `none` is the server's own view: every library, no parental limits.
-        /// The `user-id` of a `plugin-request` is `none` for an anonymous
-        /// caller (and for an API key, which acts as an administrator): a
-        /// plugin that forwards it answers them for the whole server, so
-        /// refuse an anonymous caller first.
-        user-id: option<string>,
+        /// How many items to skip: the next page starts `limit` items further
+        /// (at most 1000). Each call reads the library as it is then, so an
+        /// item added or removed in between can shift the pages; `Random`
+        /// shuffles anew each time.
+        start-index: u32,
+        /// Also count every match, for `item-page.total`. Ask on the first page
+        /// only: for a user, each match is checked against what they may open.
+        count-total: bool,
         /// Per-user filter: only played (`true`) / unplayed (`false`) items.
         is-played: option<bool>,
         /// Per-user filter: only (non-)favorites.
         is-favorite: option<bool>,
         /// Per-user filter: only items with (without) a resume position.
         is-resumable: option<bool>,
-        /// Only items carrying ALL of these genres; empty = no filter.
+        /// Only items with one of these genres.
         genres: list<string>,
         /// Sort key: `SortName`, `DateCreated`, `DatePlayed`,
         /// `PremiereDate`, `CommunityRating`, or `Random`. Unset = the
@@ -370,14 +724,95 @@ interface types {
         sort-by: option<string>,
         /// Sort descending (ignored when `sort-by` is unset).
         sort-descending: bool,
-        /// Fetch exactly these item ids (canonical UUID strings); other
-        /// filters still apply, `user-id` among them. Empty = no id
-        /// restriction.
+        /// Fetch exactly these item ids (canonical UUID strings); `scope` and
+        /// the other filters still apply. Empty = no id restriction.
         ids: list<string>,
     }
 
-    /// A media segment to persist (`Intro`, `Outro`, `Recap`, `Preview`,
-    /// `Commercial`). Ticks are 100 ns units.
+    /// One page of a query's items.
+    record item-page {
+        /// The page's items, in the query's order.
+        items: list<item-summary>,
+        /// How many items the query has on all its pages, when `count-total`
+        /// asked for it. For a user, items they may not open are not counted.
+        total: option<u32>,
+    }
+
+    /// One line of an item's lyrics.
+    record lyric-line {
+        /// What is sung.
+        text: string,
+        /// When it starts, in ticks; `none` in lyrics without times.
+        start-ticks: option<s64>,
+    }
+
+    /// One library.
+    record library-info {
+        /// Canonical UUID string: the `parent-id` of an `item-query` for its
+        /// titles, or with `recursive` for everything in it.
+        id: string,
+        /// Its name.
+        name: string,
+        /// What it holds: `movies`, `tvshows`, `music`, `musicvideos`,
+        /// `homevideos`, `books`, or `boxsets` for the collections; `none` for
+        /// one of mixed content.
+        collection-type: option<string>,
+    }
+
+    /// One user of the server.
+    record user-info {
+        /// Canonical UUID string.
+        id: string,
+        /// The name they sign in with.
+        name: string,
+        /// Whether they manage the server.
+        is-administrator: bool,
+        /// Whether their account is turned off.
+        is-disabled: bool,
+    }
+
+    /// One client that plays something.
+    record playing-info {
+        /// The user signed in there; `none` for an API key.
+        user-id: option<string>,
+        /// Their name.
+        user-name: option<string>,
+        /// What plays, for `item-details`. `none` when it is not in the
+        /// library, or whoever asks may not open it.
+        item-id: option<string>,
+        /// Its name in the library, by the same rule.
+        item-name: option<string>,
+        /// The app, by the name it gives itself, e.g. `Jellyfin Web`.
+        client: string,
+        /// How far it has played, in ticks.
+        position-ticks: option<s64>,
+        /// Whether it is paused.
+        is-paused: bool,
+        /// Whether the server converts the stream for the client.
+        is-transcoding: bool,
+    }
+
+    /// What a person may not open.
+    record user-limits {
+        /// Whether some libraries are closed to them.
+        libraries-limited: bool,
+        /// The highest parental rating they may open, as the score
+        /// `GET /Localization/ParentalRatings` gives it; `none` without a
+        /// limit.
+        max-parental-rating: option<s32>,
+        /// Among titles of exactly that score, the highest sub-score; `none`
+        /// without a limit.
+        max-parental-sub-rating: option<s32>,
+        /// The kinds of title closed to them when they have no rating:
+        /// `Movie`, `Trailer`, `Series`, `Music`, `Book`, `LiveTvChannel`,
+        /// `LiveTvProgram`, `ChannelContent`, `Other`.
+        blocks-unrated: list<string>,
+        /// Whether titles are closed to them by tag.
+        tags-limited: bool,
+    }
+
+    /// A media segment (`Intro`, `Outro`, `Recap`, `Preview`, `Commercial`).
+    /// Ticks are 100 ns units.
     record media-segment {
         /// The segment type name (one of the five above).
         segment-type: string,
@@ -385,6 +820,50 @@ interface types {
         start-ticks: s64,
         /// Segment end, in ticks.
         end-ticks: s64,
+    }
+
+    /// What `metadata-lookup` and `remote-images` are asked: one item, and what
+    /// a metadata source needs to find it.
+    record metadata-request {
+        /// The item as the refresh knows it: its id, name, kind, path and
+        /// year, its numbers (`index-number` of a season; that,
+        /// `index-number-end` and `parent-index-number` of an episode), and in
+        /// `provider-ids` its own external ids plus, for `metadata-lookup`,
+        /// every id a provider ranked above this one answered with in the same
+        /// pass. Every other field is empty.
+        item: item-summary,
+        /// The language to answer in: the item's own setting, else its
+        /// library's, else the server's. A language code in lower case, as
+        /// Jellyfin's settings hold it: `en`, `de`, `pt-br`, `zh-tw`.
+        language: string,
+        /// The country, chosen the same way: a two-letter code in capitals,
+        /// e.g. `US`.
+        country: string,
+        /// The external ids of the series a season or an episode belongs to,
+        /// as (provider, id) pairs. Empty for every other kind.
+        series-provider-ids: list<tuple<string, string>>,
+    }
+
+    /// Someone a plugin credits on an item (see `metadata-result.people`).
+    record credited-person {
+        /// Their name. It is who they are: everyone credited under this name
+        /// is one person in the library. A person without one is left out.
+        name: string,
+        /// The character played, or the job done.
+        role: option<string>,
+        /// The kind of credit, spelled as here: `Actor`, `Director`,
+        /// `Writer`, `Producer`, `GuestStar`, `Composer`, `Creator`, … Any
+        /// other text is stored as `Unknown`.
+        kind: string,
+        /// Their own external ids, as (provider, id) pairs: `("Tmdb", "6384")`.
+        /// They are stored on the person, at most 50.
+        provider-ids: list<tuple<string, string>>,
+        /// An `http` or `https` address of their photo, on a host this plugin
+        /// may contact (`declared-egress`); any other is ignored. FERROFIN
+        /// downloads it, once, for a person who has no photo yet, when it
+        /// scans the item. It follows no redirect, and reaches a private or
+        /// local address only where the administrator allows it for images.
+        image-url: option<string>,
     }
 
     /// Metadata a plugin contributes for one item from `metadata-lookup`:
@@ -421,6 +900,8 @@ interface types {
     /// provider's does (a field the user locked is never touched). Image
     /// contribution is deliberately absent from 0.x (the image pipeline is a
     /// bigger contract; it lands when a real plugin needs it).
+    ///
+    /// An answer with more than 1 MiB of text is dropped whole.
     record metadata-result {
         /// Plot/description text.
         overview: option<string>,
@@ -444,18 +925,257 @@ interface types {
         tags: list<string>,
         /// Parental/official rating, e.g. `PG-13`.
         official-rating: option<string>,
-        /// End date, ISO-8601 / RFC 3339 (series/albums).
+        /// End date (series/albums): `2008-05-30`, or a full RFC 3339 time.
+        /// Another form is ignored.
         end-date: option<string>,
+        /// The title. The name Ferrofin read from the file or folder is no
+        /// answer and gives way to it; a title from an NFO does not.
+        name: option<string>,
+        /// The title in its original language.
+        original-title: option<string>,
+        /// The name to sort the item by, where that is not its title.
+        sort-name: option<string>,
+        /// Premiere or release date, in the forms of `end-date`.
+        premiere-date: option<string>,
+        /// Critics' rating on Jellyfin's 0–100 scale.
+        critic-rating: option<f64>,
+        /// The cast and crew, in the order to list them: at most 200, the
+        /// rest are left out. Taken only when no provider ranked above
+        /// supplied any; otherwise they only add what that provider's people
+        /// of the same name lack (an id, a role, a photo).
+        people: list<credited-person>,
+    }
+
+    /// What an administrator looks for in the Identify dialog (see
+    /// `identify`).
+    record search-request {
+        /// The kind of item to find, one of the plugin's `supported-kinds`.
+        kind: string,
+        /// The title as typed, or empty when only ids were given.
+        name: string,
+        /// The release year, when one was typed.
+        production-year: option<s32>,
+        /// The language to answer in, as in `metadata-request`. The server's
+        /// own setting unless the client names one: a search does not follow
+        /// the library's.
+        language: string,
+        /// The country, as in `metadata-request`, chosen the same way.
+        country: string,
+        /// The item's number, and its season's, when the client sent them
+        /// (jellyfin-web does not).
+        index-number: option<s32>,
+        /// See `index-number`.
+        parent-index-number: option<s32>,
+        /// The external ids typed, as (provider, id) pairs. Prefer an id of
+        /// this plugin's own over the title.
+        provider-ids: list<tuple<string, string>>,
+    }
+
+    /// One thing a search found, which the administrator may pick. Picking it
+    /// gives the item these ids, then looks it up by them and by this name and
+    /// year, this plugin asked first, whatever its rank. The item's own fields
+    /// come from that `metadata-lookup`, none from this record.
+    record search-result {
+        /// The title. A result without one is left out.
+        name: string,
+        /// Release year.
+        production-year: option<s32>,
+        /// Plot/description text.
+        overview: option<string>,
+        /// Premiere or release date, in the forms of `metadata-result`.
+        premiere-date: option<string>,
+        /// An `http` or `https` address of a poster, on a host this plugin
+        /// may contact (`declared-egress`); another is left out. The
+        /// administrator's browser loads it, not the server.
+        image-url: option<string>,
+        /// The external ids the item gets, at most 50. Include this plugin's
+        /// own, which its `metadata-lookup` is then asked by. A result that
+        /// shares an id with one of a provider ranked above is shown as that
+        /// one, with the ids, and the poster, it lacked.
+        provider-ids: list<tuple<string, string>>,
+    }
+
+    /// The video subtitles are looked for (see `subtitles`).
+    record subtitle-request {
+        /// The language to find, as a three-letter ISO 639-2 code (`eng`).
+        language: string,
+        /// The same as an ISO 639-1 code (`en`), for a language that has one.
+        two-letter-language: option<string>,
+        /// `Episode`, or `Movie` for any other video.
+        kind: string,
+        /// The title.
+        name: string,
+        /// The series, for an episode.
+        series-name: option<string>,
+        /// The release year.
+        production-year: option<s32>,
+        /// The episode's number.
+        index-number: option<s32>,
+        /// The last number of a file that holds several episodes.
+        index-number-end: option<s32>,
+        /// The episode's season.
+        parent-index-number: option<s32>,
+        /// The external ids of the video, as (provider, id) pairs.
+        provider-ids: list<tuple<string, string>>,
+        /// Its length in ticks (100 ns).
+        run-time-ticks: option<s64>,
+        /// The file's name, without the folders it is in.
+        file-name: option<string>,
+        /// The file's size in bytes.
+        file-size: option<u64>,
+        /// The file's OpenSubtitles hash, 16 hexadecimal digits.
+        file-hash: option<string>,
+        /// Whether only subtitles made for exactly this file are wanted: a
+        /// result without `is-hash-match` is then left out.
+        is-perfect-match: bool,
+    }
+
+    /// One subtitle a search found. The host shows it under the plugin's
+    /// provider name and in the language asked for.
+    record subtitle-result {
+        /// What `subtitle-download` is called with: any text up to 512 bytes. A
+        /// client sends it back, so check it like any other input.
+        id: string,
+        /// The release or file name to choose it by.
+        name: string,
+        /// The file format: `srt`, `ass`, `ssa`, `vtt`, `sub`, `smi`, `sami`,
+        /// `sup` or `mks`. A result in another one is left out.
+        format: string,
+        /// Who made it.
+        author: option<string>,
+        /// Notes on it.
+        comment: option<string>,
+        /// How it is rated, by this source's own measure.
+        community-rating: option<f32>,
+        /// How often it was downloaded.
+        download-count: option<u32>,
+        /// The frame rate it is timed for.
+        frame-rate: option<f32>,
+        /// Whether it was made for exactly this file (`file-hash`).
+        is-hash-match: bool,
+        /// Whether it holds only the foreign-language parts.
+        is-forced: bool,
+        /// Whether it is for the hearing impaired.
+        is-hearing-impaired: bool,
+        /// Whether a language model translated it.
+        is-ai-translated: bool,
+        /// Whether a translation program did.
+        is-machine-translated: bool,
+    }
+
+    /// A subtitle file.
+    record subtitle-file {
+        /// Its language, as a three-letter ISO 639-2 code (`eng`): part of the
+        /// name the file is saved under.
+        language: string,
+        /// Its format, one of those of `subtitle-result`.
+        format: string,
+        /// Whether it holds only the foreign-language parts.
+        is-forced: bool,
+        /// Whether it is for the hearing impaired.
+        is-hearing-impaired: bool,
+        /// The file, at most 2 MiB by default (the operator can raise it).
+        content: list<u8>,
+    }
+
+    /// The track lyrics are looked for (see `lyrics`).
+    record lyric-request {
+        /// The song's title.
+        name: string,
+        /// Its artists.
+        artists: list<string>,
+        /// Its album.
+        album: option<string>,
+        /// The album's artists.
+        album-artists: list<string>,
+        /// Its length in ticks (100 ns).
+        run-time-ticks: option<s64>,
+        /// The external ids of the track, as (provider, id) pairs.
+        provider-ids: list<tuple<string, string>>,
+        /// The file's name, without the folders it is in.
+        file-name: option<string>,
+    }
+
+    /// Lyrics, as text.
+    record lyric-file {
+        /// `lrc` or `elrc` for lyrics with times, `txt` for plain ones. Another
+        /// format is left out.
+        format: string,
+        /// The text, at most 2 MiB by default (the operator can raise it).
+        text: string,
+    }
+
+    /// One set of lyrics a search found. The host shows it under the plugin's
+    /// provider name.
+    record lyric-result {
+        /// What `lyric-download` is called with: any text up to 512 bytes. A
+        /// client sends it back, so check it like any other input.
+        id: string,
+        /// The song's title at this source.
+        title: option<string>,
+        /// Its artist.
+        artist: option<string>,
+        /// Its album.
+        album: option<string>,
+        /// Its length in ticks (100 ns).
+        run-time-ticks: option<s64>,
+        /// Whether the lyrics have times.
+        is-synced: bool,
+        /// The lyrics themselves, which the search shows.
+        lyrics: lyric-file,
+    }
+
+    /// The item similar ones are looked for (see `similar`).
+    record similar-request {
+        /// The kind of item, one of the plugin's `supported-kinds`. Only items
+        /// of this kind are shown.
+        kind: string,
+        /// The title.
+        name: string,
+        /// The release year.
+        production-year: option<s32>,
+        /// The external ids of the item, as (provider, id) pairs.
+        provider-ids: list<tuple<string, string>>,
+    }
+
+    /// One title that is like the item asked about. The host shows it when the
+    /// library holds an item with this id that the viewer may open.
+    record similar-result {
+        /// Whose id it is, as in `provider-ids`: `Tmdb`, `Imdb`, `Tvdb`.
+        provider: string,
+        /// The id. A result with an id over 512 bytes is left out.
+        id: string,
+        /// How alike they are, 0 to 1. Without one, the order counts.
+        score: option<f32>,
     }
 }
 
 /// Capabilities Ferrofin grants to every plugin — the ENTIRE effect surface
 /// a guest has on the world. Every function here is host-mediated, logged,
 /// and bounded; adding one is a security decision, not a convenience.
+///
+/// WHO A CALL ACTS FOR. The host decides what a call may reach, never the
+/// guest. While `handle-request` answers a web request, every function that
+/// takes an item or a user, `query-items` among them, acts for whoever sent
+/// that request:
+///
+/// - a signed-in user reaches the items they may open, by library access and
+///   parental limits (any other answers as one that does not exist), and only
+///   their own user id. Lyrics, subtitles and collections, which everyone
+///   sees, need the user's permission to manage them, and media segments an
+///   administrator;
+/// - nobody signed in reaches nothing: every such call is an error;
+/// - an administrator or an API key reaches everything.
+///
+/// A task, an event, a scan or a metadata lookup acts for the server and
+/// reaches everything. What it stores (`set-state`, or the guest's own
+/// memory) carries no such limit: do not answer a request from it with more
+/// than its caller may see.
 interface host {
-    use types.{log-level, http-request, http-response, item-summary, item-query, media-segment,
-        media-technical-info, audio-window, audio-chunk, frame-request, video-frame,
-        user-data-update};
+    use types.{log-level, http-request, http-response, item-summary, item-query, item-page,
+        item-scope, item-detail, item-link, lyric-line, library-info, user-info, playing-info, user-limits,
+        media-segment, media-technical-info, audio-window, audio-chunk, frame-request, video-frame, user-data-update,
+        message-target, collection-changes, item-tags, hide-rule};
 
     /// Emits a log line into the server's tracing pipeline, tagged with the
     /// plugin's id and name.
@@ -473,8 +1193,8 @@ interface host {
     http-fetch: func(request: http-request) -> result<http-response, string>;
 
     /// Read-only library queries, as a small stable projection (never the
-    /// full DTO). The host caps `limit` at 1000 rows per call.
-    query-items: func(query: item-query) -> result<list<item-summary>, string>;
+    /// full DTO), in pages of at most 1000 items.
+    query-items: func(query: item-query) -> result<item-page, string>;
 
     /// Reads THIS plugin's persisted state value for `key` (`none` when
     /// unset). State is a small local key/value store scoped to the plugin
@@ -491,7 +1211,76 @@ interface host {
     set-state: func(key: string, value: option<list<u8>>) -> result<_, string>;
 
     /// The user's next episodes to watch, in order (Jellyfin's NextUp).
+    /// During a user's web request, only that user's.
     next-up: func(user-id: string, limit: u32) -> result<list<item-summary>, string>;
+
+    /// Cast, images, chapters, and file versions with their streams, for at
+    /// most 100 items per call, in the order asked for: what costs too much to be part
+    /// of every `item-summary`. Only the versions and people the caller may
+    /// see. An id that is no item is an error, as is one the caller may not
+    /// open. No file path is among it. Collaborator-armed: refused during
+    /// plugin load, like `query-items`.
+    item-details: func(ids: list<string>) -> result<list<item-detail>, string>;
+
+    /// The segments of an item by start, from every provider its library uses:
+    /// what a client offers to skip. Empty when it has none. More than 10000 is
+    /// an error. Of every episode: that Intro Skipper can hide the intro of a
+    /// season's first one from clients does not show here.
+    item-segments: func(item-id: string) -> result<list<media-segment>, string>;
+
+    /// The lyrics stored for an audio item, in order; empty when it has none.
+    /// More than 10000 lines, or 5 MiB, is an error.
+    item-lyrics: func(item-id: string) -> result<list<lyric-line>, string>;
+
+    /// The collections and playlists that hold an item, by name, in pages of at
+    /// most 100, always with the total. For a user, only what they may open is
+    /// listed and counted, and an item they may not open is an error. A
+    /// playlist is its owner's: for the server, and while nobody asks whatever
+    /// the scope, only those open to every user are among them. In an
+    /// administrator's request name them in the scope to find their own. The
+    /// functions without a scope have the server's view, or in a user's request
+    /// that user's.
+    item-containers: func(item-id: string, scope: item-scope, start-index: u32, limit: u32) -> result<item-page, string>;
+
+    /// What a collection or playlist holds, in its own order, an item as often
+    /// as it is in there: for any other order use `query-items` with
+    /// `parent-id`. Pages, total and `scope` are as for `item-containers`; a
+    /// playlist the scope leaves out is an error, as a missing one is.
+    container-items: func(container-id: string, scope: item-scope, start-index: u32, limit: u32) -> result<item-page, string>;
+
+    /// What the server calls similar to an item ("More like this"), at most
+    /// 100, in the order it gives them: for a movie the most similar first, for
+    /// a series or music what shares a genre or a tag, in random order. For a
+    /// user, only what they may open. Asks the similarity providers the item's
+    /// library uses, which may go online.
+    similar-items: func(item-id: string, scope: item-scope, limit: u32) -> result<list<item-summary>, string>;
+
+    /// The libraries, by name; for a user, those they may open.
+    libraries: func(scope: item-scope) -> result<list<library-info>, string>;
+
+    /// One stored picture of an item, as a JPEG whose longest side is at most
+    /// `max-dimension` pixels (clamped to 16..=1280) and which has at most
+    /// 5 MiB. `image-type` is one of `item-detail.image-tags`, or `Chapter`,
+    /// and `index` its place among those of its type, from 0. An unknown type,
+    /// an image the item does not have, and one the server cannot make a JPEG
+    /// of (a GIF, a damaged file) are errors, as is one that is still a link,
+    /// or a Live TV channel's or programme's: the host downloads nothing here.
+    item-image: func(item-id: string, image-type: string, index: u32, max-dimension: u32) -> result<list<u8>, string>;
+
+    /// The server's users, by name; more than 10,000 are an error. In a user's
+    /// web request, that user alone.
+    users: func() -> result<list<user-info>, string>;
+
+    /// What is playing, the client active last first, at most 1,000. In a
+    /// user's web request, only where that user is signed in.
+    now-playing: func() -> result<list<playing-info>, string>;
+
+    /// What the person whose web request this is may not open, so that a page
+    /// can hold back titles the library does not have, which the host cannot
+    /// check. It needs no access group, and answers for nobody else: outside a
+    /// web request, or when nobody is signed in, it is an error. An API key has
+    /// no limits.
+    caller-limits: func() -> result<user-limits, string>;
 
     /// The technical facts of one library item (duration, stream kinds).
     /// Collaborator-armed: refused during plugin load, like `query-items`.
@@ -511,13 +1300,29 @@ interface host {
     /// `extract-audio`: host-owned pipeline, capped output, load-denied.
     extract-frames: func(request: frame-request) -> result<list<video-frame>, string>;
 
-    /// Updates a user's watch state for one item (played/favorite/resume).
-    /// TRUST NOTE: this mutates REAL user data for ANY user — the strongest
-    /// write a plugin has (it exists for scrobble-sync plugins like Trakt).
+    /// Updates a user's watch state for one item, which that user may open: one
+    /// they may not is an error, as one that does not exist, whoever the call
+    /// acts for. During a user's web request, only that user's.
+    /// TRUST NOTE: elsewhere this mutates REAL user data for ANY user — the
+    /// strongest write a plugin has (it exists for scrobble-sync plugins like
+    /// Trakt).
     /// Each plugin call that writes logs one info line naming the plugin and
     /// how many writes it made, and each write is logged at debug; install
     /// plugins that declare it in their documentation and that you trust.
     set-user-data: func(user-id: string, item-id: string, update: user-data-update) -> result<_, string>;
+
+    /// Shows a short message on people's devices, and returns how many took it:
+    /// those connected now whose app takes remote control and shows messages.
+    /// Nothing is kept for the others. During a user's web request, only to
+    /// that user.
+    ///
+    /// The host puts the plugin's name in front of the title and of the text,
+    /// as some apps show only one of them. Both are plain text on one line, cut
+    /// at 100 and 500 characters; an empty text is an error, and so is a plugin
+    /// name without a letter or digit. It is shown for `seconds`, held to
+    /// 3..=30, or as long as the app likes. At most 30 messages a minute, each
+    /// counted once for all its devices. Needs `messages`.
+    send-message: func(target: message-target, title: string, text: string, seconds: u32) -> result<u32, string>;
 
     /// Saves lyrics for an audio item (replacing existing ones). `format`
     /// is the lyric file extension (`lrc`, `txt`); content ≤ 2 MiB by
@@ -535,8 +1340,109 @@ interface host {
     /// modify collections it created (the host keeps the ownership ledger).
     create-collection: func(name: string, item-ids: list<string>) -> result<string, string>;
 
-    /// Adds/removes items (≤ 1000 each) on a collection THIS PLUGIN owns.
+    /// Adds/removes items (≤ 1000 each) on a collection THIS PLUGIN owns. A
+    /// collection that is gone is an error, as in `update-own-collection`.
     update-collection: func(collection-id: string, add: list<string>, remove: list<string>) -> result<_, string>;
+
+    /// Changes a collection THIS PLUGIN made. All of `changes` is checked
+    /// before any of it is saved. With `item-ids`, clients show the items in
+    /// that order. What an administrator locked stays: the name or description
+    /// if locked, and in a locked collection the texts and the poster. In a web
+    /// request, only for an administrator.
+    ///
+    /// Once a user deleted a list, every call on it is an error that starts
+    /// with `gone`, also when somebody made a new one of that name: the host
+    /// never makes it again by itself. A list whose date added somebody changed
+    /// counts as gone too, and so does a playlist its user may not open any
+    /// more. `delete-own-list` takes it off the host's record; what anybody
+    /// makes under that id afterwards is not the plugin's. Needs `own-lists`,
+    /// as do the functions up to `set-own-tags`.
+    update-own-collection: func(collection-id: string, changes: collection-changes) -> result<_, string>;
+
+    /// Creates a playlist OWNED BY THIS PLUGIN that belongs to the user
+    /// `owner-id`, and returns its id. `name` is at most 256 bytes. The items,
+    /// at most 5000, are in the order to play them in, and may repeat. Each must
+    /// be one that user may open, and a film, episode, track or other video: a
+    /// series, album or other folder is an error, so name what is in it. A
+    /// `public` playlist is shown to every user, with what each may open. In a
+    /// user's web request, only for that user.
+    create-playlist: func(owner-id: string, name: string, item-ids: list<string>, public: bool) -> result<string, string>;
+
+    /// Renames a playlist THIS PLUGIN made, and gives it new items: all of
+    /// them, in order, as in `create-playlist`. What is `none` stays. In a
+    /// user's web request, only for a playlist of that user.
+    update-playlist: func(playlist-id: string, name: option<string>, item-ids: option<list<string>>) -> result<_, string>;
+
+    /// Deletes a playlist or collection THIS PLUGIN made, never the items in
+    /// it. One that is gone is no error, however often it is asked for.
+    delete-own-list: func(list-id: string) -> result<_, string>;
+
+    /// Makes `tags` the tags of THIS PLUGIN on each item, at most 1000 items a
+    /// call. The host adds those the item does not have, and takes away those
+    /// it added for this plugin before and that are not in the list any more.
+    /// It never takes away a tag somebody else added, even one the plugin
+    /// wants too; only one of its own that somebody took off and put back
+    /// before the next call for that item still counts as its own. Only the
+    /// item itself is tagged, not what is in it. An item that does not exist,
+    /// or whose tags an administrator locked, is passed over.
+    ///
+    /// Returns how many of the items, from the first, are done: fewer than all,
+    /// or none, when the time of the plugin call runs short, or a refresh keeps
+    /// the next one busy for so long. Call again with the rest.
+    ///
+    /// Tags also decide what users with parental controls may see, so a tag
+    /// that is allowed or blocked for any user is an error here, and one that
+    /// became so later stays on the item. In a web request, only for an
+    /// administrator.
+    set-own-tags: func(items: list<item-tags>) -> result<u32, string>;
+
+    /// Queues a refresh of one item, as "Scan for new and updated files" in the
+    /// web client does: it looks for what is new and replaces nothing. A
+    /// series, season, album, artist or photo album (a folder of a photo library)
+    /// is refreshed with what is in it; a library or a plain folder is an error. At most 60 an hour. In a web request, only for
+    /// an administrator; needs `library-background` elsewhere.
+    refresh-item: func(item-id: string) -> result<_, string>;
+
+    /// Adds a line to the server's activity log, which administrators see on
+    /// the dashboard. The host puts the plugin's name in front of `name`. Both
+    /// are plain text on one line, cut at 100 and 500 characters; an empty
+    /// `name` is an error, and so is a plugin name without a letter or digit.
+    /// At most 60 an hour. In a web request, only for an administrator; needs
+    /// `library-background` elsewhere.
+    log-activity: func(name: string, text: string) -> result<_, string>;
+
+    /// Puts links on item pages, beside those to TheMovieDb and the others,
+    /// in every client that shows them. The list replaces the one the plugin
+    /// set before; an empty list removes its links. At most 20 links. A list
+    /// with a link that is refused changes nothing and is an error saying why.
+    ///
+    /// The host saves the links and fills them in itself, so the plugin is not
+    /// called when somebody opens a page, and they stay over a restart. They
+    /// are the same for every user, and gone while the plugin is disabled, has
+    /// failed or is uninstalled. Needs `page-rules`.
+    set-item-links: func(links: list<item-link>) -> result<_, string>;
+
+    /// Hides details of movies and episodes from a user until they have watched
+    /// them, in every list and on every item page: in all their clients, for
+    /// administrators too, and for nobody else. The list replaces the one the
+    /// plugin set for that user before; an empty list shows everything again.
+    /// At most 5000 rules per user. What several rules or plugins hide adds up.
+    ///
+    /// The host saves the rules and applies them itself, so the plugin is not
+    /// called when somebody browses, and it cannot choose what is shown
+    /// instead. An item shows again as soon as the user has watched it, and
+    /// hides when they mark it unwatched; a season, once every episode is
+    /// watched. The rules stay over a restart, and when the plugin crashes or
+    /// fails for good. They end while it is disabled, and once it is
+    /// uninstalled; a plugin that cannot be loaded at the start hides nothing.
+    ///
+    /// This keeps a spoiler out of sight. It is no access control: a search
+    /// still finds an item by its real title, what is playing, search hints and
+    /// file names still have it, and so do the functions here that read items.
+    ///
+    /// In a web request, only for the user who asks; for an administrator, any
+    /// user. Needs `page-rules`.
+    set-hidden-details: func(user-id: string, rules: list<hide-rule>) -> result<_, string>;
 
     /// Extracts one embedded subtitle stream of a library item as SRT
     /// bytes (≤ 10 MiB by default; operator-tunable). `stream-index` is
@@ -548,13 +1454,13 @@ interface host {
     /// Replaces THIS plugin's media segments for an item (other providers'
     /// and user-authored segments are untouched — each plugin writes under
     /// its own provider id, like every segment provider). An empty list
-    /// erases the plugin's segments for the item.
+    /// erases the plugin's segments for the item. At most 10,000.
     write-media-segments: func(item-id: string, segments: list<media-segment>) -> result<_, string>;
 }
 
 /// The contract a Ferrofin plugin component implements.
 world plugin {
-    use types.{plugin-descriptor, config-page, task-descriptor, item-summary, metadata-result, plugin-request, plugin-response, web-transform, provider-descriptor, image-candidate};
+    use types.{plugin-descriptor, config-page, task-descriptor, task-step, item-summary, metadata-request, metadata-result, plugin-request, plugin-response, web-transform, web-access-rule, provider-descriptor, image-candidate};
 
     import host;
 
@@ -592,6 +1498,59 @@ world plugin {
     /// are not granted by this list.
     export declared-egress: func() -> list<string>;
 
+    /// The kinds of access this plugin needs (may be empty), read once at
+    /// load. DENY BY DEFAULT: the host refuses a call outside them with an
+    /// error naming the group, and does not deliver an event outside them.
+    /// Declare only what the plugin uses. A name the host does not know, and
+    /// an export that is in use without its group, make the plugin invalid.
+    ///
+    /// - `library-background`: read the whole library, and any user's view of
+    ///   it, while no user is asking: `query-items`, `next-up`, `item-details`,
+    ///   `media-info`, `item-segments`, `item-lyrics`, `item-containers`,
+    ///   `container-items`, `similar-items` and `libraries` in a task, an
+    ///   event, a scan or a metadata lookup. There also to ask for a refresh
+    ///   (`refresh-item`) and to write to the activity log (`log-activity`),
+    ///   which a web request does only for an administrator. Also to analyze items
+    ///   (`scan-targets`), and to be asked for the metadata of every item
+    ///   without being a named provider (`provider-info`). In a web request
+    ///   those functions need no group: they reach what the user asking may
+    ///   open. And to receive `LibraryChanged`, which names every item that
+    ///   changed.
+    /// - `users`: list the users (`users`), and receive
+    ///   `AuthenticationSucceeded`, `AuthenticationFailed`, `UserCreated`,
+    ///   `UserUpdated`, `UserPasswordChanged`, `UserLockedOut`, `UserDeleted`
+    ///   and `UserDataSaved`.
+    /// - `now-playing`: list what is playing (`now-playing`), and receive
+    ///   `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`,
+    ///   `SessionStarted` and `SessionEnded`.
+    /// - `watch-state-write`: `set-user-data`.
+    /// - `messages`: show messages on people's devices (`send-message`).
+    /// - `own-lists`: collections, playlists and tags of the plugin's own
+    ///   (`create-collection`, `update-collection`, `update-own-collection`,
+    ///   `create-playlist`, `update-playlist`, `delete-own-list`,
+    ///   `set-own-tags`).
+    /// - `page-rules`: put links on item pages (`set-item-links`), and hide
+    ///   titles and descriptions there (`set-hidden-details`).
+    /// - `web-scripts`: change the web client's files (`web-transforms`).
+    /// - `media-content`: read what is in the media files (`extract-audio`,
+    ///   `extract-frames`, `extract-subtitle-track`) and the pictures of an
+    ///   item (`item-image`), and add to it (`write-lyrics`,
+    ///   `write-subtitles`, `write-media-segments`).
+    ///
+    /// Internet destinations are declared in `declared-egress`.
+    export declared-access: func() -> list<string>;
+
+    /// Who may open which of the plugin's pages (at most 64 rules, may be
+    /// empty), read once at load. The longest `path-prefix` that matches
+    /// decides; a page no rule covers is open to anyone. The host answers
+    /// `401` to a caller who is not signed in and `403` to a user who is no
+    /// administrator, without running the guest. A path that could be read in
+    /// more than one way needs the strictest access of all the rules: one with
+    /// a `%`, `?`, `#`, `;`, `\` or control character left after decoding, an
+    /// empty, `.` or `..` segment, or a space at either end of one. Another
+    /// case never makes a page more open.
+    export web-access: func() -> list<web-access-rule>;
+
     /// The web-file transformations this plugin declares (may be empty).
     /// Called once at load; applied by the host to served `/web` files
     /// while the plugin is enabled. See the `web-transform` trust note.
@@ -600,7 +1559,8 @@ world plugin {
     /// Handles one HTTP request from the plugin's own URL space
     /// (`/Plugins/{id}/web/…`). A plugin that serves no routes returns
     /// `404` unconditionally. See the `plugin-request` trust note: this
-    /// runs for UNAUTHENTICATED callers too.
+    /// runs for UNAUTHENTICATED callers too, except where `web-access` says
+    /// otherwise.
     export handle-request: func(request: plugin-request) -> plugin-response;
 
     /// This plugin's identity as a NAMED metadata provider, when it is
@@ -609,15 +1569,26 @@ world plugin {
     /// supported kinds, under its `name`: the admin ticks it per library and
     /// ranks it among the built-in providers, and `metadata-lookup` runs at
     /// that rank (see `metadata-result`). A plugin without one is in no
-    /// list: it is asked about every item, ranked like a provider the admin
-    /// left out of the order.
+    /// list: if it declares `library-background` it is asked about every item,
+    /// ranked like a provider the admin left out of the order.
     export provider-info: func() -> option<provider-descriptor>;
 
-    /// Remote-artwork candidates for one item (empty for non-providers).
-    /// Called during the scan for items still missing artwork after the
-    /// built-in providers ran; the host downloads the first suitable
-    /// candidate per missing slot through the plugin's declared egress.
-    export remote-images: func(item: item-summary) -> result<list<image-candidate>, string>;
+    /// Remote-artwork candidates for one item, the best of each type first
+    /// (empty for non-providers). One in the library's language still goes
+    /// before an English one, then one without a language, then the rest.
+    /// Called when a scan or a refresh reaches this plugin in the library's
+    /// image fetcher order and the item can still take an image of a type in
+    /// `provider-descriptor.image-types`. For each such type the host downloads
+    /// the first candidate that fits the library's settings, through the
+    /// plugin's declared egress: a backdrop until the library's limit, one
+    /// image of any other type. It goes on to the next candidate when an
+    /// address gives no image (a 403, a 404, a redirect), and gives the type up
+    /// for this time when the server fails. At most 50 candidates of a type are read.
+    /// Also called each time an administrator opens an item's image dialog,
+    /// which lists the candidates for them to pick from. The host downloads
+    /// the picked one by its own rules, so a private address needs its
+    /// `image_private_http_allow` setting, whatever the plugin may contact.
+    export remote-images: func(request: metadata-request) -> result<list<image-candidate>, string>;
 
     /// The item kinds this plugin ANALYZES (`Movie`, `Episode`, `Audio`,
     /// …). Empty — the common case — means the plugin is not an analyzer
@@ -638,32 +1609,146 @@ world plugin {
     /// The background tasks this plugin contributes (may be empty).
     export tasks: func() -> list<task-descriptor>;
 
-    /// Runs one of the plugin's tasks to completion. `task-id` is the
-    /// `task-descriptor.id` the plugin advertised. An `err` return is
-    /// recorded as a failed task run.
-    export run-task: func(task-id: string) -> result<_, string>;
+    /// Runs one step of one of the plugin's tasks. `task-id` is the
+    /// `task-descriptor.id` the plugin advertised; `cursor` is `none` in the
+    /// first step and then what the step before returned. Answer `done` when
+    /// the task is finished, in the first step if it is a short one.
+    ///
+    /// Each step has the time of one call, so do a part of a long task and
+    /// return `more`. Between steps the plugin's web requests and events are
+    /// served, and the task ends when an administrator stops it, disables the
+    /// plugin, or its time limit is up: save what is done as you go. An `err`
+    /// return ends the run as failed, and so do 100 steps in a row that repeat
+    /// the cursor and the percentage of the one before.
+    export run-task: func(task-id: string, cursor: option<string>) -> result<task-step, string>;
 
     /// Delivers one domain event. `event-name` is the server's stable event
     /// type name (`LibraryChanged`, `PlaybackStart`, …); `event-json` is its
     /// serialized payload. Called only while the plugin is enabled; a slow
-    /// consumer loses oldest events rather than slowing the server.
+    /// consumer loses events rather than slowing the server.
+    ///
     /// `LibraryChanged` is each batch of library changes the server
     /// announces, unfiltered by user, `LibraryUpdateDuration` seconds after
-    /// the batch's first change. `PlaybackProgress` is each report of a
+    /// the batch's first change: the ids in `ItemsAdded`, `ItemsUpdated` and
+    /// `ItemsRemoved`, without dashes. `PlaybackProgress` is each report of a
     /// client, and one a second in between while a session plays, with
-    /// `IsAutomated` true and an estimated position.
+    /// `IsAutomated` true and an estimated position; `IsPaused` tells a pause.
+    ///
+    /// `UserUpdated` follows a change of a user's name, permissions, library
+    /// access or parental limits, and is that user's id alone, as a JSON
+    /// string: read what they may open again with `query-items`. None is sent
+    /// when an LDAP sign-in makes a user an administrator, or no longer one,
+    /// nor when an account is locked (`UserLockedOut`).
+    ///
+    /// `UserDataSaved` follows a change of what a user watched, liked or marked
+    /// as favorite: `UserId`, `ItemId`, the `Reason` (`PlaybackStart`,
+    /// `PlaybackFinished`, `TogglePlayed` (also each other version of a video
+    /// when one is marked or finished), `UpdateUserRating`, `UpdateUserData`,
+    /// or `Import` for a plugin's write) and what is stored now: `Played`,
+    /// `PlayCount`, `PlaybackPositionTicks`, `LastPlayedDate`, `IsFavorite`,
+    /// `Likes`. None follows a player's progress reports, nor `set-user-data`
+    /// in the plugin that called it. Do not answer an `Import` with a write:
+    /// another plugin may answer that one.
+    ///
+    /// `UserCreated`, `UserPasswordChanged`, `UserLockedOut` and `UserDeleted`
+    /// carry `UserId` and `UserName`; `AuthenticationFailed` the `UserName`
+    /// tried, at most 256 characters of what anybody may type (or the name of
+    /// the single sign-on provider, when it failed before it named anyone).
+    /// `PluginInstalled`, `PluginUpdated` and `PluginUninstalled` carry
+    /// `PluginId`, `Name` and `Version`, and take effect when the server
+    /// restarts. `PendingRestart` says that it needs to, and carries nothing.
+    ///
+    /// Events can be lost, so catch up in a task on what must not be missed.
     export on-event: func(event-name: string, event-json: string);
 
     /// Offers metadata for one library item when the library scanner
     /// refreshes it, as one of the item kind's remote providers, at this
-    /// plugin's rank among them
-    /// (see `metadata-result`). `item` identifies the item (id, name, kind,
-    /// path); `provider-ids` are the item's known external ids plus every id
-    /// a provider ranked above this one answered with in the same pass.
+    /// plugin's rank among them (see `metadata-result`).
     /// Return `none` when this plugin has nothing to offer (the common case
     /// — a plugin that is not a metadata source returns `none`
     /// unconditionally). An `err` counts as a provider failure, as a
     /// built-in provider's failed request does: the item's refresh is not
     /// recorded as complete, so the next scan asks again.
-    export metadata-lookup: func(item: item-summary, provider-ids: list<tuple<string, string>>) -> result<option<metadata-result>, string>;
+    export metadata-lookup: func(request: metadata-request) -> result<option<metadata-result>, string>;
+}
+
+/// OPTIONAL: answers the Identify dialog. A plugin that has it includes this
+/// world beside `plugin` in a world of its own, and generates its bindings from
+/// that (`wit_bindgen::generate!` then needs `generate_all`):
+///
+///     world mine {
+///         include ferrofin:plugin/plugin@0.6.0;
+///         include ferrofin:plugin/identify@0.6.0;
+///     }
+world identify {
+    use types.{search-request, search-result};
+
+    /// Searches this plugin's source for what an administrator is identifying.
+    /// Asked for the kinds in `provider-info`'s `supported-kinds`, in the
+    /// libraries where the plugin is ticked (in every one when the client asks
+    /// for disabled providers too); a plugin without `provider-info`
+    /// is never asked, and neither is one while any other user searches. At
+    /// most 50 results are taken. An `err`, like a trap or a late answer,
+    /// leaves the other providers' results as they are. The time a call may
+    /// take covers the wait for the plugin's earlier calls here: a search
+    /// behind a long task may go unanswered.
+    export remote-search: func(request: search-request) -> result<list<search-result>, string>;
+}
+
+/// OPTIONAL: a source of subtitles, in the subtitle search and for the
+/// libraries' own downloads. Included like `identify`; `lyrics` and `similar`
+/// are too.
+///
+/// These three worlds show under the name in `provider-info`, and a plugin
+/// without `provider-info` is never asked. `similar` is asked for the kinds in
+/// its `supported-kinds` only, which also list the plugin among the metadata
+/// downloaders for them; a plugin that is only a source of subtitles or lyrics
+/// leaves them empty. An administrator turns the source on or off and orders it
+/// for each library; a search by hand asks every source, one turned off too.
+///
+/// Their calls act for nobody: every function that takes an item or a user is an
+/// error in them, whatever `declared-access` says, because a user who is no
+/// administrator may be the one searching. Answer from the request.
+///
+/// An `err`, like a trap or a late answer, leaves the other sources' results as
+/// they are. The time a call may take covers the wait for the plugin's earlier
+/// calls.
+world subtitles {
+    use types.{subtitle-request, subtitle-result, subtitle-file};
+
+    /// Finds subtitles for a video. At most 50 results are taken.
+    export subtitle-search: func(request: subtitle-request) -> result<list<subtitle-result>, string>;
+
+    /// Hands over the subtitle a search called `id`. The host stores it as it
+    /// stores an uploaded one, or shows it.
+    export subtitle-download: func(id: string) -> result<subtitle-file, string>;
+}
+
+/// OPTIONAL: a source of lyrics, in the lyrics search and for the libraries' own
+/// downloads. See `subtitles`.
+world lyrics {
+    use types.{lyric-request, lyric-result, lyric-file};
+
+    /// Finds lyrics for a track. At most 50 results are taken, with at most as
+    /// much text between them as one file may have.
+    export lyric-search: func(request: lyric-request) -> result<list<lyric-result>, string>;
+
+    /// Hands over the lyrics a search called `id`, or `none` when there are
+    /// none by it. The host stores them as it stores uploaded ones, or shows
+    /// them.
+    export lyric-download: func(id: string) -> result<option<lyric-file>, string>;
+}
+
+/// OPTIONAL: suggests titles for the similar items of a page. See `subtitles`.
+world similar {
+    use types.{similar-request, similar-result};
+
+    /// Names titles like the given one, most alike first; at most 100 are
+    /// taken. Asked in the libraries where the plugin is ticked as a similarity
+    /// provider. The host keeps an answer for a week from when it first shows,
+    /// whoever looks, and one that names nothing for a day. A page waits 2 seconds for it, and not at
+    /// all when it is this plugin that asks (`similar-items`); a later
+    /// answer is shown the next time. While the plugin works on one item's
+    /// answer it is not asked for another's.
+    export similar-lookup: func(request: similar-request) -> result<list<similar-result>, string>;
 }

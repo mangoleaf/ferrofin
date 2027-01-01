@@ -255,6 +255,9 @@ pub struct WiredApp {
     /// The concrete configuration manager behind `state.config`, for the
     /// listeners the composition root registers once the boot checks have run.
     pub configuration: Arc<FerrofinServerConfigurationManager>,
+    /// Tells the plugins what users watched. Kept here because the user-data
+    /// manager holds its listeners weakly.
+    pub plugin_watch_state: Arc<dyn ferrofin_traits::library::UserDataSaveListener>,
 }
 
 /// The concrete [`LifecycleController`] for the running server.
@@ -279,6 +282,12 @@ pub struct FerrofinLifecycleController {
     /// opposed to a shutdown or a signal (which exit the process even when a
     /// plugin had flagged restart-required).
     restart_requested: std::sync::atomic::AtomicBool,
+    /// Where the first pending restart is announced, and the runtime that
+    /// does it: what flags one is not always async.
+    events: Option<(
+        tokio::runtime::Handle,
+        Arc<dyn ferrofin_traits::events::EventManager>,
+    )>,
 }
 
 impl FerrofinLifecycleController {
@@ -290,7 +299,16 @@ impl FerrofinLifecycleController {
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             restart_pending: std::sync::atomic::AtomicBool::new(false),
             restart_requested: std::sync::atomic::AtomicBool::new(false),
+            events: None,
         }
+    }
+
+    /// Announces the first pending restart on `events` (C#
+    /// `HasPendingRestartChanged`). Called in the server's runtime.
+    #[must_use]
+    pub fn with_events(mut self, events: Arc<dyn ferrofin_traits::events::EventManager>) -> Self {
+        self.events = Some((tokio::runtime::Handle::current(), events));
+        self
     }
 
     /// Whether the stop that drained the server was `POST /System/Restart` (or a
@@ -329,8 +347,17 @@ impl LifecycleController for FerrofinLifecycleController {
     }
 
     fn mark_restart_required(&self) {
-        self.restart_pending
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let already = self
+            .restart_pending
+            .swap(true, std::sync::atomic::Ordering::SeqCst);
+        if let (false, Some((runtime, events))) = (already, &self.events) {
+            let events = Arc::clone(events);
+            runtime.spawn(async move {
+                let _ = events
+                    .publish(ferrofin_traits::events::PENDING_RESTART, "{}")
+                    .await;
+            });
+        }
     }
 
     fn is_shutting_down(&self) -> bool {
@@ -998,7 +1025,7 @@ pub async fn build_app_state(
     );
     let localization: Arc<dyn ferrofin_traits::localization::LocalizationManager> =
         localization_impl.clone();
-    let search_providers: Vec<Arc<dyn ferrofin_providers::RemoteSearchProvider>> = vec![
+    let built_in_search: Vec<Arc<dyn ferrofin_providers::RemoteSearchProvider>> = vec![
         Arc::new(ferrofin_providers::TmdbSearchProvider::new(
             Arc::clone(&tmdb_client),
             ferrofin_providers::TmdbKind::Movie,
@@ -1048,6 +1075,12 @@ pub async fn build_app_state(
             Arc::clone(&audiodb_client),
         )),
     ];
+    // Plugins first, which decides a full tie, as for a refresh's providers.
+    let search_providers = wasm_host
+        .remote_search_providers()
+        .into_iter()
+        .chain(built_in_search)
+        .collect();
     let item_visibility = Arc::new(
         ferrofin_core::item_visibility::ItemVisibility::new(
             db.clone(),
@@ -1564,12 +1597,14 @@ pub async fn build_app_state(
     if let Some(endpoint) = &config.provider_endpoints.lrclib {
         lrclib = lrclib.with_base_url(endpoint);
     }
-    let lyric_providers: Vec<Arc<dyn ferrofin_traits::stubs::LyricProvider>> =
+    let mut lyric_providers: Vec<Arc<dyn ferrofin_traits::stubs::LyricProvider>> =
         vec![Arc::new(lrclib)];
+    lyric_providers.extend(wasm_host.lyric_providers());
     let lyrics: Arc<dyn ferrofin_traits::stubs::LyricManager> = Arc::new(
         FerrofinLyricManager::new()
             .with_self_writes(Arc::clone(&self_writes_guard))
             .with_items(Arc::clone(&item_repository))
+            .with_provider_ids(Arc::clone(&item_persistence_service))
             .with_providers(lyric_providers)
             .with_metadata_path(metadata_root.clone())
             .with_virtual_folders(Arc::clone(&virtual_folders))
@@ -1617,7 +1652,7 @@ pub async fn build_app_state(
         )
         .with_self_writes(Arc::clone(&self_writes_guard)),
     );
-    user_data_impl.set_save_listener(Arc::downgrade(&nfo_listener))?;
+    user_data_impl.add_save_listener(Arc::downgrade(&nfo_listener));
     // Held weakly by the repository and the count service: the evaluator owns
     // the repository. `set` fails only if already set, which nothing else does.
     let _ = scope_visibility.set(Arc::downgrade(&item_visibility));
@@ -1782,7 +1817,7 @@ pub async fn build_app_state(
     // providers below run only for a library that ticked them in its
     // "Similarity providers" list, in the admin's configured order.
     let listenbrainz_client = Arc::new(ferrofin_providers::ListenBrainzClient::new());
-    let similar_providers: Vec<Arc<dyn ferrofin_traits::library::RemoteSimilarItemsProvider>> = vec![
+    let mut similar_providers: Vec<Arc<dyn ferrofin_traits::library::RemoteSimilarItemsProvider>> = vec![
         Arc::new(ferrofin_providers::TmdbSimilarProvider::new(
             Arc::clone(&tmdb_client),
             ferrofin_providers::TmdbKind::Movie,
@@ -1795,6 +1830,7 @@ pub async fn build_app_state(
             Arc::clone(&listenbrainz_client),
         )),
     ];
+    similar_providers.extend(wasm_host.similar_providers());
     let similar_items: Arc<dyn ferrofin_traits::library::SimilarItemsManager> = Arc::new(
         FerrofinSimilarItemsManager::new(db.clone(), Arc::clone(&item_repository))
             .with_remote_providers(similar_providers, Arc::clone(&virtual_folders))
@@ -1817,7 +1853,7 @@ pub async fn build_app_state(
     // The rest of the `CreateItemByName<T>` family (`GetGenre`/`GetMusicGenre`/
     // `GetStudio`/`GetArtist`): a by-name lookup upstream MATERIALIZES the row
     // at `{metadata}/<Kind>/{name}` rather than 404-ing. Shared by the scan's
-    // post-pass (which backfills the `Path` on rows the scan itself wrote) and
+    // post-pass (which backfills the `Path` of rows written without one) and
     // the library manager's on-demand `/MusicGenres/{name}` resolution.
     let by_name_store = ferrofin_core::by_name_store::ByNameStore::new(
         Arc::clone(&item_persistence_service),
@@ -1996,6 +2032,7 @@ pub async fn build_app_state(
         let config_mgr = Arc::clone(&config_mgr);
         move || config_mgr.metadata_configuration()
     });
+    scanner = scanner.with_statistics_after_items(config.db_statistics_after_items as usize);
     // Scan-progress log cadence (bootstrap knob); `None` keeps the 100-item default.
     if let Some(every) = config.scan_progress_every {
         scanner = scanner.with_progress_every(every as usize);
@@ -2306,6 +2343,7 @@ pub async fn build_app_state(
                 configuration_file_name: Some(
                     ferrofin_providers::opensubtitles::CONFIGURATION_FILE_NAME.to_owned(),
                 ),
+                not_supported: false,
             },
             None,
         )
@@ -2339,6 +2377,7 @@ pub async fn build_app_state(
                 has_image: false,
                 can_uninstall: false,
                 configuration_file_name: Some(p.configuration_file_name.to_owned()),
+                not_supported: false,
             },
             None,
         )
@@ -2386,7 +2425,9 @@ pub async fn build_app_state(
     // The lifecycle controller is built early so the plugin manager can flag
     // restart-required after a repository install/uninstall; the system
     // manager receives the same handle further down.
-    let lifecycle_concrete = Arc::new(FerrofinLifecycleController::new(shutdown));
+    let lifecycle_concrete = Arc::new(
+        FerrofinLifecycleController::new(shutdown).with_events(Arc::clone(&event_manager)),
+    );
     let lifecycle: Arc<dyn ferrofin_core::system_manager::LifecycleController> =
         lifecycle_concrete.clone();
     {
@@ -2490,8 +2531,9 @@ pub async fn build_app_state(
     }
     let opensubtitles = Arc::new(opensubtitles);
     subscribe_opensubtitles(&event_bus, &opensubtitles);
-    let subtitle_providers: Vec<Arc<dyn ferrofin_traits::subtitles::SubtitleProvider>> =
+    let mut subtitle_providers: Vec<Arc<dyn ferrofin_traits::subtitles::SubtitleProvider>> =
         vec![opensubtitles];
+    subtitle_providers.extend(wasm_host.subtitle_providers());
     let subtitles: Arc<dyn ferrofin_traits::subtitles::SubtitleManager> = Arc::new(
         FerrofinSubtitleManager::new(
             db.clone(),
@@ -2687,6 +2729,8 @@ pub async fn build_app_state(
         task_manager.register(task);
     }
     wasm_host.subscribe_events(&event_bus, &plugins);
+    let plugin_watch_state = wasm_host.watch_state_listener(&plugins, &user_data);
+    user_data_impl.add_save_listener(Arc::downgrade(&plugin_watch_state));
     let playlists = Arc::new(
         FerrofinPlaylistManager::new(
             db.clone(),
@@ -2921,6 +2965,11 @@ pub async fn build_app_state(
     background.push(task_manager.start_scheduler());
 
     // ---- dto (consumes many of the above) ---------------------------------
+    // What plugins put on item pages and hide there: the plugin host fills it,
+    // the DTO service reads it, and so does saving an item.
+    let page_rules: Arc<dyn ferrofin_traits::page_rules::PageRuleStore> = Arc::new(
+        ferrofin_core::page_rules::FerrofinPageRuleStore::new(Arc::clone(&plugins)),
+    );
     let dto_impl = Arc::new(
         FerrofinDtoService::new(
             db.clone(),
@@ -2942,7 +2991,8 @@ pub async fn build_app_state(
         // row is created with (gl-1597).
         .with_by_name_identity(by_name_identity.clone())
         // `GetMappedPath` maps `Path` and the sources through `PathSubstitutions`.
-        .with_configuration(Arc::clone(&config_trait)),
+        .with_configuration(Arc::clone(&config_trait))
+        .with_page_rules(Arc::clone(&page_rules)),
     );
     // `DtoService` finishes a Live TV channel's DTO itself (C#
     // `DtoService.LivetvManager.AddChannelInfo`), so it needs the Live TV
@@ -3056,6 +3106,34 @@ pub async fn build_app_state(
         Arc::clone(&sessions),
         Arc::clone(&devices),
     );
+
+    // The playlist.xml and collection.xml files a failed write or a stopped
+    // server left out of date (gl-2318). Beside the start, not before it: a
+    // folder can be slow or refuse the write.
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        async move {
+            match container_xml.write_stale_files().await {
+                Ok(did) if did.pending > 0 => tracing::warn!(
+                    written = did.written,
+                    pending = did.pending,
+                    first_error = did.first_error.as_deref().unwrap_or_default(),
+                    "could not write some out-of-date playlist.xml or collection.xml files \
+                     (each one's reason is logged at debug); the playlist's or collection's next \
+                     change, refresh or scan and the next start try again"
+                ),
+                Ok(did) if did.written > 0 => tracing::info!(
+                    written = did.written,
+                    "wrote the out-of-date playlist.xml and collection.xml files from the database"
+                ),
+                Ok(_) => {}
+                Err(err) => tracing::warn!(
+                    %err,
+                    "could not look for out-of-date playlist.xml and collection.xml files"
+                ),
+            }
+        },
+        tracing::info_span!(parent: None, "stale_container_files", trigger = "startup"),
+    )));
 
     // Forward domain events to client sessions over the WebSocket — the Rust
     // shape of Jellyfin's notifier entry points (`LibraryChangedNotifier`,
@@ -3263,11 +3341,20 @@ pub async fn build_app_state(
         plugins: Arc::clone(&plugins),
         users: Arc::clone(&users),
         user_data: Arc::clone(&user_data),
+        dto: Arc::clone(&dto),
         tv: Arc::clone(&tv_series),
         media_streams: Arc::clone(&media_stream_repository),
         lyrics: Arc::clone(&lyrics),
         subtitles: Arc::clone(&subtitles),
         collections: Arc::clone(&collections),
+        playlists: Arc::clone(&playlists),
+        providers: Arc::clone(&providers),
+        activity: Arc::clone(&activity),
+        linked_children: Arc::clone(&linked_children_service),
+        similar_items: Arc::clone(&similar_items),
+        sessions: Arc::clone(&sessions),
+        images: Arc::clone(&image_processor),
+        page_rules: Arc::clone(&page_rules),
         extractor: Arc::new(ferrofin_mediaencoding::FfmpegMediaExtractor::new(
             ffmpeg.ffmpeg.to_string_lossy().into_owned(),
         )),
@@ -3684,7 +3771,8 @@ pub async fn build_app_state(
         )
         .with_quick_connect(Arc::clone(&state.quick_connect))
         // A `picture` claim's URL is downloaded under the image limits.
-        .with_remote_images(Arc::clone(&extension_cx.remote_images)),
+        .with_remote_images(Arc::clone(&extension_cx.remote_images))
+        .with_events(Arc::clone(&event_manager)),
     );
     // The backup engine behind `/Backup*`: archives come from and go back to
     // the live application paths, and each manifest records this release.
@@ -3696,6 +3784,7 @@ pub async fn build_app_state(
             Arc::clone(&state.library),
             Arc::clone(&state.system),
             Arc::clone(&lifecycle),
+            db.backend(),
             ferrofin_health::RELEASE_VERSION,
         ));
     let state = state
@@ -3704,6 +3793,7 @@ pub async fn build_app_state(
         .with_sync_play(sync_play)
         .with_live_tv(live_tv)
         .with_file_transformations(Arc::clone(&file_transformations))
+        .with_page_rules(page_rules)
         .with_merge_versions(merge_versions)
         .with_ldap(ldap)
         .with_javascript_injector(javascript_injector)
@@ -3803,6 +3893,7 @@ pub async fn build_app_state(
         https,
         base_url,
         configuration: config_mgr,
+        plugin_watch_state,
     })
 }
 
@@ -4726,10 +4817,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         let config = test_config(tmp.path());
-        let db = Database::connect_in_memory()
-            .await
-            .expect("in-memory db opens");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::test_db().await;
         let ffmpeg = FfmpegPaths {
             encoder_app_path_display: None,
             ffmpeg: PathBuf::from("ffmpeg"),
@@ -4777,10 +4865,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         let config = test_config(tmp.path());
-        let db = Database::connect_in_memory()
-            .await
-            .expect("in-memory db opens");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::test_db().await;
 
         let ffmpeg = FfmpegPaths {
             encoder_app_path_display: None,
@@ -4836,6 +4921,35 @@ mod tests {
         lifecycle.stop(false).await.unwrap();
         assert!(!lifecycle.restart_requested());
         assert!(lifecycle.has_pending_restart());
+    }
+
+    /// The first change that takes a restart is announced, later ones are not
+    /// (C# `NotifyPendingRestart`).
+    #[tokio::test]
+    async fn a_pending_restart_is_announced_once() {
+        let bus = ferrofin_core::FerrofinEventManager::new();
+        let (announce, mut announced) = tokio::sync::mpsc::unbounded_channel();
+        bus.subscribe(
+            ferrofin_traits::events::PENDING_RESTART,
+            Arc::new(move |payload: &str| {
+                announce.send(payload.to_owned()).unwrap();
+                ferrofin_core::event_manager::consumer_done()
+            }),
+        );
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let lifecycle = Arc::new(FerrofinLifecycleController::new(tx).with_events(Arc::new(bus)));
+        // A listener of a settings save runs outside the runtime's own threads.
+        for _ in 0..2 {
+            let lifecycle = Arc::clone(&lifecycle);
+            std::thread::spawn(move || lifecycle.mark_restart_required())
+                .join()
+                .unwrap();
+        }
+        assert_eq!(announced.recv().await.as_deref(), Some("{}"));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(announced.try_recv().is_err(), "announced twice");
     }
 
     /// A SIGTERM or SIGINT marks the server as shutting down without asking for

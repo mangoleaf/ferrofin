@@ -8,8 +8,10 @@ use ferrofin_core::item_persistence_service::backfill_missing_sort_names;
 use ferrofin_core::item_type_lookup::{IdDerivation, stored_type_name};
 use ferrofin_core::localization_manager::LocalizationManager;
 use ferrofin_core::{FerrofinItemPersistenceService, FerrofinPeopleRepository};
-use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::test_support::file_db;
+use ferrofin_db::test_support::postgres::TestServer;
+use ferrofin_db::{Database, sql};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::persistence::ItemPersistenceService as _;
@@ -30,15 +32,6 @@ const SORT_NAME: &str =
 const NAMES: &str = r#"SELECT "CleanName" || '|' || "SortName" FROM "BaseItems"
     WHERE "Id" = '00000000-0000-0000-0000-000000000002'"#;
 const CLEAN_VALUE: &str = r#"SELECT "CleanValue" FROM "ItemValues""#;
-
-/// Opens the database at `path` as one more server would, with the schema applied.
-async fn file_db(path: &std::path::Path) -> Database {
-    let db = Database::connect(&format!("sqlite://{}", path.display()))
-        .await
-        .expect("open the database");
-    db.run_migrations().await.expect("migrations apply");
-    db
-}
 
 fn store(db: &Database) -> FerrofinItemPersistenceService {
     FerrofinItemPersistenceService::new(db.clone())
@@ -84,17 +77,13 @@ async fn repaired<T>(
         .await
         .expect("a film");
     for statement in before {
-        sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+        sql::query(sql::AssertSqlSafe(statement.as_str()))
             .execute(db.writer())
             .await
             .expect(statement);
     }
-    let mut tx = other
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .expect("begin");
-    sqlx::query(sqlx::AssertSqlSafe(save.as_str()))
+    let mut tx = other.writer().begin_write().await.expect("begin");
+    sql::query(sql::AssertSqlSafe(save.as_str()))
         .execute(&mut *tx)
         .await
         .expect(&save);
@@ -103,7 +92,7 @@ async fn repaired<T>(
         tx.commit().await.expect("commit");
     });
     done.expect(&save);
-    sqlx::query_scalar(read)
+    sql::query_scalar(read)
         .fetch_one(db.pool())
         .await
         .expect(read)
@@ -156,8 +145,11 @@ async fn assert_repaired<T>(
     repair: impl AsyncFnOnce(FerrofinItemPersistenceService) -> Result<T, ServiceError>,
     want: &str,
 ) {
-    let got = repaired(before, save, read, async |db| repair(store(db)).await);
-    assert_eq!(got.await, want);
+    // They do not run on PostgreSQL: no data they are for gets into such a database.
+    if TestServer::configured().is_none() {
+        let got = repaired(before, save, read, async |db| repair(store(db)).await);
+        assert_eq!(got.await, want);
+    }
 }
 
 /// Up to 10.11 a clean name kept its punctuation.

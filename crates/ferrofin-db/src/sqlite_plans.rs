@@ -144,11 +144,12 @@ mod tests {
         let memory = crate::Database::connect_in_memory()
             .await
             .expect("memory connect");
+        let parts = file.backend.sqlite().expect("SQLite");
         for pool in [
-            file.pool(),
-            file.writer(),
-            &file.checkpointer,
-            memory.pool(),
+            file.sqlite_pool().expect("reader"),
+            file.sqlite_writer().expect("writer"),
+            &parts.checkpointer,
+            memory.sqlite_pool().expect("memory"),
         ] {
             assert_eq!(option_rows_and_re_prepares(pool).await, (1, 2, 0));
         }

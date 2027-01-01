@@ -3,10 +3,11 @@
 //! [`track_http`] is an [`axum::middleware::from_fn`] layer the composition root
 //! mounts (only when metrics are enabled) AFTER routing, so it sees the
 //! [`MatchedPath`] template and the final status code. When the crate's
-//! instrument [`OnceLock`] is unset it is a pure pass-through.
+//! instrument [`OnceLock`] is unset it is a pure pass-through. It also records
+//! the [`DatabaseTime`] that the composition root's layer inside it reports.
 
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{MatchedPath, Request};
 use axum::http::{Method, StatusCode};
@@ -26,16 +27,35 @@ const DURATION_BUCKETS: &[f64] = &[
     8.192, 16.384, 32.768,
 ];
 
+/// The boundaries of the database time: those of the request it is a part of, and
+/// three below them, because a query on SQLite takes a fraction of a millisecond.
+const DATABASE_BUCKETS: &[f64] = &[
+    0.000_125, 0.000_25, 0.000_5, 0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128, 0.256,
+    0.512, 1.024, 2.048, 4.096, 8.192, 16.384, 32.768,
+];
+
+/// How long a request used the database: what a layer inside [`track_http`] puts
+/// into the response's extensions, for `ferrofin_http_request_database_seconds`.
+/// The two are parts of the request's time and do not overlap.
+#[derive(Debug, Clone, Copy)]
+pub struct DatabaseTime {
+    /// While at least one statement ran.
+    pub query: Duration,
+    /// While none ran and at least one waited for a connection.
+    pub connection_wait: Duration,
+}
+
 /// The process-global HTTP instrument set. Set once by
 /// [`crate::init`]; read by [`track_http`] on every request.
 static HTTP_INSTRUMENTS: OnceLock<HttpInstruments> = OnceLock::new();
 
-/// The three `http_*` instruments plus the route-label lookup that gives them
-/// their `controller`/`action` values.
+/// The three `http_*` instruments, the database's part of a request, and the
+/// route-label lookup that gives them their `controller`/`action` values.
 pub(crate) struct HttpInstruments {
     received: Counter<u64>,
     in_progress: UpDownCounter<i64>,
     duration: Histogram<f64>,
+    database: Histogram<f64>,
     labels: RouteLabels,
 }
 
@@ -57,6 +77,15 @@ impl HttpInstruments {
                 .with_description("The duration of HTTP requests processed by the application.")
                 .with_boundaries(DURATION_BUCKETS.to_vec())
                 .build(),
+            database: meter
+                .f64_histogram("ferrofin_http_request_database_seconds")
+                .with_description(
+                    "The part of a request's duration in which at least one database query of it \
+                     ran (query), or none ran and at least one waited for a connection \
+                     (connection_wait). Queries side by side count once.",
+                )
+                .with_boundaries(DATABASE_BUCKETS.to_vec())
+                .build(),
             labels,
         }
     }
@@ -70,7 +99,9 @@ pub(crate) fn install(instruments: HttpInstruments) {
 
 /// axum middleware recording `http_requests_received_total`,
 /// `http_requests_in_progress`, and `http_request_duration_seconds` with the
-/// `code`/`method`/`controller`/`action`/`endpoint` labels.
+/// `code`/`method`/`controller`/`action`/`endpoint` labels, and
+/// `ferrofin_http_request_database_seconds` when the response carries a
+/// [`DatabaseTime`].
 ///
 /// Pass-through when the instruments are not installed (metrics disabled).
 pub async fn track_http(req: Request, next: Next) -> Response {
@@ -101,6 +132,21 @@ pub async fn track_http(req: Request, next: Next) -> Response {
     drop(in_progress);
 
     let [method, controller, action, page, endpoint] = shared;
+    if let Some(time) = response.extensions().get::<DatabaseTime>() {
+        for (part, time) in [
+            ("query", time.query),
+            ("connection_wait", time.connection_wait),
+        ] {
+            let labelled = [
+                KeyValue::new("part", part),
+                method.clone(),
+                controller.clone(),
+                action.clone(),
+                endpoint.clone(),
+            ];
+            inst.database.record(time.as_secs_f64(), &labelled);
+        }
+    }
     let code = KeyValue::new("code", code_label(response.status()));
     let labelled = [method, controller, action, page, endpoint, code];
     inst.received.add(1, &labelled);

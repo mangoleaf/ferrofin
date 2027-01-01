@@ -11,6 +11,13 @@ use libsqlite3_sys as ffi;
 
 type Mapping = fn(&str) -> String;
 
+/// Byte-wise forms of the invariant casing functions for ASCII input.
+#[derive(Clone, Copy)]
+enum AsciiCase {
+    Lower,
+    Upper,
+}
+
 /// The longest ASCII input an [`ascii`](TextFunction::ascii) form maps on the
 /// stack. Longer ASCII input takes the heap path, with the same result.
 const ASCII_STACK_BYTES: usize = 256;
@@ -21,7 +28,7 @@ struct TextFunction {
     /// What `map` does to each byte of ASCII input, for a function that works
     /// byte by byte there. These run for every row a search scans, so they
     /// skip `map`'s `String`.
-    ascii: Option<fn(&u8) -> u8>,
+    ascii: Option<AsciiCase>,
 }
 
 impl TextFunction {
@@ -74,15 +81,18 @@ unsafe extern "C" fn map_text(
         };
         let bytes = std::slice::from_raw_parts(ptr, len);
         let function = &*ffi::sqlite3_user_data(ctx).cast::<TextFunction>();
-        if let Some(ascii) = function.ascii
+        if let Some(case) = function.ascii
             && len <= ASCII_STACK_BYTES
             && bytes.is_ascii()
         {
             let mut mapped = [0_u8; ASCII_STACK_BYTES];
-            for (to, from) in mapped.iter_mut().zip(bytes) {
-                *to = ascii(from);
+            let mapped = &mut mapped[..len];
+            mapped.copy_from_slice(bytes);
+            match case {
+                AsciiCase::Lower => mapped.make_ascii_lowercase(),
+                AsciiCase::Upper => mapped.make_ascii_uppercase(),
             }
-            result_text(ctx, &mapped[..len]);
+            result_text(ctx, mapped);
             return;
         }
         let Ok(input) = std::str::from_utf8(bytes) else {
@@ -115,11 +125,11 @@ unsafe extern "C" fn register_on_connection(
         TextFunction::whole(ferrofin_util::sort_name::previous_forced_sort_key);
     static LOWER: TextFunction = TextFunction {
         map: lower_invariant,
-        ascii: Some(u8::to_ascii_lowercase),
+        ascii: Some(AsciiCase::Lower),
     };
     static UPPER: TextFunction = TextFunction {
         map: upper_invariant,
-        ascii: Some(u8::to_ascii_uppercase),
+        ascii: Some(AsciiCase::Upper),
     };
     // The current derivation: Live TV's programme filters compare it with
     // `get_clean_value` binds at run time. The previous one stays on the
@@ -177,6 +187,7 @@ pub(crate) fn register() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql;
 
     #[rstest::rstest]
     #[case("Élodie")]
@@ -198,10 +209,11 @@ mod tests {
     #[case(&format!("{}C", "Ab".repeat(128)))] // 257 bytes
     #[case(&"Ab".repeat(4096))]
     #[case(&format!("{}É", "Ab".repeat(4096)))]
+    #[case(&(0..=0x7f_u8).map(char::from).collect::<String>())] // every ASCII byte
     #[tokio::test]
     async fn sql_matches_rust(#[case] input: &str) {
         let db = crate::Database::connect_in_memory().await.unwrap();
-        let result: (String, String, String) = sqlx::query_as(
+        let result: (String, String, String) = sql::query_as(
             "SELECT ferrofin_lower_invariant(?1), ferrofin_upper_invariant(?1), ferrofin_clean_value(?1)",
         ).bind(input).fetch_one(db.pool()).await.unwrap();
         assert_eq!(
@@ -212,7 +224,7 @@ mod tests {
                 get_clean_value(input)
             )
         );
-        let null: Option<String> = sqlx::query_scalar("SELECT ferrofin_upper_invariant(NULL)")
+        let null: Option<String> = sql::query_scalar("SELECT ferrofin_upper_invariant(NULL)")
             .fetch_one(db.pool())
             .await
             .unwrap();
@@ -227,7 +239,7 @@ mod tests {
     async fn clean_value_functions_are_the_current_and_the_previous_derivation() {
         let db = crate::Database::connect_in_memory().await.unwrap();
         let result: (String, String) =
-            sqlx::query_as("SELECT ferrofin_clean_value(?1), ferrofin_previous_clean_value(?1)")
+            sql::query_as("SELECT ferrofin_clean_value(?1), ferrofin_previous_clean_value(?1)")
                 .bind("Zoe\u{308} Saldan\u{303}a: Stra\u{df}e")
                 .fetch_one(db.pool())
                 .await
@@ -258,7 +270,7 @@ mod tests {
     ) {
         let db = crate::Database::connect_in_memory().await.unwrap();
         let result: (String, String) =
-            sqlx::query_as("SELECT ferrofin_lower_invariant(?1), ferrofin_upper_invariant(?1)")
+            sql::query_as("SELECT ferrofin_lower_invariant(?1), ferrofin_upper_invariant(?1)")
                 .bind(input)
                 .fetch_one(db.pool())
                 .await
@@ -269,23 +281,23 @@ mod tests {
     #[tokio::test]
     async fn builtins_and_persistent_schema_keep_their_original_semantics() {
         let db = crate::Database::connect_in_memory().await.unwrap();
-        let value: String = sqlx::query_scalar("SELECT lower('É')")
+        let value: String = sql::query_scalar("SELECT lower('É')")
             .fetch_one(db.pool())
             .await
             .unwrap();
         assert_eq!(value, "É", "do not override SQLite lower");
-        sqlx::query("CREATE TABLE casing_test (name TEXT)")
+        sql::query("CREATE TABLE casing_test (name TEXT)")
             .execute(db.writer())
             .await
             .unwrap();
         assert!(
-            sqlx::query("CREATE INDEX unsafe_index ON casing_test(ferrofin_upper_invariant(name))")
+            sql::query("CREATE INDEX unsafe_index ON casing_test(ferrofin_upper_invariant(name))")
                 .execute(db.writer())
                 .await
                 .is_err()
         );
         assert!(
-            sqlx::query("SELECT ferrofin_lower_invariant(CAST(x'ff' AS TEXT))")
+            sql::query("SELECT ferrofin_lower_invariant(CAST(x'ff' AS TEXT))")
                 .fetch_one(db.pool())
                 .await
                 .is_err(),
@@ -300,7 +312,7 @@ mod tests {
         for _ in 0..2 {
             let db = crate::Database::connect(&url).await.unwrap();
             for pool in [db.pool(), db.writer()] {
-                let value: String = sqlx::query_scalar("SELECT ferrofin_upper_invariant('é')")
+                let value: String = sql::query_scalar("SELECT ferrofin_upper_invariant('é')")
                     .fetch_one(pool)
                     .await
                     .unwrap();

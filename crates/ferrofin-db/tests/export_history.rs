@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use ferrofin_db::export::{
-    CODE_PRODUCT_VERSION, DOCKER, Disposition, EXPORTED_DATABASE, JELLYFIN_MIGRATIONS,
+    CODE_PRODUCT_VERSION, Disposition, EXPORTED_DATABASE, JELLYFIN_MIGRATIONS, Layout,
     SCHEMA_PRODUCT_VERSION, SourceDirs, export_data_dir,
 };
 use ferrofin_db::{DbError, JELLYFIN_GENERATIONS, JellyfinGeneration, repair_markers};
@@ -387,7 +387,7 @@ async fn every_generation_records_the_target_schema_and_leaves_the_code_migratio
 
             let summary = export_data_dir(
                 &SourceDirs::new(&source),
-                &DOCKER,
+                &Layout::docker(),
                 &source.join(EXPORTED_DATABASE),
                 &out,
                 BUILD,
@@ -469,7 +469,7 @@ async fn a_database_without_a_lock_table_is_rewritten_without_one() {
 
     export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -525,9 +525,15 @@ async fn a_native_database_gets_exactly_a_fresh_install_s_history() {
     sqlx::Connection::close(conn).await.unwrap();
     let out = scratch.path().join("out");
 
-    let summary = export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &out, BUILD)
-        .await
-        .unwrap();
+    let summary = export_data_dir(
+        &SourceDirs::new(&source),
+        &Layout::docker(),
+        &database,
+        &out,
+        BUILD,
+    )
+    .await
+    .unwrap();
 
     let fresh: Vec<(String, String)> = FRESH_12_4_HISTORY
         .lines()
@@ -599,7 +605,7 @@ async fn alter(source: &Path, statements: &[&str]) {
 async fn export(source: &Path, out: &Path) -> ferrofin_db::export::ExportSummary {
     export_data_dir(
         &SourceDirs::new(source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         out,
         BUILD,
@@ -612,7 +618,7 @@ async fn export(source: &Path, out: &Path) -> ferrofin_db::export::ExportSummary
 async fn refusal(source: &Path, out: &Path) -> String {
     let error = export_data_dir(
         &SourceDirs::new(source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         out,
         BUILD,
@@ -644,11 +650,12 @@ async fn a_source_without_the_proof_of_a_recorded_routine_s_work_is_refused() {
     .await;
     assert_eq!(
         refusal(&dir, &scratch.path().join("out")).await,
-        "the export marks as done the Jellyfin code migrations whose work Ferrofin already did, but this \
-         database lacks the proof of that work for: MigrateLinkedChildren (rederive_adopted_versions_v160), \
+        "Ferrofin does the work of these Jellyfin code migrations itself, and this database lacks the proof \
+         that it did: MigrateLinkedChildren (rederive_adopted_versions_v160), \
          MigrateRatingLevels (rating_levels_v122). A Ferrofin \
          release older than the repair doing it last started on it: start this release on the data directory \
-         once, stop it and export again"
+         once, stop it and run the command again (its start runs the migrations and conversions the command \
+         needs)"
     );
 
     // Adopted from 10.11 with the adoption's record: its membership import and
@@ -659,7 +666,7 @@ async fn a_source_without_the_proof_of_a_recorded_routine_s_work_is_refused() {
     let reason = refusal(&dir, &scratch.path().join("out")).await;
     assert!(
         reason.contains(
-            "for: MigrateLinkedChildren (the adoption's membership import), MigrateLinkedChildren \
+            "did: MigrateLinkedChildren (the adoption's membership import), MigrateLinkedChildren \
              (missing_item_sweeps_v12). "
         ),
         "{reason}"

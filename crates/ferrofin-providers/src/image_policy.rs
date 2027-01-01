@@ -79,9 +79,15 @@ impl<'a> ImageAcquisitionPolicy<'a> {
         }
     }
 
+    /// Whether an item with `count` images of each type can take one more of
+    /// any of `types` (the negation of `ItemImageProvider.ContainsImages`).
+    #[must_use]
+    pub fn has_room(self, types: &[ImageType], count: impl Fn(ImageType) -> usize) -> bool {
+        types.iter().any(|kind| count(*kind) < self.limit(*kind))
+    }
+
     /// Whether a remote candidate qualifies. An unknown width is allowed,
-    /// matching upstream's nullable-width check; dynamic providers only use
-    /// the positive-limit check because they do not offer remote dimensions.
+    /// matching upstream's nullable-width check.
     #[must_use]
     pub fn accepts(self, image_type: ImageType, width: Option<i32>) -> bool {
         self.limit(image_type) > 0

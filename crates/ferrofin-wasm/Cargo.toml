@@ -11,14 +11,17 @@ workspace = true
 
 [dependencies]
 ferrofin-traits.workspace = true
+ferrofin-common.workspace = true
 ferrofin-db.workspace = true
 ferrofin-providers.workspace = true
 ferrofin-util.workspace = true
 ferrofin-health.workspace = true
+base64.workspace = true
 chrono.workspace = true
 ferrofin-model.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true }
+serde.workspace = true
 serde_json.workspace = true
 crc32fast.workspace = true
 regex.workspace = true
@@ -31,10 +34,15 @@ wasmtime-wasi.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 
 [dev-dependencies]
+# `test_support`: the database the tests open.
+ferrofin-db = { workspace = true, features = ["test-util"] }
 # The concrete managers the tests run the host against; the host itself sees
 # only `ferrofin-traits`.
 ferrofin-core.workspace = true
+ferrofin-drawing.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 wat.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 rstest.workspace = true
+image.workspace = true

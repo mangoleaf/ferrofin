@@ -2,8 +2,9 @@
 //! **inline WAT fixtures** compiled at test time via the `wat` crate — no
 //! `.wasm` binaries in the repo (artifact policy, docs/EXTENSIONS.md).
 //!
-//! The fixture component implements the `ferrofin:plugin@0.5.0` world by
-//! hand at the canonical-ABI level. Its `run-task` export dispatches on the
+//! The fixture component implements the plugin world by hand at the
+//! canonical-ABI level, and names no contract version, so it runs as the
+//! newest. Its `run-task` export dispatches on the
 //! task id so one component covers every containment path:
 //! `ok` succeeds · `boom` returns an orderly guest error · `trap` hits
 //! `unreachable` · `loop` spins forever (epoch deadline) · `grow` asks for
@@ -20,6 +21,7 @@ use ferrofin_traits::plugins::{PluginDescriptor, PluginImage, PluginManager};
 use ferrofin_wasm::{WasmPluginHost, WasmSettings};
 
 mod common;
+use common::clock_sleeper_wat;
 
 use ferrofin_wasm::TEST_FIXTURE_WAT as FIXTURE_WAT;
 
@@ -625,7 +627,7 @@ fn config_reader_wat() -> String {
     (type $get-config (func (result string)))
     (export "get-config" (func (type $get-config)))
   ))
-  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (import "ferrofin:plugin/host@0.6.0" (instance $host (type $host-interface)))
   (alias export $host "get-config" (func $get-config))
   (core module $mem
     (memory (export "memory") 1)
@@ -644,14 +646,7 @@ fn config_reader_wat() -> String {
     // get-config's answer lands as (ptr, len) at 2240.
     let on_event = "(global.set $events (i32.add (global.get $events) (i32.const 1)))
       (call $get-config (i32.const 2240)))";
-    let tasks = r";; 'c'fg: err(the string on-event's get-config returned)
-      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 99))
-        (then
-          (i32.store (i32.const 768) (i32.const 1))
-          (i32.store (i32.const 772) (i32.load (i32.const 2240)))
-          (i32.store (i32.const 776) (i32.load (i32.const 2244)))
-          (return (i32.const 768))))
-      ;; len-4 ids dispatch on the first byte";
+    let tasks = common::KEPT_STRING_TASK;
     FIXTURE_WAT
         .replace(
             "(memory (export \"memory\") 1)",
@@ -705,6 +700,59 @@ async fn on_event_sees_the_saved_configuration() {
         }
     }
     assert_eq!(seen, r#"{"k":"v"}"#, "get-config inside on-event");
+}
+
+/// `UserUpdated` tells a plugin the user's id and nothing else, when a policy
+/// save changes what they may open.
+#[tokio::test]
+async fn a_user_update_reaches_the_guest_as_the_users_id_alone() {
+    use ferrofin_traits::library::UserManager as _;
+    let keeps_payload = common::keeping_event(FIXTURE_WAT);
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(
+        dir.path(),
+        "hello",
+        &common::declaring(
+            &keeps_payload,
+            &["library-background", "web-scripts", "users"],
+        ),
+    );
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &WasmSettings::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let events = ferrofin_core::FerrofinEventManager::new();
+    host.subscribe_events(&events, &manager());
+    let users = ferrofin_core::FerrofinUserManager::new(ferrofin_db::test_support::test_db().await)
+        .with_events(Arc::new(events));
+    let user = users.create_user("viewer").await.unwrap();
+    let id: uuid::Uuid = user.id.parse().unwrap();
+    let mut policy = users
+        .get_user_dto(&user, None)
+        .await
+        .unwrap()
+        .policy
+        .unwrap();
+    policy.enable_all_folders = false;
+    users.update_policy(id, &policy).await.unwrap();
+
+    let plugin = &host.plugins()[0];
+    let mut seen = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = plugin
+            .run_task_for_test("cfg".to_owned())
+            .await
+            .unwrap_err();
+        if !seen.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(seen, format!("\"{id}\""));
 }
 
 /// A plugin's `LibraryChanged` is each batch of library changes the notifier
@@ -813,73 +861,6 @@ async fn epoch_deadline_interrupts_a_spinning_guest_and_breaker_trips() {
     );
 }
 
-/// The fixture plus real `wasi:clocks/monotonic-clock` + `wasi:io/poll`
-/// imports, shaped like a std guest's. Extra `run-task` ids: `slep` loops
-/// on `subscribe-duration(u64::MAX).block()` (`std::thread::sleep(MAX)`),
-/// `wait` does the same with a far-future `subscribe-instant`, and `nap!`
-/// blocks 10 ms, then succeeds.
-fn clock_sleeper_wat() -> String {
-    let prelude = r#"
-  (type $poll-interface (instance
-    (export "pollable" (type $pollable (sub resource)))
-    (type $borrowed (borrow $pollable))
-    (type $block (func (param "self" $borrowed)))
-    (export "[method]pollable.block" (func (type $block)))
-  ))
-  (import "wasi:io/poll@0.2.0" (instance $poll (type $poll-interface)))
-  (alias export $poll "pollable" (type $pollable))
-  (type $clock-interface (instance
-    (alias outer 1 $pollable (type $outer-pollable))
-    (export "pollable" (type $pollable (eq $outer-pollable)))
-    (type $owned (own $pollable))
-    (type $subscribe (func (param "when" u64) (result $owned)))
-    (export "subscribe-duration" (func (type $subscribe)))
-    (export "subscribe-instant" (func (type $subscribe)))
-  ))
-  (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clock (type $clock-interface)))
-  (alias export $clock "subscribe-duration" (func $subscribe-duration))
-  (alias export $clock "subscribe-instant" (func $subscribe-instant))
-  (alias export $poll "[method]pollable.block" (func $block))
-  (core func $subscribe-duration (canon lower (func $subscribe-duration)))
-  (core func $subscribe-instant (canon lower (func $subscribe-instant)))
-  (core func $block (canon lower (func $block)))
-  (core instance $wasi
-    (export "subscribe-duration" (func $subscribe-duration))
-    (export "subscribe-instant" (func $subscribe-instant))
-    (export "block" (func $block)))
-"#;
-    let imports = r#"(core module $m
-    (import "wasi" "subscribe-duration" (func $subscribe-duration (param i64) (result i32)))
-    (import "wasi" "subscribe-instant" (func $subscribe-instant (param i64) (result i32)))
-    (import "wasi" "block" (func $block (param i32)))"#;
-    let tasks = r";; 's'lep / 'w'ait: wait forever, like a std guest's sleep loop
-      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 115))
-        (then (loop $again
-          (call $block (call $subscribe-duration (i64.const -1)))
-          (br $again))))
-      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 119))
-        (then (loop $again
-          (call $block (call $subscribe-instant (i64.const -1)))
-          (br $again))))
-      ;; 'n'ap: a 10 ms sleep well inside the deadline, then ok
-      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 110))
-        (then
-          (call $block (call $subscribe-duration (i64.const 10000000)))
-          (i32.store (i32.const 768) (i32.const 0))
-          (i32.store (i32.const 772) (i32.const 0))
-          (i32.store (i32.const 776) (i32.const 0))
-          (return (i32.const 768))))
-      ;; len-4 ids dispatch on the first byte";
-    FIXTURE_WAT
-        .replace("(core module $m", imports)
-        .replace(";; len-4 ids dispatch on the first byte", tasks)
-        .replace(
-            "(core instance $i (instantiate $m))",
-            "(core instance $i (instantiate $m (with \"wasi\" (instance $wasi))))",
-        )
-        .replace("(component", &format!("(component{prelude}"))
-}
-
 #[tokio::test]
 async fn a_guest_waiting_on_a_wasi_clock_is_held_to_the_call_deadline() {
     let dir = tempfile::tempdir().unwrap();
@@ -939,7 +920,8 @@ fn a_descriptor_waiting_on_a_wasi_clock_cannot_hang_loading() {
 /// `run-task` ids: `hold` reads a state key (`get-state`, a file read with no
 /// bound of its own) and succeeds; `xsub` extracts a subtitle track
 /// (`extract-subtitle-track`, a bounded host wait) and answers with its
-/// error, if any.
+/// error, if any. The web path `/xsub` does the same and answers 403 for an
+/// error.
 fn host_caller_wat() -> String {
     let prelude = r#"
   (type $host-interface (instance
@@ -948,7 +930,7 @@ fn host_caller_wat() -> String {
     (type $extract (func (param "item-id" string) (param "stream-index" u32) (result (result (list u8) (error string)))))
     (export "extract-subtitle-track" (func (type $extract)))
   ))
-  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (import "ferrofin:plugin/host@0.6.0" (instance $host (type $host-interface)))
   (alias export $host "get-state" (func $get-state))
   (alias export $host "extract-subtitle-track" (func $extract))
   (core module $mem
@@ -976,13 +958,15 @@ fn host_caller_wat() -> String {
           (i32.store (i32.const 776) (i32.const 0))
           (return (i32.const 768))))
       ;; 'x'sub: extract stream 0 of the canned movie; its result tag and
-      ;; error string become the task's
+      ;; error string become the task's, and text means done
       (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 120))
         (then
           (call $extract (i32.const 2048) (i32.const 36) (i32.const 0) (i32.const 2176))
           (i32.store (i32.const 768) (i32.load8_u (i32.const 2176)))
           (i32.store (i32.const 772) (i32.load (i32.const 2180)))
           (i32.store (i32.const 776) (i32.load (i32.const 2184)))
+          (if (i32.eqz (i32.load8_u (i32.const 2176)))
+            (then (i32.store (i32.const 772) (i32.const 0))))
           (return (i32.const 768))))
       ;; len-4 ids dispatch on the first byte"#;
     FIXTURE_WAT
@@ -994,6 +978,15 @@ fn host_caller_wat() -> String {
         )
         .replace("(core module $m", imports)
         .replace(";; len-4 ids dispatch on the first byte", tasks)
+        .replace(
+            "(i32.store (i32.const 1088) (i32.const 200))",
+            "(i32.store (i32.const 1088) (i32.const 200))
+      (if (i32.eq (i32.load8_u (i32.add (local.get 2) (i32.const 1))) (i32.const 120))
+        (then
+          (call $extract (i32.const 2048) (i32.const 36) (i32.const 0) (i32.const 2176))
+          (if (i32.load8_u (i32.const 2176))
+            (then (i32.store (i32.const 1088) (i32.const 403))))))",
+        )
         .replace(
             "(core instance $i (instantiate $m))",
             "(core instance $i (instantiate $m (with \"mem\" (instance $mem)) (with \"host\" (instance $host-lowered))))",
@@ -1045,6 +1038,7 @@ async fn a_host_wait_cut_at_the_deadline_fails_the_call_as_an_overrun() {
         analysis: Arc::new(tokio::sync::Semaphore::new(0)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
         handle: tokio::runtime::Handle::current(),
         library: Arc::new(common::OneMovieLibrary {
@@ -1052,6 +1046,7 @@ async fn a_host_wait_cut_at_the_deadline_fails_the_call_as_an_overrun() {
         }),
         media_segments: Arc::new(common::RecordingSegments::default()),
         plugins: manager(),
+        ..common::armed(tokio::runtime::Handle::current())
     });
     let plugin = &host.plugins()[0];
 
@@ -1329,6 +1324,7 @@ async fn metadata_lookup_flows_through_the_adapter_and_caches_the_gate() {
 
         users: std::sync::Arc::new(common::StubUsers),
         user_data: std::sync::Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: std::sync::Arc::new(common::StubTv),
         handle: tokio::runtime::Handle::current(),
         library: std::sync::Arc::new(common::OneMovieLibrary {
@@ -1336,19 +1332,17 @@ async fn metadata_lookup_flows_through_the_adapter_and_caches_the_gate() {
         }),
         media_segments: std::sync::Arc::new(common::RecordingSegments::default()),
         plugins: manager(),
+        ..common::armed(tokio::runtime::Handle::current())
     });
     assert!(providers[0].is_enabled().await);
     assert!(providers[0].lookup(&lookup).await.unwrap().is_none());
     assert!(providers[0].lookup(&lookup).await.unwrap().is_none());
 
-    // remote-images rides the same gate: the fixture answers ok([]) so no
-    // slot is filled, but the call proves the full adapter → guest path.
-    let wanted = [ferrofin_model::entities::ImageType::Primary];
-    let contributed = providers[0].images(&lookup, &wanted).await.unwrap();
-    assert!(contributed.is_empty(), "{contributed:?}");
-    // An empty wanted list short-circuits without a guest call.
-    let contributed = providers[0].images(&lookup, &[]).await.unwrap();
-    assert!(contributed.is_empty(), "{contributed:?}");
+    // remote-images rides the same gate; the fixture declares no image types
+    // and answers ok([]).
+    assert_eq!(providers[0].image_types("Movie"), []);
+    let offered = providers[0].images(&lookup).await.unwrap();
+    assert!(offered.is_empty(), "{offered:?}");
 }
 
 #[test]
@@ -1383,6 +1377,68 @@ fn settings_resolve_applies_defaults_and_ignores_zero() {
         !WasmSettings::resolve(None, None, None, None)
             .allows_private_http(uuid::Uuid::from_u128(2)),
         "default denies everyone"
+    );
+}
+
+/// `<plugin id>=<destination>` lists one private destination for one plugin,
+/// and grants nothing else to it or to any other.
+#[test]
+fn a_listed_destination_belongs_to_its_plugin() {
+    let one: uuid::Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff".parse().unwrap();
+    let (two, three) = (uuid::Uuid::from_u128(2), uuid::Uuid::from_u128(3));
+    let (server, nas): (std::net::IpAddr, std::net::IpAddr) =
+        ("192.168.1.20".parse().unwrap(), "10.0.0.5".parse().unwrap());
+    let s = WasmSettings::resolve(
+        None,
+        None,
+        None,
+        Some(&format!(
+            "{one}=192.168.1.20, {} = nas.lan ,{two}=10.0.0.0/8,{three}",
+            one.simple()
+        )),
+    );
+    assert!(!s.allows_private_http(one) && !s.allows_private_http(two));
+    assert!(s.allows_private_http(three), "an id alone still allows all");
+
+    let listed = s.private_destinations(one);
+    assert!(listed.allows("anything", server) && listed.allows("nas.lan", nas));
+    assert!(
+        !listed.allows("router.lan", nas),
+        "listed for another plugin"
+    );
+    let listed = s.private_destinations(two);
+    assert!(listed.allows("x", nas) && !listed.allows("x", server));
+    assert!(s.private_destinations(three).is_empty());
+}
+
+/// A malformed entry allows nothing and is reported with the reason; the
+/// others apply.
+#[rstest::rstest]
+#[case::not_an_id("some-uuid", "plugin id")]
+#[case::every_plugin_for_one_destination("*=192.168.1.20", "plugin id")]
+#[case::no_plugin("=192.168.1.20", "plugin id")]
+#[case::a_destination_alone("192.168.1.20", "plugin id")]
+#[case::no_destination("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=", "no destination")]
+#[case::a_port("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=nas.lan:8080", "no port")]
+#[case::every_destination("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=*", "id alone")]
+#[case::a_wildcard("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=*.lan", "wildcard")]
+fn a_malformed_private_http_entry_is_reported_and_allows_nothing(
+    #[case] entry: &str,
+    #[case] reason: &str,
+) {
+    let id: uuid::Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff".parse().unwrap();
+    let refused = ferrofin_wasm::refused_private_http_entries(entry);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].0, entry);
+    assert!(refused[0].1.contains(reason), "{}", refused[0].1);
+    let s = WasmSettings::resolve(None, None, None, Some(entry));
+    assert!(!s.allows_private_http(id) && s.private_destinations(id).is_empty());
+
+    let with_good_ones = format!("*, {id}, {entry}, {id}=nas.lan, {id}=10.0.0.0/8");
+    assert_eq!(
+        ferrofin_wasm::refused_private_http_entries(&with_good_ones),
+        refused,
+        "only the malformed entry is reported"
     );
 }
 
@@ -1545,6 +1601,14 @@ fn web_get(path: &str) -> ferrofin_traits::plugins::PluginWebRequest {
     }
 }
 
+/// [`web_get`] by a signed-in user.
+fn signed_in_get(path: &str) -> ferrofin_traits::plugins::PluginWebRequest {
+    ferrofin_traits::plugins::PluginWebRequest {
+        is_authenticated: true,
+        ..web_get(path)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_plugin_queue_turns_a_web_request_away_at_once() {
     use ferrofin_traits::plugins::PluginRequestHandler as _;
@@ -1593,7 +1657,7 @@ async fn web_requests_hold_at_most_half_the_plugin_queue() {
     let plugin_id = host.plugins()[0].descriptor.id;
     let send = |path: &'static str| {
         let dispatcher = Arc::clone(&dispatcher);
-        tokio::spawn(async move { dispatcher.handle(plugin_id, web_get(path)).await })
+        tokio::spawn(async move { dispatcher.handle(plugin_id, signed_in_get(path)).await })
     };
 
     // One web request spins on the runtime thread and a second queues
@@ -1605,9 +1669,12 @@ async fn web_requests_hold_at_most_half_the_plugin_queue() {
 
     // A third is turned away at once, though the queue still has room: that
     // room stays for scans, tasks and events.
-    let answer = tokio::time::timeout(AT_ONCE, dispatcher.handle(plugin_id, web_get("/ping")))
-        .await
-        .expect("the third web request was queued instead of turned away");
+    let answer = tokio::time::timeout(
+        AT_ONCE,
+        dispatcher.handle(plugin_id, signed_in_get("/ping")),
+    )
+    .await
+    .expect("the third web request was queued instead of turned away");
     assert!(
         matches!(answer, Err(ServiceError::Unavailable(_))),
         "{answer:?}"
@@ -1626,11 +1693,155 @@ async fn web_requests_hold_at_most_half_the_plugin_queue() {
         .expect("known plugin");
     assert_eq!(queued.status, 200);
     let reply = dispatcher
-        .handle(plugin_id, web_get("/ping"))
+        .handle(plugin_id, signed_in_get("/ping"))
         .await
         .expect("the web slots were released")
         .expect("known plugin");
     assert_eq!(reply.status, 200);
+}
+
+/// Anonymous requests may hold only half of the web slots (one of the two
+/// here), so however many come, a signed-in user's request is still taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn anonymous_requests_leave_web_slots_to_signed_in_users() {
+    use ferrofin_traits::plugins::PluginRequestHandler as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (host, dispatcher) = backpressure_host(dir.path()).await;
+    let plugin_id = host.plugins()[0].descriptor.id;
+    let send = |request| {
+        let dispatcher = Arc::clone(&dispatcher);
+        tokio::spawn(async move { dispatcher.handle(plugin_id, request).await })
+    };
+
+    let spinning = send(web_get("/spin"));
+    tokio::time::sleep(SETTLE).await;
+    let answer = tokio::time::timeout(AT_ONCE, dispatcher.handle(plugin_id, web_get("/ping")))
+        .await
+        .expect("a second anonymous request was queued instead of turned away");
+    assert!(
+        matches!(answer, Err(ServiceError::Unavailable(_))),
+        "{answer:?}"
+    );
+    let signed_in = send(signed_in_get("/ping"));
+    tokio::time::sleep(SETTLE).await;
+    // An anonymous request counts among the web slots too: with it and the
+    // signed-in one, both are taken.
+    let third = tokio::time::timeout(
+        AT_ONCE,
+        dispatcher.handle(plugin_id, signed_in_get("/ping")),
+    )
+    .await
+    .expect("a request past the web slots was queued instead of turned away");
+    assert!(
+        matches!(third, Err(ServiceError::Unavailable(_))),
+        "{third:?}"
+    );
+
+    assert!(
+        spinning.await.unwrap().is_err(),
+        "the spin hits its deadline"
+    );
+    for (who, answer) in [
+        ("signed in", signed_in.await.unwrap()),
+        (
+            "anonymous, its slot back",
+            dispatcher.handle(plugin_id, web_get("/ping")).await,
+        ),
+    ] {
+        let reply = answer.expect(who).expect("known plugin");
+        assert_eq!(reply.status, 200, "{who}");
+    }
+}
+
+/// A web request reaches the library as whoever sent it, whatever ran before
+/// it: a call that answered, trapped or ran out of time leaves nothing of its
+/// caller behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_request_reaches_the_library_as_its_own_caller() {
+    use ferrofin_traits::plugins::{PluginRequestHandler as _, PluginWebRequest};
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "caller", &host_caller_wat());
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &tight_settings())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    host.set_runtime_collaborators(common::armed(tokio::runtime::Handle::current()));
+    let dispatcher = ferrofin_wasm::WasmRequestDispatcher::new(
+        &host,
+        Arc::new(common::EnabledStub(b"{}".to_vec())),
+    );
+    let plugin = &host.plugins()[0];
+    let status = async |request: PluginWebRequest| {
+        let reply = dispatcher.handle(plugin.descriptor.id, request).await;
+        reply.map(|reply| reply.expect("known plugin").status).ok()
+    };
+    let administrator = |path| PluginWebRequest {
+        is_admin: true,
+        ..signed_in_get(path)
+    };
+    let user = |path| PluginWebRequest {
+        user_id: Some(uuid::Uuid::from_u128(1)),
+        ..signed_in_get(path)
+    };
+
+    for before in ["/xsub", "/boom", "/spin"] {
+        let answered = status(administrator(before)).await;
+        assert_eq!(answered, (before == "/xsub").then_some(200), "{before}");
+        assert_eq!(status(web_get("/xsub")).await, Some(403), "after {before}");
+        assert_eq!(status(user("/xsub")).await, Some(200), "after {before}");
+    }
+    plugin.run_task_for_test("xsub".to_owned()).await.unwrap();
+    assert_eq!(status(web_get("/xsub")).await, Some(403), "after a task");
+    // Signed in, but neither an administrator nor a user: nobody.
+    assert_eq!(status(signed_in_get("/xsub")).await, Some(403));
+    // What an anonymous caller claims counts for nothing.
+    let claims = PluginWebRequest {
+        is_authenticated: false,
+        ..administrator("/xsub")
+    };
+    assert_eq!(status(claims).await, Some(403));
+}
+
+/// A running plugin that did not declare what a host function needs gets the
+/// refusal as that function's answer, before and after the host had to start
+/// it afresh; one built for 0.5.0, which could not declare it, gets the work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_is_held_to_its_declared_access() {
+    let declared = ["library-background", "web-scripts"];
+    let current = common::declaring(&host_caller_wat(), &declared);
+    let older = common::with_0_5_types(&current)
+        .replace("host@0.6.0", "host@0.5.0")
+        .replace(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff",
+            "11111111-1111-1111-1111-111111111111",
+        );
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "a", &current);
+    write_fixture(dir.path(), "b", &older);
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &tight_settings())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    host.set_runtime_collaborators(common::armed(tokio::runtime::Handle::current()));
+    let [current, older] = host.plugins() else {
+        panic!("both plugins must load");
+    };
+
+    let refusal = "extract-subtitle-track needs the access group `media-content`, which this \
+                   plugin does not declare";
+    for _ in 0..2 {
+        let answer = current.run_task_for_test("xsub".to_owned()).await;
+        assert_eq!(answer, Err(refusal.to_owned()));
+        let trapped = current.run_task_for_test("trap".to_owned()).await;
+        assert!(trapped.is_err());
+    }
+    assert_eq!(older.run_task_for_test("xsub".to_owned()).await, Ok(()));
 }
 
 /// Each item of the plugin's scan targets is offered once, undated ones too,
@@ -1641,8 +1852,7 @@ async fn analysis_driver_offers_each_item_once() {
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "analyzer", &counting_analyzer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let movie = uuid::Uuid::new_v4();
     ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[dated_movie(movie, &dir.path().join("movie.mkv"), None)])
@@ -1678,8 +1888,7 @@ async fn analysis_driver_skips_disabled_plugins() {
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "analyzer", &counting_analyzer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[dated_movie(
             uuid::Uuid::new_v4(),
@@ -1737,8 +1946,7 @@ async fn a_library_disabled_analyzer_item_is_offered_once_its_library_allows_it(
     let name = host.plugins()[0].descriptor.name.clone();
     let plugin_id = host.plugins()[0].descriptor.id;
     let plugins: Arc<dyn PluginManager> = Arc::new(common::EnabledStub(b"{}".to_vec()));
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let persistence = Arc::new(ferrofin_core::FerrofinItemPersistenceService::new(
         db.clone(),
     ));
@@ -1842,7 +2050,9 @@ async fn a_library_disabled_analyzer_item_is_offered_once_its_library_allows_it(
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
+        ..common::armed(tokio::runtime::Handle::current())
     });
     let task = host.analysis_task(&plugins, offered).unwrap();
     let progress = ferrofin_core::TaskProgress::default();
@@ -1930,7 +2140,9 @@ fn analysis_collaborators(
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
+        ..common::armed(tokio::runtime::Handle::current())
     }
 }
 
@@ -1980,8 +2192,7 @@ async fn a_dead_analyzer_leaves_the_items_it_never_reached_for_after_the_restart
         "analyzer",
         &FIXTURE_WAT.replace(scan_media, &format!("{scan_media} unreachable")),
     );
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let movies: Vec<_> = dates
         .iter()
         .enumerate()
@@ -2137,8 +2348,7 @@ async fn an_item_added_after_a_pass_with_an_older_date_created_is_still_offered(
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "analyzer", &counting_analyzer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let persistence = ferrofin_core::FerrofinItemPersistenceService::new(db.clone());
     persistence
         .save_items(&[dated_movie(
@@ -2188,8 +2398,7 @@ async fn the_switch_from_the_watermark_offers_nothing_twice() {
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "analyzer", &counting_analyzer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let persistence = ferrofin_core::FerrofinItemPersistenceService::new(db.clone());
     let movie = |name: &str, date| dated_movie(uuid::Uuid::new_v4(), &dir.path().join(name), date);
     let put_aside = uuid::Uuid::new_v4();
@@ -2275,8 +2484,7 @@ async fn a_switch_that_cannot_be_noted_offers_nothing_yet() {
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "analyzer", &counting_analyzer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let movie = |name: &str, date| dated_movie(uuid::Uuid::new_v4(), &dir.path().join(name), date);
     ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[movie("before.mkv", Some(10)), movie("after.mkv", Some(30))])
@@ -2469,7 +2677,7 @@ fn policy_writer_wat() -> String {
     (type $write (func (param "item-id" string) (param "segments" (list $segment)) (result (result (error string)))))
     (export "write-media-segments" (func (type $write)))
   ))
-  (import "ferrofin:plugin/host@0.5.0" (instance $host (type $host-interface)))
+  (import "ferrofin:plugin/host@0.6.0" (instance $host (type $host-interface)))
   (alias export $host "write-media-segments" (func $write))
   (core module $mem
     (memory (export "memory") 1)
@@ -2503,8 +2711,7 @@ async fn an_uninstall_during_an_analysis_leaves_nothing_behind() {
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "policy-writer", &policy_writer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let item = uuid::Uuid::new_v4();
     ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[dated_movie(item, &dir.path().join("a.mkv"), Some(1))])
@@ -2563,8 +2770,7 @@ async fn a_stopped_analysis_keeps_its_offers_and_the_next_run_goes_on() {
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "policy-writer", &policy_writer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let items: Vec<uuid::Uuid> = (0..4).map(|_| uuid::Uuid::new_v4()).collect();
     let rows: Vec<_> = (1..)
         .zip(&items)
@@ -2629,8 +2835,7 @@ async fn analyzer_retains_a_host_skipped_write_even_when_library_is_reenabled_be
     .unwrap();
     let plugins: Arc<dyn PluginManager> = Arc::new(common::EnabledStub(b"{}".to_vec()));
     let item = uuid::Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01").unwrap();
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let media = dir.path().join("media");
     let library = common::persisted_movie_library(&db, &media, item).await;
     assert_eq!(
@@ -2702,7 +2907,9 @@ async fn analyzer_retains_a_host_skipped_write_even_when_library_is_reenabled_be
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
+        ..common::armed(tokio::runtime::Handle::current())
     });
     let task = host.analysis_task(&plugins, offered).unwrap();
     let progress = ferrofin_core::TaskProgress::default();
@@ -2779,8 +2986,7 @@ async fn state_only_analyzer_is_not_advertised_or_blocked_as_a_segment_producer(
         seen: std::sync::Mutex::new(None),
     });
     let item = uuid::Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01").unwrap();
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[ferrofin_traits::library::LibraryManager::get_item_by_id(
             library.as_ref(),
@@ -2839,7 +3045,9 @@ async fn state_only_analyzer_is_not_advertised_or_blocked_as_a_segment_producer(
         analysis: Arc::new(tokio::sync::Semaphore::new(1)),
         users: Arc::new(common::StubUsers),
         user_data: Arc::new(common::StubUserData),
+        dto: std::sync::Arc::new(common::StubDto::default()),
         tv: Arc::new(common::StubTv),
+        ..common::armed(tokio::runtime::Handle::current())
     });
     let task = host
         .analysis_task(&plugins, offered_store(&records))

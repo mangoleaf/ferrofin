@@ -34,6 +34,7 @@ use ferrofin_traits::library::{LibraryManager, UserManager};
 use ferrofin_traits::options::{
     AuthorizationInfo, DeleteOptions, DtoOptions, InternalItemsQuery, InternalPeopleQuery,
 };
+use ferrofin_traits::page_rules::{HiddenDetails, PageRuleStore, PageRules};
 use ferrofin_traits::providers::{
     ItemUpdateType, MetadataRefreshMode, MetadataRefreshOptions, ProviderManager, RefreshPriority,
 };
@@ -1197,6 +1198,117 @@ async fn post_update(library: Arc<OkLibrary>, body: String) -> Arc<OkLibrary> {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     library
+}
+
+/// The rules of one plugin that hides `0` from somebody.
+struct Hiding(HiddenDetails);
+
+#[async_trait]
+impl PageRuleStore for Hiding {
+    fn add_plugin(&self, _: Uuid, _: PageRules, _: ferrofin_traits::page_rules::IsRunning) {
+        unimplemented!()
+    }
+    fn set_item_links(&self, _: Uuid, _: Vec<ferrofin_traits::page_rules::ItemLink>) {
+        unimplemented!()
+    }
+    fn set_hidden_items(&self, _: Uuid, _: Uuid, _: ferrofin_traits::page_rules::HiddenItems) {
+        unimplemented!()
+    }
+    fn hidden_from_anyone(&self, _: &BaseItemEntity) -> HiddenDetails {
+        self.0
+    }
+    async fn in_effect(&self) -> Result<Vec<Arc<PageRules>>, ServiceError> {
+        unimplemented!()
+    }
+}
+
+/// An editor posts back all it loaded, and what it loaded may have been the
+/// placeholders. Those are not stored; what somebody typed is.
+#[tokio::test]
+async fn a_hidden_detail_posted_back_keeps_the_stored_one() {
+    let stored = BaseItemEntity {
+        name: Some("Sour Secret".to_owned()),
+        original_title: Some("Hemlig".to_owned()),
+        forced_sort_name: Some("secret".to_owned()),
+        overview: Some("The butler did it.".to_owned()),
+        tagline: Some("Who did it?".to_owned()),
+        index_number: Some(5),
+        type_: BaseItemKind::Episode.stored_type_name().unwrap().to_owned(),
+        ..base_item_entity(ITEM_ID)
+    };
+    let texts = |row: &BaseItemEntity| {
+        [
+            &row.name,
+            &row.original_title,
+            &row.forced_sort_name,
+            &row.overview,
+            &row.tagline,
+        ]
+        .map(|text| text.clone().unwrap_or_default())
+    };
+    let save = async |hidden: HiddenDetails, posted: serde_json::Value| {
+        let tree = Tree {
+            root: Some(stored.clone()),
+            ..Tree::default()
+        };
+        let library = tree_library(ITEM_ID, tree);
+        let state = state_with_library(Arc::clone(&library), Arc::default())
+            .with_page_rules(Arc::new(Hiding(hidden)));
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/Items/{ITEM_ID}"))
+            .header("Authorization", "Token abc")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(posted.to_string()))
+            .unwrap();
+        let response = create_router(state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let updated = library.updated.lock().unwrap();
+        texts(updated.first().expect("a save"))
+    };
+    let all = HiddenDetails {
+        title: true,
+        description: true,
+    };
+    let title = HiddenDetails {
+        description: false,
+        ..all
+    };
+    // As jellyfin-web's editor posts it: its empty fields are empty texts.
+    let posted = serde_json::json!({
+        "Id": ITEM_ID, "Name": "Episode 5", "IndexNumber": 5, "OriginalTitle": "",
+        "ForcedSortName": "", "Overview": "", "Taglines": [],
+    });
+    assert_eq!(save(all, posted.clone()).await, texts(&stored));
+    // As a tool posts the response it read, and with the number corrected.
+    let read = serde_json::json!({
+        "Id": ITEM_ID, "Name": "Episode 5", "IndexNumber": 6, "Taglines": [""],
+    });
+    assert_eq!(save(all, read).await, texts(&stored));
+    // Only what is hidden is kept.
+    let mut kept = texts(&stored);
+    kept[3..].fill(String::new());
+    assert_eq!(save(title, posted.clone()).await, kept);
+    let nothing = HiddenDetails::default();
+    assert_eq!(
+        save(nothing, posted).await,
+        ["Episode 5", "", "", "", ""].map(str::to_owned)
+    );
+    let typed = serde_json::json!({
+        "Id": ITEM_ID, "Name": "Sweet Secret", "OriginalTitle": "Söt", "ForcedSortName": "sweet",
+        "Overview": "The cook did it.", "Taglines": ["Who else?"],
+    });
+    assert_eq!(
+        save(all, typed).await,
+        [
+            "Sweet Secret",
+            "Söt",
+            "sweet",
+            "The cook did it.",
+            "Who else?"
+        ]
+        .map(str::to_owned)
+    );
 }
 
 /// An [`OkLibrary`] around `tree`.

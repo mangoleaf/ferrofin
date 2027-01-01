@@ -16,6 +16,7 @@
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::ChapterEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::{guid_to_db, opt_datetime_to_db};
 use uuid::Uuid;
 
@@ -52,7 +53,7 @@ impl FerrofinChapterRepository {
 #[async_trait]
 impl ChapterRepository for FerrofinChapterRepository {
     async fn delete_chapters(&self, item_id: Uuid) -> Result<(), ServiceError> {
-        sqlx::query(r#"DELETE FROM "Chapters" WHERE "ItemId" = ?1"#)
+        sql::query(r#"DELETE FROM "Chapters" WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(item_id))
             .execute(self.db.writer())
             .await
@@ -65,8 +66,8 @@ impl ChapterRepository for FerrofinChapterRepository {
         item_id: Uuid,
         chapters: &[ChapterEntity],
     ) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(r#"DELETE FROM "Chapters" WHERE "ItemId" = ?1"#)
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        sql::query(r#"DELETE FROM "Chapters" WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(item_id))
             .execute(&mut *tx)
             .await
@@ -83,7 +84,7 @@ impl ChapterRepository for FerrofinChapterRepository {
                 r#"INSERT INTO "Chapters" ({CHAPTER_COLUMNS}) VALUES {}"#,
                 ferrofin_db::values_rows(chunk.len(), columns)
             );
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query(sql::AssertSqlSafe(sql));
             for chapter in chunk {
                 query = query
                     .bind(&item_id)
@@ -101,8 +102,11 @@ impl ChapterRepository for FerrofinChapterRepository {
     }
 
     async fn get_chapters(&self, item_id: Uuid) -> Result<Vec<ChapterEntity>, ServiceError> {
-        let rows = sqlx::query_as::<_, ChapterEntity>(
-            r#"SELECT * FROM "Chapters" WHERE "ItemId" = ?1 ORDER BY "StartPositionTicks""#,
+        // PostgreSQL returns chapters that start together in any order. Their
+        // index keeps the order of the file.
+        let rows = sql::query_as::<ChapterEntity>(
+            r#"SELECT * FROM "Chapters" WHERE "ItemId" = ?1
+               ORDER BY "StartPositionTicks", "ChapterIndex""#,
         )
         .bind(guid_to_db(item_id))
         .fetch_all(self.db.pool())
@@ -120,13 +124,13 @@ impl ChapterRepository for FerrofinChapterRepository {
         if item_ids.is_empty() {
             return Ok(map);
         }
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let ph = ferrofin_db::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT * FROM "Chapters" WHERE "ItemId" IN ({ph})
-                   ORDER BY "ItemId", "StartPositionTicks""#,
+                   ORDER BY "ItemId", "StartPositionTicks", "ChapterIndex""#,
             );
-            let mut query = sqlx::query_as::<_, ChapterEntity>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<ChapterEntity>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
@@ -144,7 +148,7 @@ impl ChapterRepository for FerrofinChapterRepository {
         item_id: Uuid,
         index: i32,
     ) -> Result<Option<ChapterEntity>, ServiceError> {
-        let row = sqlx::query_as::<_, ChapterEntity>(
+        let row = sql::query_as::<ChapterEntity>(
             r#"SELECT * FROM "Chapters" WHERE "ItemId" = ?1 AND "ChapterIndex" = ?2"#,
         )
         .bind(guid_to_db(item_id))
