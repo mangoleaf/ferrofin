@@ -893,7 +893,7 @@ fn hide_from_caller(request: &PluginRequest) -> Result<(), String> {
     let user = request.user_id.as_deref().ok_or("no user asks")?;
     let named = request.query.strip_prefix("id=").map(|id| HideRule {
         item_id: id.to_owned(),
-        hide: HiddenDetails::TITLE | HiddenDetails::DESCRIPTION,
+        hide: HiddenDetails::all(),
     });
     host::set_hidden_details(user, named.as_slice())
 }

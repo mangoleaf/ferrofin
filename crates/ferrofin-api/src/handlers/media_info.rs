@@ -531,12 +531,28 @@ async fn playback_info(
         }
     }
 
+    hide_file_names(state, user.as_deref(), item_id, &mut media_sources).await?;
     let response = PlaybackInfoResponse {
         media_sources,
         play_session_id: Some(play_session_id),
         error_code: None,
     };
     Ok((response, held))
+}
+
+/// Takes what plugins hide of `item_id` from `user` out of the files it plays
+/// from: their names mostly have its title.
+async fn hide_file_names(
+    state: &AppState,
+    user: Option<&ferrofin_db::entities::users::UserEntity>,
+    item_id: Uuid,
+    sources: &mut [MediaSourceInfo],
+) -> Result<(), ApiError> {
+    let hidden = crate::hidden::hidden_items(state, user, &[item_id]).await?;
+    if let Some((row, hidden)) = hidden.get(&item_id) {
+        ferrofin_traits::page_rules::hide_in_sources(sources, row, *hidden);
+    }
+    Ok(())
 }
 
 /// `MediaInfoHelper.OpenMediaSource`: opens the live stream `request` names,
@@ -1605,7 +1621,8 @@ async fn open_live_stream(
     let request = live_stream_request(query, dto, effective);
     let client = super::system::context_from_parts(&state, &parts);
     let (mut media_source, held) = open_media_source(&state, &auth, &client, &request).await?;
-    hide_live_source_urls(&state, &auth, std::slice::from_mut(&mut media_source)).await?;
+    let sources = std::slice::from_mut(&mut media_source);
+    hide_live_source_urls(&state, &auth, sources).await?;
     let answer = Json(LiveStreamResponse::new(media_source));
     Ok(hold_until_sent(answer, Some(held)))
 }

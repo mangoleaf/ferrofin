@@ -1077,15 +1077,21 @@ async fn get_item_image_infos(
             }
         }
     }
-    Ok(axum::Json(
-        project_image_infos(
-            &images,
-            &hidden,
-            state.image_processor.as_deref(),
-            item.path.as_deref(),
-        )
-        .await,
-    ))
+    let mut infos = project_image_infos(
+        &images,
+        &hidden,
+        state.image_processor.as_deref(),
+        item.path.as_deref(),
+    )
+    .await;
+    // Pictures beside a video are called like it.
+    let titles = crate::hidden::hidden_items(&state, auth.user.as_deref(), &[item_id]).await?;
+    if crate::hidden::title_shown(&titles, item_id).is_some() {
+        for info in &mut infos {
+            info.path = None;
+        }
+    }
+    Ok(axum::Json(infos))
 }
 
 /// Whether `item` is a Live TV channel or programme.

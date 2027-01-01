@@ -344,9 +344,9 @@ struct SessionInfo {
     playlist_item_id: Option<String>,
     /// C# `NowPlayingQueue`: the queue the last stop that reported one sent.
     now_playing_queue: Vec<QueueItem>,
-    /// The item the session reports viewing (C# `NowViewingItem`), as
-    /// [`FerrofinSessionManager::get_item_info`] builds it.
-    now_viewing_item: Option<Arc<BaseItemDto>>,
+    /// The item the session reports viewing (C# `NowViewingItem`): its row,
+    /// and as [`FerrofinSessionManager::get_item_info`] builds it.
+    now_viewing_item: Option<Arc<(BaseItemEntity, BaseItemDto)>>,
     /// C# `UserPrimaryImageTag`: the user's profile-image tag, stamped on
     /// every request on the session (`GetSessionInfo`).
     user_primary_image_tag: Option<String>,
@@ -2109,6 +2109,48 @@ impl FerrofinSessionManager {
         Ok(Some(info))
     }
 
+    /// Puts the items of a session into `dto`, C# `ToSessionInfoDto`:
+    /// `NowPlayingItem = sessionInfo.NowPlayingItem`, the item the playback
+    /// reports named, built by the first listing and kept by the session, and
+    /// `NowViewingItem`, the one `ReportNowViewingItem` built.
+    async fn show_items(
+        &self,
+        viewer: Option<&UserEntity>,
+        (playing, viewing): &SessionItems,
+        dto: &mut SessionInfoDto,
+    ) -> Result<(), ServiceError> {
+        if let Some(playing) = playing {
+            let item = self.shown_now_playing_item(playing).await;
+            dto.now_playing_item = item.as_deref().cloned();
+            let shown = &mut dto.now_playing_item;
+            self.hide_from(viewer, playing.row.as_ref(), shown).await?;
+        }
+        if let Some((row, info)) = viewing.as_deref() {
+            dto.now_viewing_item = Some(info.clone());
+            let shown = &mut dto.now_viewing_item;
+            self.hide_from(viewer, Some(row), shown).await?;
+        }
+        Ok(())
+    }
+
+    /// Takes out of the `shown` item of a session, whose row is `row`, what
+    /// plugins hide of it from `viewer`. The viewer, not the one who plays it:
+    /// each sees a session by their own rules.
+    async fn hide_from(
+        &self,
+        viewer: Option<&UserEntity>,
+        row: Option<&BaseItemEntity>,
+        shown: &mut Option<BaseItemDto>,
+    ) -> Result<(), ServiceError> {
+        if let (Some(viewer), Some(row), Some(shown)) = (viewer, row, shown) {
+            let row = std::slice::from_ref(row);
+            for hidden in self.dto_service.hidden_from(row, viewer).await? {
+                crate::page_rules::hide_details(shown, &row[0], hidden);
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve device permissions once per session list, after releasing the
     /// session mutex; no device/database work runs under that lock.
     async fn retain_accessible_session_devices(
@@ -2852,7 +2894,8 @@ impl SessionManager for FerrofinSessionManager {
             .get_item_by_id(parsed)
             .await?
             .ok_or_else(|| ServiceError::invalid_input(format!("item {item_id} not found")))?;
-        let viewing = self.get_item_info(&item, None).await?.map(Arc::new);
+        let viewing = self.get_item_info(&item, None).await?;
+        let viewing = viewing.map(|info| Arc::new((item, info)));
         let mut sessions = self.sessions.lock().await;
         let session = sessions
             .values_mut()
@@ -3028,20 +3071,9 @@ impl SessionManager for FerrofinSessionManager {
                 .await?;
         }
 
-        // C# `ToSessionInfoDto`: `NowPlayingItem = sessionInfo.NowPlayingItem`,
-        // the item the playback reports named, built by the first listing and
-        // kept by the session, and `NowViewingItem`, the one
-        // `ReportNowViewingItem` built.
         let mut dtos: Vec<SessionInfoDto> = Vec::with_capacity(result.len());
-        for (mut dto, (playing, viewing)) in result {
-            if let Some(playing) = playing {
-                dto.now_playing_item = self
-                    .shown_now_playing_item(&playing)
-                    .await
-                    .as_deref()
-                    .cloned();
-            }
-            dto.now_viewing_item = viewing.as_deref().cloned();
+        for (mut dto, items) in result {
+            self.show_items(caller.as_ref(), &items, &mut dto).await?;
             dtos.push(dto);
         }
 
@@ -3580,7 +3612,10 @@ fn session_info_to_dto(session: &SessionInfo) -> SessionInfoDto {
 
 /// The now-playing and now-viewing items a listed session shows, copied out
 /// of the pool so they are built and copied after its lock is released.
-type SessionItems = (Option<Arc<NowPlayingItem>>, Option<Arc<BaseItemDto>>);
+type SessionItems = (
+    Option<Arc<NowPlayingItem>>,
+    Option<Arc<(BaseItemEntity, BaseItemDto)>>,
+);
 
 /// C# `ReportTranscodingInfo(deviceId, info)`, which `ClearTranscodingInfo`
 /// calls with `null`: the first of `Sessions`, ordered by `LastActivityDate`

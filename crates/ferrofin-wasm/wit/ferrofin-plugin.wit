@@ -334,18 +334,23 @@ interface types {
     /// What `set-hidden-details` hides of an item.
     flags hidden-details {
         /// The title, original title and sort title. The host shows "Episode 5",
-        /// "Season 2" or "Movie" instead.
+        /// "Season 2" or "Movie" instead. The names of its files, versions and
+        /// trailers go too, and a search does not find it.
         title,
         /// The description and tagline: there are none, as on an item without.
         description,
+        /// Everybody in it and who made it: there is nobody.
+        cast,
+        /// The names of its chapters, which become "Chapter 3".
+        chapters,
     }
 
     /// One thing `set-hidden-details` hides from a user.
     record hide-rule {
-        /// A movie or an episode, which is hidden itself; or a season or series,
-        /// for everything in it and not itself: the user picked it from a list,
-        /// and has to find it there again. An id that is none of these hides
-        /// nothing, and is no error.
+        /// A movie or an episode, which is hidden itself, with its extras; or a
+        /// season or series, for everything in it and not itself: the user
+        /// picked it from a list, and has to find it there again. An id that is
+        /// none of these hides nothing, and is no error.
         item-id: string,
         /// What to hide.
         hide: hidden-details,
@@ -1436,9 +1441,12 @@ interface host {
     /// fails for good. They end while it is disabled, and once it is
     /// uninstalled; a plugin that cannot be loaded at the start hides nothing.
     ///
-    /// This keeps a spoiler out of sight. It is no access control: a search
-    /// still finds an item by its real title, what is playing, search hints and
-    /// file names still have it, and so do the functions here that read items.
+    /// What somebody else plays is hidden from the user too: each sees a device
+    /// by their own rules. Playback itself does not change.
+    ///
+    /// This keeps a spoiler out of sight. It is no access control: lists are
+    /// still sorted by the real title, pictures still show, and the functions
+    /// here that read items have the real texts.
     ///
     /// In a web request, only for the user who asks; for an administrator, any
     /// user. Needs `page-rules`.

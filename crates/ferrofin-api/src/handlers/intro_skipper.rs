@@ -1666,15 +1666,20 @@ async fn season_scan_status(
 /// show is an empty list.
 async fn get_season_episodes(
     State(state): State<AppState>,
-    RequireAdmin(_auth): RequireAdmin,
+    RequireAdmin(auth): RequireAdmin,
     Path((DotnetGuid(series_id), DotnetGuid(season_id))): Path<(DotnetGuid, DotnetGuid)>,
 ) -> Result<Json<Vec<EpisodeVisualization>>, ApiError> {
     let season = season_of_series(&state, series_id, season_id).await?;
+    let shown: Vec<_> = season.shown.iter().map(|(id, _)| *id).collect();
+    let hidden = crate::hidden::hidden_items(&state, auth.user.as_deref(), &shown).await?;
     Ok(Json(
         season
             .shown
             .into_iter()
-            .map(|(id, name)| EpisodeVisualization { id, name })
+            .map(|(id, name)| EpisodeVisualization {
+                id,
+                name: crate::hidden::title_shown(&hidden, id).unwrap_or(name),
+            })
             .collect(),
     ))
 }

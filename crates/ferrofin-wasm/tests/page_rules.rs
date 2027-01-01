@@ -41,16 +41,29 @@ const TITLE: types::HiddenDetails = types::HiddenDetails::TITLE;
 const DESCRIPTION: types::HiddenDetails = types::HiddenDetails::DESCRIPTION;
 
 /// What the rules in effect hide from `user`: each item's number, with a `t`
-/// when its title is hidden and a `d` when its description is.
+/// when its title is hidden, a `d` for its description, an `a` for its cast and
+/// a `c` for its chapters.
 async fn hidden(store: &dyn PageRuleStore, user: uuid::Uuid) -> String {
     let rules = store.in_effect().await.expect("the rules");
     let of_user = rules.iter().filter_map(|rules| rules.hidden.get(&user));
     let mut items: Vec<String> = of_user
         .flat_map(|items: &Arc<HiddenItems>| items.iter())
-        .map(|(id, HiddenDetails { title, description })| {
-            let title = if *title { "t" } else { "" };
-            let description = if *description { "d" } else { "" };
-            format!("{}{title}{description}", id.as_u128())
+        .map(|(id, hidden)| {
+            let HiddenDetails {
+                title,
+                description,
+                cast,
+                chapters,
+            } = *hidden;
+            let parts = [
+                (title, 't'),
+                (description, 'd'),
+                (cast, 'a'),
+                (chapters, 'c'),
+            ];
+            let parts = parts.iter().filter(|(hidden, _)| *hidden);
+            let parts: String = parts.map(|(_, letter)| letter).collect();
+            format!("{}{parts}", id.as_u128())
         })
         .collect();
     items.sort();
@@ -194,12 +207,14 @@ fn replace_rules(
         rule(1, DESCRIPTION),
         rule(2, DESCRIPTION),
         rule(3, types::HiddenDetails::empty()),
+        rule(4, types::HiddenDetails::CAST),
+        rule(5, types::HiddenDetails::CHAPTERS),
     ];
     state.set_hidden_details(ada_id.clone(), rules).unwrap();
     state
         .set_hidden_details(ben.to_string(), vec![rule(4, TITLE)])
         .unwrap();
-    assert_eq!(of(ada), "1td 2d");
+    assert_eq!(of(ada), "1td 2d 4a 5c");
     assert_eq!(of(ben), "4t");
 
     let bad = types::HideRule {
@@ -219,7 +234,7 @@ fn replace_rules(
     let refused = state.set_hidden_details(ada_id.clone(), vec![rule(5, TITLE)]);
     assert!(refused.unwrap_err().contains("plugin state would exceed"));
     state.state_total_cap = cap;
-    assert_eq!(of(ada), "1td 2d");
+    assert_eq!(of(ada), "1td 2d 4a 5c");
 
     // As many as are allowed fit in one value of the plugin's state.
     state
@@ -245,7 +260,7 @@ async fn restarted(groups: &[&str], saved: bool) -> (WasmPluginHost, Arc<dyn Pag
             state.set_item_links(vec![link("Saved")])?;
             for (user, rules) in [
                 (ADA, vec![rule(1, TITLE), rule(2, TITLE | DESCRIPTION)]),
-                (BEN, vec![rule(3, DESCRIPTION)]),
+                (BEN, vec![rule(3, types::HiddenDetails::all())]),
             ] {
                 state.set_hidden_details(user.to_string(), rules)?;
             }
@@ -282,7 +297,7 @@ const GROUPS: [&str; 3] = ["library-background", "web-scripts", "page-rules"];
 async fn a_restart_brings_the_rules_back_and_a_failure_ends_only_the_links() {
     let (host, store) = restarted(&GROUPS, true).await;
     assert_eq!(hidden(store.as_ref(), ADA).await, "1t 2td");
-    assert_eq!(hidden(store.as_ref(), BEN).await, "3d");
+    assert_eq!(hidden(store.as_ref(), BEN).await, "3tdac");
     assert_eq!(
         names(store.as_ref()).await,
         "Saved",

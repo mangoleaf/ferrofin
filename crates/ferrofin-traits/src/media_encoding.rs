@@ -30,6 +30,7 @@
 //! metadata the library scan reads from audio tags.
 
 use async_trait::async_trait;
+use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::drawing::ImageFormat;
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::Video3DFormat;
@@ -828,6 +829,9 @@ pub struct HlsStreamRequest {
     /// copying a stream when its transcoding permission is disabled, matching
     /// `EncodingHelper.TryStreamCopy`; remuxing controls playback negotiation.
     pub playback_permissions: Option<crate::library::PlaybackPermissions>,
+    /// The streamed item, when plugins hide its title from the user: the master
+    /// playlist names no subtitle by it. Never the client's.
+    pub title_hidden_of: Option<Box<BaseItemEntity>>,
     /// The authenticated user the stream is for, never populated from query
     /// parameters; `None` for a userless API key. The transcode manager counts
     /// a user's running transcodes against its per-user cap by it.
@@ -919,6 +923,7 @@ impl Default for HlsStreamRequest {
             enable_trickplay: true,
             api_key: None,
             playback_permissions: None,
+            title_hidden_of: None,
             is_in_local_network: false,
             query_string: String::new(),
             audio_channels: None,

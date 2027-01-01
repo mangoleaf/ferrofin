@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::error::ServiceError;
 use crate::options::DtoOptions;
+use crate::page_rules::HiddenDetails;
 
 /// Projects persisted item rows into wire-shaped [`BaseItemDto`]s.
 ///
@@ -130,6 +131,39 @@ pub trait DtoService: Send + Sync {
             .await?
             .can_delete
             .unwrap_or(false))
+    }
+
+    /// What plugins hide of each of `items` from `user` now: nothing of one
+    /// they watched. The responses above leave it out themselves; this is for
+    /// whatever else has an item's text in it. The default is a service
+    /// without page rules, which hides nothing.
+    ///
+    /// # Errors
+    ///
+    /// Whatever reading the rules and the watched state returns.
+    async fn hidden_from(
+        &self,
+        items: &[BaseItemEntity],
+        user: &UserEntity,
+    ) -> Result<Vec<HiddenDetails>, ServiceError> {
+        let _ = user;
+        Ok(vec![HiddenDetails::default(); items.len()])
+    }
+
+    /// `items` without those whose title is [hidden](Self::hidden_from) from
+    /// `user`: what a search by name may find. Finding one would tell its title.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::hidden_from`].
+    async fn with_titles_shown(
+        &self,
+        mut items: Vec<BaseItemEntity>,
+        user: &UserEntity,
+    ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        let mut hidden = self.hidden_from(&items, user).await?.into_iter();
+        items.retain(|_| hidden.next().is_some_and(|hidden| !hidden.title));
+        Ok(items)
     }
 }
 
