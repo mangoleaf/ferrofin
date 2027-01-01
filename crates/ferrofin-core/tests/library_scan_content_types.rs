@@ -685,3 +685,54 @@ async fn an_album_set_to_shows_holds_series() {
     );
     assert!(!tree.iter().any(|(kind, _, _)| kind == "Photo"), "{tree:?}");
 }
+
+/// A search that names a media type seeks the kinds
+/// [`ferrofin_core::kinds::kinds_storing_media_type`] lists for it, so a row the
+/// scan gives that media type has to be of one of them: a kind missing from the
+/// list would never be found (gl-2359).
+#[rstest::rstest]
+#[case::movies(
+    Some(CollectionTypeOptions::movies),
+    &["Heat (1995)/Heat (1995).mkv", "Heat (1995)/Heat-trailer.mkv", "Heat (1995)/theme.mp3", "Heat (1995)/extras/Making Of.mkv"],
+    &["Audio", "Movie", "Trailer", "Video"]
+)]
+#[case::shows(Some(CollectionTypeOptions::tvshows), &["Show/Season 01/Show S01E01.mkv"], &["Episode"])]
+#[case::music(Some(CollectionTypeOptions::music), &["Artist/Album/01 - One.mp3", "list.m3u"], &["Audio", "Playlist"])]
+#[case::music_videos(Some(CollectionTypeOptions::musicvideos), &["Clip.mkv"], &["MusicVideo"])]
+#[case::home_videos(Some(CollectionTypeOptions::homevideos), &["clip.mkv", "pic.jpg"], &["Photo", "Video"])]
+#[case::books(Some(CollectionTypeOptions::books), &["Novel.epub", "Told/01 - One.mp3"], &["AudioBook", "Book"])]
+#[tokio::test]
+async fn a_scanned_rows_media_type_is_one_its_kind_stores(
+    #[case] collection_type: Option<CollectionTypeOptions>,
+    #[case] files: &[&str],
+    #[case] expected: &[&str],
+) {
+    use ferrofin_model::data::{BaseItemKind, MediaType};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (scanner, db, _) = library(tmp.path(), collection_type, files, &[]).await;
+    scanner.scan_all().await.expect("scan");
+    let rows: Vec<(String, String)> = sql::query_as(
+        r#"SELECT DISTINCT "Type", "MediaType" FROM "BaseItems"
+           WHERE "MediaType" IN ('Video', 'Audio', 'Photo', 'Book') ORDER BY "Type""#,
+    )
+    .fetch_all(db.pool())
+    .await
+    .expect("media rows");
+    let mut kinds = Vec::new();
+    for (type_name, media_type) in rows {
+        let kind = BaseItemKind::from_stored_type_name(&type_name).expect("a known kind");
+        let media = match media_type.as_str() {
+            "Video" => MediaType::Video,
+            "Audio" => MediaType::Audio,
+            "Photo" => MediaType::Photo,
+            _ => MediaType::Book,
+        };
+        let storing = ferrofin_core::kinds::kinds_storing_media_type(media).expect("fixed kinds");
+        assert!(storing.contains(&kind), "{type_name} stores {media_type}");
+        kinds.push(type_name.rsplit('.').next().unwrap_or_default().to_owned());
+    }
+    kinds.sort_unstable();
+    kinds.dedup();
+    assert_eq!(kinds, expected);
+}

@@ -219,3 +219,44 @@ async fn a_search_tests_the_names_it_finds() {
         assert_eq!(lookups.count(), 5, "{plan}");
     }
 }
+
+/// jellyfin-web's video search names a media type and excludes films and episodes. Its
+/// statement names the kinds a video can be instead, so PostgreSQL looks those kinds up,
+/// where it read each of the 10,000 films to find it was one (gl-2359). The plan for any
+/// binds may still cross that lookup with the index of the media type.
+#[tokio::test]
+async fn a_video_search_reads_no_film() {
+    let Some((db, _, _held)) = filled().await else {
+        return;
+    };
+    let exclude_item_types = vec![
+        BaseItemKind::Movie,
+        BaseItemKind::Episode,
+        BaseItemKind::TvChannel,
+    ];
+    let access = InternalItemsQuery {
+        exclude_item_types: exclude_item_types.clone(),
+        include_items_by_name: Some(true),
+        top_parent_ids: vec![MUSIC, VINYL, FILMS, MORE_FILMS],
+        ..InternalItemsQuery::default()
+    };
+    let query = SearchProviderQuery {
+        search_term: "a".to_owned(),
+        exclude_item_types,
+        media_types: vec![MediaType::Video],
+        ..SearchProviderQuery::default()
+    };
+    let search = || build_search_provider_query(&query, "a", Some(&access), DEFAULT_SEARCH_LIMIT);
+    let [of_these, of_any] = plans(&db, search).await;
+    // The plan for these binds shows the list: a kind the by-name scope does not name.
+    let sought = r#"Index Cond: ("Type" = ANY ('{MediaBrowser.Controller.Entities.MusicVideo,"#;
+    assert!(
+        of_these.lines().any(|line| line.contains(sought)),
+        "{of_these}"
+    );
+    for plan in [of_these, of_any] {
+        let by_kind = |line: &str| line.contains(r#"Index Cond: ("Type" = ANY"#);
+        assert!(plan.lines().any(by_kind), "{plan}");
+        assert!(!plan.contains(r#"Seq Scan on "BaseItems" bi"#), "{plan}");
+    }
+}

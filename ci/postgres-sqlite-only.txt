@@ -159,6 +159,7 @@ ferrofin-core similar_items_manager::tests::the_score_filter_query_seeks_its_can
 ferrofin-core translate_query::tests::a_box_set_collapse_builds_every_row_shape  # query plan
 ferrofin-core translate_query::tests::a_keys_page_keeps_the_page_loop  # query plan
 ferrofin-core translate_query::tests::a_locked_filter_seeks_the_partial_index  # query plan
+ferrofin-core translate_query::tests::a_media_type_search_provider_statement_seeks_the_kinds_that_store_it::*  # query plan
 ferrofin-core translate_query::tests::a_resume_query_for_leaves_starts_from_the_users_progress  # query plan
 ferrofin-core translate_query::tests::a_resume_query_without_a_media_type_starts_from_the_users_history  # query plan
 ferrofin-core translate_query::tests::a_search_left_with_virtual_items_seeks_them::*  # query plan
