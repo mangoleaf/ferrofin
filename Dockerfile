@@ -40,13 +40,16 @@ RUN git clone --depth 1 --branch "v${JELLYFIN_WEB_VERSION}" \
  && n=0; until npm ci --no-audit --no-fund; do \
       n=$((n+1)); [ "$n" -ge 5 ] && echo "npm ci failed after $n attempts" && exit 1; \
       echo "npm ci failed, retry $n/5 after 15s"; sleep 15; \
-    done \
+    done
+COPY ci/ferrofin-version.patch /tmp/ferrofin-version.patch
+RUN git apply /tmp/ferrofin-version.patch \
  && JELLYFIN_VERSION="${JELLYFIN_WEB_VERSION}" npm run build:production
 # The client's license, and where its source is, travel with it: every artifact that copies /dist
 # passes them on. Keep this in sync with ci/web.Dockerfile.
-RUN cp LICENSE dist/ \
- && echo "jellyfin-web ${JELLYFIN_WEB_VERSION}, unmodified: https://github.com/jellyfin/jellyfin-web/tree/v${JELLYFIN_WEB_VERSION}" \
-      > dist/SOURCE.txt
+RUN cp LICENSE /tmp/ferrofin-version.patch dist/ \
+ && echo "jellyfin-web ${JELLYFIN_WEB_VERSION}: https://github.com/jellyfin/jellyfin-web/tree/v${JELLYFIN_WEB_VERSION}" \
+      > dist/SOURCE.txt \
+ && echo "Ferrofin dashboard changes: apply ferrofin-version.patch with git apply before building." >> dist/SOURCE.txt
 FROM scratch AS web-build
 COPY --from=web-source /web/dist /dist
 

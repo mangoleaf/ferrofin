@@ -44,7 +44,7 @@ workflow:
     on_new_commit: interruptible
 
 # Pinned jellyfin-web version — single source of truth. web-image builds
-# ci:web-$JELLYFIN_WEB_VERSION; the service image pulls it via WEB_IMAGE.
+# ci:web-$JELLYFIN_WEB_VERSION-ferrofin1; the service image pulls it via WEB_IMAGE.
 variables:
   JELLYFIN_WEB_VERSION: "12.4"
   # GitLab keeps 4 MiB of a job's log. A line for each of 25,000 tests that pass filled it before the
@@ -198,8 +198,8 @@ ci-image:
 
 # ---------------------------------------------------------------------------
 # web-image — prebuilds jellyfin-web (ci/web.Dockerfile) once and pushes it to
-# ci:web-$JELLYFIN_WEB_VERSION, so the service image build never runs npm/webpack
-# (it COPY --from=s this). Rebuilds when ci/web.Dockerfile changes or on demand
+# ci:web-$JELLYFIN_WEB_VERSION-ferrofin1, so the service image build never runs npm/webpack
+# (it COPY --from=s this). Rebuilds when the web Dockerfile or patch changes or on demand
 # via REBUILD_WEB_IMAGE. Bumping JELLYFIN_WEB_VERSION rebuilds it too (the tag
 # is keyed on it), on main and on the merge-request pipeline that proposes the
 # bump, so an MR can build the service image against its own web. Lives in .pre.
@@ -210,7 +210,7 @@ web-image:
     name: gcr.io/kaniko-project/executor:debug
     entrypoint: [""]
   variables:
-    WEB_IMAGE: $CI_REGISTRY_IMAGE/ci:web-$JELLYFIN_WEB_VERSION
+    WEB_IMAGE: $CI_REGISTRY_IMAGE/ci:web-$JELLYFIN_WEB_VERSION-ferrofin1
   before_script:
     - mkdir -p /kaniko/.docker
     - AUTH="$(printf "%s:%s" "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')"
@@ -227,10 +227,12 @@ web-image:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
       changes:
         - ci/web.Dockerfile
+        - ci/ferrofin-version.patch
         - .gitlab-ci.yml   # JELLYFIN_WEB_VERSION (the tag) lives here
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       changes:
         - ci/web.Dockerfile
+        - ci/ferrofin-version.patch
         - .gitlab-ci.yml
     - if: '$REBUILD_WEB_IMAGE'   # force a rebuild: run a pipeline with this var set
 
@@ -715,7 +717,7 @@ docker-image:
       --context "$CI_PROJECT_DIR"
       --dockerfile "$CI_PROJECT_DIR/Dockerfile"
       --build-arg SERVICE_VERSION="$IMAGE_VERSION"
-      --build-arg WEB_IMAGE="$CI_REGISTRY_IMAGE/ci:web-$JELLYFIN_WEB_VERSION"
+      --build-arg WEB_IMAGE="$CI_REGISTRY_IMAGE/ci:web-$JELLYFIN_WEB_VERSION-ferrofin1"
       --build-arg RUNTIME_IMAGE="$CI_REGISTRY_IMAGE/ci:runtime-trixie-ffmpeg8"
       --skip-unused-stages=true
       $DESTS

@@ -1,0 +1,46 @@
+diff --git a/src/apps/dashboard/components/widgets/ServerInfoWidget.tsx b/src/apps/dashboard/components/widgets/ServerInfoWidget.tsx
+index 11627e6..8edfd50 100644
+--- a/src/apps/dashboard/components/widgets/ServerInfoWidget.tsx
++++ b/src/apps/dashboard/components/widgets/ServerInfoWidget.tsx
+@@ -9,4 +9,6 @@ import RestartAltIcon from '@mui/icons-material/RestartAlt';
+ import PowerSettingsNewIcon from '@mui/icons-material/PowerSettingsNew';
++import { useQuery } from '@tanstack/react-query';
+ import React from 'react';
+
++import { useApi } from 'hooks/useApi';
+ import { useSystemInfo } from 'hooks/useSystemInfo';
+@@ -31,2 +33,16 @@ const ServerInfoWidget = ({
+
++    // SystemInfo.Version identifies the compatible Jellyfin API, not the server binary.
++    const { api } = useApi();
++    const { data: build } = useQuery({
++        queryKey: [ 'FerrofinBuild', api?.basePath ],
++        enabled: !!api,
++        retry: false,
++        queryFn: async ({ signal }) => {
++            const { data } = await api!.axiosInstance.get<{ build?: unknown }>(
++                api!.getUri('/health/live'), { signal }
++            );
++            return typeof data?.build === 'string' ? data.build.trim() : null;
++        }
++    });
++
+     const displayServerVersion = getDisplayVersion(systemInfo?.Version);
+@@ -46,2 +62,5 @@ const ServerInfoWidget = ({
+                             <Typography fontWeight='bold'>{globalize.translate('LabelServerName')}</Typography>
++                            {build && !isPending && (
++                                <Typography fontWeight='bold'>{globalize.translate('LabelFerrofinVersion')}</Typography>
++                            )}
+                             <Typography fontWeight='bold'>{globalize.translate('LabelServerVersion')}</Typography>
+@@ -60,2 +79,3 @@ const ServerInfoWidget = ({
+                                         <Typography>{systemInfo?.ServerName}</Typography>
++                                        {build && <Typography>{build}</Typography>}
+                                         <Typography>{displayServerVersion}</Typography>
+diff --git a/src/strings/en-us.json b/src/strings/en-us.json
+index 596b96f..024dca7 100755
+--- a/src/strings/en-us.json
++++ b/src/strings/en-us.json
+@@ -771,2 +771,3 @@
+     "LabelffmpegPathHelp": "The path to the FFmpeg application file or folder containing FFmpeg.",
++    "LabelFerrofinVersion": "Ferrofin version",
+     "LabelFileOrUrl": "File or URL",
