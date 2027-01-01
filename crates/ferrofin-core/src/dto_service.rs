@@ -81,7 +81,7 @@ use ferrofin_traits::library::{
 use ferrofin_traits::options::{
     DtoOptions, InternalItemsQuery, ItemImageInfo, live_tv_image_is_internal,
 };
-use ferrofin_traits::page_rules::{HiddenDetails, PageRuleStore, PageRules, hidden_details};
+use ferrofin_traits::page_rules::{PageRuleStore, PageRules};
 use ferrofin_traits::persistence::{ExtraCounts, ItemCountService, NameItemRow};
 use ferrofin_traits::trickplay::TrickplayManager;
 use ferrofin_util::directory_path::DirectoryPath;
@@ -137,8 +137,8 @@ struct Prefetched {
     /// The configured `PathSubstitutions`, read once per page when the `Path`
     /// or `MediaSources` field is requested.
     path_substitutions: Vec<PathSubstitution>,
-    /// What plugins put on item pages and hide there, read once per page for a
-    /// user or when the `ExternalUrls` field is requested.
+    /// What plugins put on item pages, read once per page when the
+    /// `ExternalUrls` field is requested.
     page_rules: Vec<Arc<PageRules>>,
     /// Image rows per item id, by type then insertion order (`rowid`).
     images: HashMap<Uuid, Vec<ItemImageInfo>>,
@@ -1362,8 +1362,7 @@ pub struct FerrofinDtoService {
     /// is `Clone` and the composition root wires the seam after the clones
     /// exist — every copy must see the value once it lands.
     live_tv: Arc<OnceLock<Arc<dyn ferrofin_traits::stubs::LiveTvManager>>>,
-    /// What plugins put on item pages, their links in the "Links" row, and what
-    /// they hide there.
+    /// What plugins put on item pages: their links in the "Links" row.
     page_rules: Option<Arc<dyn PageRuleStore>>,
     /// The server configuration whose `PathSubstitutions` the `Path` field and
     /// the static media sources go through (`DtoService.GetMappedPath`).
@@ -1417,9 +1416,8 @@ impl FerrofinDtoService {
         }
     }
 
-    /// Installs what plugins put on item pages and hide there. Called once by
-    /// the composition root; without it the links are the built-in ones and
-    /// nothing is hidden.
+    /// Installs what plugins put on item pages. Called once by the composition
+    /// root; without it the links are the built-in ones.
     #[must_use]
     pub fn with_page_rules(mut self, page_rules: Arc<dyn PageRuleStore>) -> Self {
         self.page_rules = Some(page_rules);
@@ -4261,74 +4259,7 @@ impl FerrofinDtoService {
                     .await?;
             }
         }
-        if let Some(user) = user {
-            self.hide_unwatched(&mut out, items, options, user, &prefetched.page_rules, read)
-                .await?;
-        }
         Ok(out)
-    }
-
-    /// Takes the details `user` wants hidden out of the responses of the
-    /// `items` they have not watched, last of all, so nothing puts them back.
-    async fn hide_unwatched(
-        &self,
-        page: &mut [BaseItemDto],
-        items: &[BaseItemEntity],
-        options: &DtoOptions,
-        user: &UserEntity,
-        rules: &[Arc<PageRules>],
-        read: RowRead,
-    ) -> Result<(), ServiceError> {
-        let user_id = parse_user_id(&user.id)?;
-        let rules: Vec<_> = rules
-            .iter()
-            .filter_map(|rules| rules.hidden.get(&user_id))
-            .collect();
-        if rules.is_empty() {
-            return Ok(());
-        }
-        let covered: Vec<(usize, HiddenDetails)> = items
-            .iter()
-            .map(|item| {
-                let each = rules.iter().map(|rules| hidden_details(rules, item));
-                each.fold(HiddenDetails::default(), |all, one| all | one)
-            })
-            .enumerate()
-            .filter(|(_, hidden)| !hidden.is_empty())
-            .collect();
-        if covered.is_empty() {
-            return Ok(());
-        }
-        // A season without an episode to watch, as one that was only announced,
-        // counts as played and has no percentage.
-        let is_watched = |dto: &BaseItemDto| {
-            let seen = |data: &UserItemDataDto| {
-                data.played && (dto.is_folder != Some(true) || data.played_percentage.is_some())
-            };
-            dto.user_data.as_ref().is_some_and(seen)
-        };
-        let watched: Vec<bool> = if options.enable_user_data {
-            covered
-                .iter()
-                .map(|(at, _)| is_watched(&page[*at]))
-                .collect()
-        } else {
-            // The page was not asked for it, and does not show it.
-            let rows: Vec<_> = covered.iter().map(|(at, _)| items[*at].clone()).collect();
-            let options = DtoOptions {
-                enable_images: false,
-                add_current_program: false,
-                ..DtoOptions::with_all_fields(false)
-            };
-            let asked = Box::pin(self.project(&rows, &options, Some(user), None, read)).await?;
-            asked.iter().map(is_watched).collect()
-        };
-        for ((at, hidden), watched) in covered.into_iter().zip(watched) {
-            if !watched {
-                crate::page_rules::hide_details(&mut page[at], &items[at], hidden);
-            }
-        }
-        Ok(())
     }
 
     /// The trickplay half of the prefetch: each page video's local media
@@ -5496,10 +5427,7 @@ impl FerrofinDtoService {
             _ => Vec::new(),
         };
         let page_rules = match &self.page_rules {
-            // Their links, and what the user wants hidden.
-            Some(page_rules) if want_external_urls || user.is_some() => {
-                page_rules.in_effect().await?
-            }
+            Some(page_rules) if want_external_urls => page_rules.in_effect().await?,
             _ => Vec::new(),
         };
         Ok(Prefetched {
@@ -10816,199 +10744,6 @@ mod tests {
         assert_eq!(dto.external_urls.as_ref().unwrap().len(), 1);
     }
 
-    /// What a user has hidden is hidden from that user alone, wherever it is
-    /// shown, until they watched it.
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn a_covered_item_hides_its_details_until_it_is_watched() {
-        use crate::test_support::{seed_named_user, seed_user_data};
-        use ferrofin_traits::page_rules::HiddenItems;
-        use ferrofin_traits::plugins::{PluginDescriptor, PluginManager as _, RegisteredPlugin};
-
-        const ALL: HiddenDetails = HiddenDetails {
-            title: true,
-            description: true,
-        };
-        let db = test_db().await;
-        let (alice_id, ben_id) = (Uuid::new_v4(), Uuid::new_v4());
-        let alice = seed_named_user(&db, alice_id, "alice").await;
-        let ben = seed_named_user(&db, ben_id, "ben").await;
-        let (episode, season, series) = seed_episode_tree(&db).await;
-        let episode = Uuid::parse_str(&episode.id).unwrap();
-        let [film, version, other] = [(); 3].map(|()| Uuid::new_v4());
-        for id in [film, version, other] {
-            seed_named_item(&db, id, BaseItemKind::Movie, "The Butler Did It").await;
-        }
-        link_alternate_version(&db, version, film).await;
-        let ids = [series, season, episode, film, version, other];
-        let rows = async || {
-            let mut rows = Vec::new();
-            for id in ids {
-                rows.push(fetch_item(&db, id).await);
-            }
-            rows
-        };
-        for mut row in rows().await {
-            row.index_number = Some(5);
-            row.parent_index_number = Some(5);
-            row.season_name = Some("The Drowning".to_owned());
-            row.original_title = Some("Hemlig".to_owned());
-            row.forced_sort_name = Some("secret, sour".to_owned());
-            row.overview = Some("The butler did it.".to_owned());
-            row.tagline = Some("Who did it?".to_owned());
-            save_item(&db, &row).await;
-        }
-        let rows = rows().await;
-
-        let dir = tempfile::tempdir().unwrap();
-        let descriptor = PluginDescriptor {
-            id: Uuid::from_u128(1),
-            enabled: true,
-            ..PluginDescriptor::default()
-        };
-        let plugins = Arc::new(crate::plugin_manager::FerrofinPluginManager::new(
-            vec![RegisteredPlugin::new(descriptor, None)],
-            dir.path().to_path_buf(),
-        ));
-        let store = Arc::new(crate::page_rules::FerrofinPageRuleStore::new(
-            plugins.clone(),
-        ));
-        store.add_plugin(Uuid::from_u128(1), PageRules::default(), Arc::new(|| true));
-        let (svc, _tmp) = service_with_real_permissions(&db).await;
-        let svc = svc.with_page_rules(store.clone());
-        let options = DtoOptions::with_all_fields(true);
-        let page = async |user: Option<&UserEntity>, options: &DtoOptions| {
-            svc.get_base_item_dtos(&rows, options, user, None, true)
-                .await
-                .unwrap()
-        };
-        let shown = page(Some(&alice), &options).await;
-        let to_ben = page(Some(&ben), &options).await;
-        let to_nobody = page(None, &options).await;
-
-        store.set_hidden_items(
-            Uuid::from_u128(1),
-            alice_id,
-            HiddenItems::from([(series, ALL), (film, ALL)]),
-        );
-        let hidden = page(Some(&alice), &options).await;
-        let names = |page: &[BaseItemDto]| -> Vec<String> {
-            page.iter().map(|dto| dto.name.clone().unwrap()).collect()
-        };
-        assert_eq!(
-            names(&hidden),
-            [
-                // Named by the rule: she has to find it.
-                "The Cold Ocean",
-                "Season 5",
-                "Episode 5",
-                "Movie",
-                "Movie",
-                "The Butler Did It",
-            ]
-        );
-        for at in [0, 5] {
-            assert_eq!(hidden[at], shown[at]);
-        }
-        for dto in &hidden[1..5] {
-            assert_eq!(dto.original_title, None);
-            assert_eq!(dto.forced_sort_name, None);
-            assert_eq!(dto.overview, None);
-            assert_eq!(dto.taglines.as_deref(), Some(&[][..]));
-        }
-        assert_eq!(hidden[2].sort_name.as_deref(), Some("episode 0000000005"));
-        assert_eq!(hidden[2].season_name.as_deref(), Some("Season 5"));
-        assert_eq!(hidden[2].series_name, shown[2].series_name);
-        // An item alone, and one nobody asked the watched state of.
-        let alone = svc.get_base_item_dto(&rows[2], &options, Some(&alice), None);
-        assert_eq!(alone.await.unwrap(), hidden[2]);
-        let bare = DtoOptions {
-            enable_user_data: false,
-            ..DtoOptions::with_all_fields(false)
-        };
-        let without = page(Some(&alice), &bare).await;
-        assert_eq!(names(&without), names(&hidden));
-        assert!(without.iter().all(|dto| dto.user_data.is_none()));
-        // A season that was only announced has nothing to watch: it counts as
-        // played, and nobody watched it.
-        let nothing = FakeCounts {
-            played: 0,
-            total: 0,
-            ..FakeCounts::default()
-        };
-        let announced = service_with_counts(db.clone(), nothing)
-            .with_page_rules(store.clone())
-            .get_base_item_dto(&rows[1], &options, Some(&alice), None)
-            .await
-            .unwrap();
-        assert!(announced.user_data.unwrap().played);
-        assert_eq!(announced.name.as_deref(), Some("Season 5"));
-        // Everyone else sees what they saw.
-        assert_eq!(page(Some(&ben), &options).await, to_ben);
-        assert_eq!(page(None, &options).await, to_nobody);
-
-        // One of the two alone.
-        let title = HiddenDetails {
-            description: false,
-            ..ALL
-        };
-        let description = HiddenDetails {
-            title: false,
-            ..ALL
-        };
-        let rules = HiddenItems::from([(episode, title), (film, description)]);
-        store.set_hidden_items(Uuid::from_u128(1), alice_id, rules);
-        let hidden = page(Some(&alice), &options).await;
-        assert_eq!(hidden[1].name.as_deref(), Some("Season 1"));
-        assert_eq!(hidden[2].name.as_deref(), Some("Episode 5"));
-        assert_eq!(hidden[2].overview, shown[2].overview);
-        assert_eq!(hidden[2].taglines, shown[2].taglines);
-        assert_eq!(hidden[3].name, shown[3].name);
-        assert_eq!(hidden[3].original_title, shown[3].original_title);
-        assert_eq!(hidden[3].overview, None);
-
-        seed_user_data(&db, alice_id, episode, true, None).await;
-        for options in [&options, &bare] {
-            let watched = page(Some(&alice), options).await;
-            assert_eq!(names(&watched)[2], "Sour Secret");
-        }
-
-        plugins.disable_plugin(Uuid::from_u128(1)).await.unwrap();
-        assert_eq!(names(&page(Some(&alice), &options).await), names(&shown));
-    }
-
-    /// An episode still being recorded is called by its series: its own title is
-    /// beside that.
-    #[test]
-    fn a_recording_hides_its_own_title() {
-        let row = BaseItemEntity {
-            index_number: Some(3),
-            type_: BaseItemKind::Episode.stored_type_name().unwrap().to_owned(),
-            ..BaseItemEntity::default()
-        };
-        let title = HiddenDetails {
-            title: true,
-            description: false,
-        };
-        let recording = |name: &str, episode_title: &str, series: Option<&str>| {
-            let mut dto = BaseItemDto {
-                name: Some(name.to_owned()),
-                episode_title: Some(episode_title.to_owned()),
-                series_name: series.map(str::to_owned),
-                ..BaseItemDto::default()
-            };
-            crate::page_rules::hide_details(&mut dto, &row, title);
-            (dto.name.unwrap(), dto.episode_title.unwrap())
-        };
-        let number = || "Episode 3".to_owned();
-        assert_eq!(
-            recording("The Cold Ocean", "Sour Secret", Some("The Cold Ocean")),
-            ("The Cold Ocean".to_owned(), number()),
-        );
-        // Not called by its series: the guide gave it a title beside its own.
-        assert_eq!(recording("Sour", "Secret", None), (number(), number()));
-    }
-
     /// The links of plugins are in the page only when it shows links, and only
     /// on the items with the id.
     #[tokio::test]
@@ -11019,16 +10754,6 @@ mod tests {
             fn add_plugin(&self, _: Uuid, _: PageRules, _: ferrofin_traits::page_rules::IsRunning) {
             }
             fn set_item_links(&self, _: Uuid, _: Vec<ferrofin_traits::page_rules::ItemLink>) {}
-            fn set_hidden_items(
-                &self,
-                _: Uuid,
-                _: Uuid,
-                _: ferrofin_traits::page_rules::HiddenItems,
-            ) {
-            }
-            fn hidden_from_anyone(&self, _: &BaseItemEntity) -> HiddenDetails {
-                HiddenDetails::default()
-            }
             async fn in_effect(&self) -> Result<Vec<Arc<PageRules>>, ServiceError> {
                 let link = ferrofin_traits::page_rules::ItemLink {
                     name: "Hello".to_owned(),
@@ -11038,7 +10763,6 @@ mod tests {
                 };
                 Ok(vec![Arc::new(PageRules {
                     item_links: vec![link],
-                    ..PageRules::default()
                 })])
             }
         }

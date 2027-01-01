@@ -600,7 +600,7 @@ artwork wherever the library's settings enable it.
 | `watch-state-write` | `set-user-data`: marking an item watched, liked, a favorite, or partly watched. |
 | `messages` | `send-message`: [messages on people's devices](#messages). |
 | `own-lists` | [The plugin's own collections, playlists and tags](#own-lists): `create-collection`, `update-collection`, `update-own-collection`, `create-playlist`, `update-playlist`, `delete-own-list` and `set-own-tags`. |
-| `page-rules` | `set-item-links`: [links on item pages](#item-links). `set-hidden-details`: [titles and descriptions hidden from a user](#hidden-details) until they have watched the item. |
+| `page-rules` | `set-item-links`: [links on item pages](#item-links). |
 | `web-scripts` | `web-transforms`: changing the web client for every user. |
 | `media-content` | What is in the media files: `extract-audio`, `extract-frames` and `extract-subtitle-track`; an item's pictures (`item-image`); and adding to an item with `write-lyrics`, `write-subtitles` and `write-media-segments`. |
 
@@ -974,36 +974,6 @@ so no plugin code runs when somebody opens a page.
 - It needs the group `page-rules`. A plugin sets its links in a task, an event or a signed-in
   person's request, not while it loads.
 
-<a id="hidden-details"></a>
-**Spoilers (`set-hidden-details`, contract 0.6.0)** — a plugin hides the titles and descriptions of what a
-user has not watched yet: that user sees "Episode 5" and no description in every client, and everybody else
-sees the real ones. It hands over a list of rules per user and the server applies them, so no plugin code
-runs when somebody browses.
-
-- A rule names an item and what to hide: the title (with the original and the sort title), the description
-  (with the tagline), or both. A movie or an episode is hidden itself, a movie with its other versions. A
-  season or series stands for everything in it and is not hidden itself, because the user picked it from a
-  list and has to find it there.
-- The plugin does not choose what is shown instead. It is "Movie", "Season 2", "Specials" or "Episode 5",
-  in English. An episode without its title names its season by number too.
-- An item shows once the user has watched it, and hides again when they mark it unwatched. A season shows
-  once all of it is watched. Administrators see no more than others: a rule for one hides from them too.
-- Each call replaces the plugin's list for that user; an empty one shows everything. At most 5,000 rules per
-  user. What several plugins hide adds up. The rules are saved with the plugin's state, so they are back after
-  a restart before the plugin has run, and they stay when it crashes or fails for good. They end while it is
-  disabled, and once it is uninstalled. A plugin that cannot be loaded at the start of the server hides
-  nothing until it loads again. The rules count towards the size of the plugin's state: 5,000 take about
-  200 KB.
-- **Editing a hidden item is safe.** When an item is saved, the title it is shown under and empty texts are not
-  stored over the real ones, whoever saves it, as long as the item is hidden from anyone. So a hidden text
-  cannot be emptied in the metadata editor, only replaced. That also holds while the plugin is disabled, and
-  until the server restarts after it is uninstalled: somebody may have opened the editor before.
-- It keeps a spoiler out of sight and is **no access control**. Lists are still sorted by the real title, and a
-  search finds an item by it. What is playing, search hints, chapters, the cast, trailers, pictures and file
-  names are not hidden. Plugins read the real texts, the one that hides them too.
-- It needs the group `page-rules`. In a user's web request a plugin hides only from that user; in an
-  administrator's, a task or an event, from anyone.
-
 <a id="messages"></a>
 **Messages (`send-message`)** — a plugin built against 0.6.0 can show a short text on people's
 devices: on those of one user, or on every device that plays something now. It returns how many
@@ -1175,9 +1145,6 @@ within that it reads the library without a group: for an administrator, all of i
   look like a site you know and lead to another. Whoever follows one tells that site their address, the
   item's external id and anything else the plugin wrote into the link, such as something it read. Links
   may lead to any host, whatever egress the plugin declares. They run nothing in the page.
-- **Hidden titles and descriptions** (`page-rules`). A plugin can hide those of any movie or episode from any
-  user, an administrator too, until they have watched it, but not choose what is shown instead. Nothing is
-  changed on the item, and disabling the plugin shows everything again.
 - **Messages on people's devices** (`messages`). A plugin can put a text of its choice on the screen of
   any user who is connected, up to 30 times a minute. Each starts with the plugin's name, which the
   plugin chose, and may ask for anything, such as to open a site: it runs nothing and has no link to

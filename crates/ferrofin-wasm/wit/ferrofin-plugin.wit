@@ -331,26 +331,6 @@ interface types {
         template: string,
     }
 
-    /// What `set-hidden-details` hides of an item.
-    flags hidden-details {
-        /// The title, original title and sort title. The host shows "Episode 5",
-        /// "Season 2" or "Movie" instead.
-        title,
-        /// The description and tagline: there are none, as on an item without.
-        description,
-    }
-
-    /// One thing `set-hidden-details` hides from a user.
-    record hide-rule {
-        /// A movie or an episode, which is hidden itself; or a season or series,
-        /// for everything in it and not itself: the user picked it from a list,
-        /// and has to find it there again. An id that is none of these hides
-        /// nothing, and is no error.
-        item-id: string,
-        /// What to hide.
-        hide: hidden-details,
-    }
-
     /// One remote-artwork candidate a provider offers. The HOST downloads
     /// the winning candidate itself, through the plugin's declared egress
     /// (a provider plugin declares its API and image-CDN hosts) — raw
@@ -1175,7 +1155,7 @@ interface host {
     use types.{log-level, http-request, http-response, item-summary, item-query, item-page,
         item-scope, item-detail, item-link, lyric-line, library-info, user-info, playing-info, user-limits,
         media-segment, media-technical-info, audio-window, audio-chunk, frame-request, video-frame, user-data-update,
-        message-target, collection-changes, item-tags, hide-rule};
+        message-target, collection-changes, item-tags};
 
     /// Emits a log line into the server's tracing pipeline, tagged with the
     /// plugin's id and name.
@@ -1422,28 +1402,6 @@ interface host {
     /// failed or is uninstalled. Needs `page-rules`.
     set-item-links: func(links: list<item-link>) -> result<_, string>;
 
-    /// Hides details of movies and episodes from a user until they have watched
-    /// them, in every list and on every item page: in all their clients, for
-    /// administrators too, and for nobody else. The list replaces the one the
-    /// plugin set for that user before; an empty list shows everything again.
-    /// At most 5000 rules per user. What several rules or plugins hide adds up.
-    ///
-    /// The host saves the rules and applies them itself, so the plugin is not
-    /// called when somebody browses, and it cannot choose what is shown
-    /// instead. An item shows again as soon as the user has watched it, and
-    /// hides when they mark it unwatched; a season, once every episode is
-    /// watched. The rules stay over a restart, and when the plugin crashes or
-    /// fails for good. They end while it is disabled, and once it is
-    /// uninstalled; a plugin that cannot be loaded at the start hides nothing.
-    ///
-    /// This keeps a spoiler out of sight. It is no access control: a search
-    /// still finds an item by its real title, what is playing, search hints and
-    /// file names still have it, and so do the functions here that read items.
-    ///
-    /// In a web request, only for the user who asks; for an administrator, any
-    /// user. Needs `page-rules`.
-    set-hidden-details: func(user-id: string, rules: list<hide-rule>) -> result<_, string>;
-
     /// Extracts one embedded subtitle stream of a library item as SRT
     /// bytes (≤ 10 MiB by default; operator-tunable). `stream-index` is
     /// the SUBTITLE-relative index
@@ -1529,8 +1487,7 @@ world plugin {
     ///   (`create-collection`, `update-collection`, `update-own-collection`,
     ///   `create-playlist`, `update-playlist`, `delete-own-list`,
     ///   `set-own-tags`).
-    /// - `page-rules`: put links on item pages (`set-item-links`), and hide
-    ///   titles and descriptions there (`set-hidden-details`).
+    /// - `page-rules`: put links on item pages (`set-item-links`).
     /// - `web-scripts`: change the web client's files (`web-transforms`).
     /// - `media-content`: read what is in the media files (`extract-audio`,
     ///   `extract-frames`, `extract-subtitle-track`) and the pictures of an
