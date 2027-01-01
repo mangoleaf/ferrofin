@@ -1271,6 +1271,7 @@ async fn a_hidden_detail_posted_back_keeps_the_stored_one() {
         description: true,
         cast: true,
         chapters: true,
+        images: true,
     };
     let title = HiddenDetails {
         description: false,

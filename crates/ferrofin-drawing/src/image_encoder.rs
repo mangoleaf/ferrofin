@@ -458,8 +458,9 @@ impl ImageCrateEncoder {
         options: &ImageProcessingOptions,
         output_format: ImageFormat,
     ) -> Result<String, ServiceError> {
-        // Unsupported input: spit out the original path, like Skia does.
-        if !Self::is_supported_input(input_path) {
+        // Unsupported input: spit out the original path, like Skia does. A
+        // hidden one is tried by its content: a `.tbn` is a JPEG.
+        if !options.hidden && !Self::is_supported_input(input_path) {
             return Ok(input_path.to_owned());
         }
 
@@ -473,8 +474,18 @@ impl ImageCrateEncoder {
             return Ok(input_path.to_owned());
         }
 
-        let resized =
-            source.resize_to(memory, input_path, |size| get_new_image_size(options, size))?;
+        let resized = if options.hidden {
+            let small = source.resize_to(memory, input_path, |size| {
+                let side = HIDDEN_IMAGE_SIDE;
+                let small = resize(size, 0, 0, side, side);
+                // The short side of a thin picture rounds to nothing.
+                ImageDimensions::new(small.width.max(1), small.height.max(1))
+            })?;
+            let target = get_new_image_size(options, original);
+            Self::resize_exact(memory, &small, target)?
+        } else {
+            source.resize_to(memory, input_path, |size| get_new_image_size(options, size))?
+        };
         let format = Self::crate_format(output_format);
         composite(memory, resized, options, format, |image| {
             Self::write(image, output_path, format, quality)
@@ -1152,6 +1163,11 @@ fn image_dimensions(image: &DynamicImage) -> ImageDimensions {
 /// blurred anyway, decodes at a factor of 1.
 const THUMBNAIL_DECODE_FACTOR: u32 = 2;
 
+/// The longest side a [hidden](ImageProcessingOptions::hidden) image is shrunk
+/// to before it is drawn at the size asked for, in pixels: its colours and
+/// large shapes are left, and no face or writing.
+const HIDDEN_IMAGE_SIDE: i32 = 12;
+
 /// The longest side of the image a blur hash is computed from. Upstream's:
 /// `SkiaEncoder.GetImageBlurHash` passes 128×128 ("Any larger than 128x128 is
 /// too slow and there's no visually discernible difference").
@@ -1676,6 +1692,87 @@ mod tests {
             .save(&path)
             .expect("write fixture");
         path.to_string_lossy().into_owned()
+    }
+
+    /// `input` as a user it is hidden from gets it.
+    async fn hidden(dir: &TempDir, input: &str, max_width: Option<i32>) -> image::GrayImage {
+        let options = ImageProcessingOptions {
+            max_width,
+            quality: 90,
+            hidden: true,
+            ..Default::default()
+        };
+        let output = out_path(dir, "out.png");
+        let written = ImageCrateEncoder::new()
+            .encode_image(
+                input,
+                Utc::now(),
+                &output,
+                false,
+                None,
+                90,
+                &options,
+                ImageFormat::Png,
+            )
+            .await
+            .expect("encode");
+        assert_eq!(written, output);
+        image::open(&output).expect("decodes").to_luma8()
+    }
+
+    /// A thin picture, whose short side would be less than a pixel, is drawn
+    /// like any other.
+    #[tokio::test]
+    async fn a_thin_hidden_picture_is_drawn() {
+        let dir = TempDir::new().expect("tempdir");
+        let input = out_path(&dir, "line.png");
+        let image = image::RgbImage::from_pixel(1000, 30, image::Rgb([200; 3]));
+        image.save(&input).expect("write fixture");
+        assert_eq!(hidden(&dir, &input, None).await.dimensions(), (1000, 30));
+    }
+
+    /// A picture hidden from a user has the size they ask for, and only its
+    /// large shapes: what is a hundredth of its height wide is gone.
+    #[rstest]
+    #[case::jpeg("poster.jpg", 600, 900)]
+    #[case::renamed_jpeg("poster.tbn", 600, 900)]
+    #[case::png("poster.png", 600, 900)]
+    #[case::gif("poster.gif", 300, 450)]
+    #[case::wide("backdrop.jpg", 1920, 1080)]
+    #[tokio::test]
+    async fn a_hidden_picture_shows_only_large_shapes(
+        #[case] name: &str,
+        #[case] width: u32,
+        #[case] height: u32,
+    ) {
+        let dir = TempDir::new().expect("tempdir");
+        // Black and white stripes above, all white below.
+        let stripe = height / 100;
+        let image = image::RgbImage::from_fn(width, height, |x, y| {
+            let dark = y < height / 2 && (x / stripe).is_multiple_of(2);
+            image::Rgb([if dark { 0 } else { 255 }; 3])
+        });
+        let input = out_path(&dir, name);
+        let format = CrateFormat::from_path(name).unwrap_or(CrateFormat::Jpeg);
+        image
+            .save_with_format(&input, format)
+            .expect("write fixture");
+
+        for (max_width, size) in [
+            (None, (width, height)),
+            (Some(150), (150, 150 * height / width)),
+        ] {
+            let drawn = hidden(&dir, &input, max_width).await;
+            assert_eq!((drawn.width(), drawn.height()), size);
+            let row = |y: u32| (drawn.width() / 4..drawn.width() * 3 / 4).map(move |x| (x, y));
+            let [upper, lower] = [1, 3].map(|quarter| {
+                let values = row(drawn.height() * quarter / 4).map(|(x, y)| drawn[(x, y)].0[0]);
+                let (least, most) = values.fold((255, 0), |(a, b), v| (a.min(v), b.max(v)));
+                (least, most)
+            });
+            assert!(upper.1 - upper.0 < 40, "stripes left in {name}: {upper:?}");
+            assert!(upper.1 < lower.0 - 60, "{name}: {upper:?} above {lower:?}");
+        }
     }
 
     /// gl-143: an encode lands at its path only complete. The processor serves

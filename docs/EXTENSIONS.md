@@ -600,7 +600,7 @@ artwork wherever the library's settings enable it.
 | `watch-state-write` | `set-user-data`: marking an item watched, liked, a favorite, or partly watched. |
 | `messages` | `send-message`: [messages on people's devices](#messages). |
 | `own-lists` | [The plugin's own collections, playlists and tags](#own-lists): `create-collection`, `update-collection`, `update-own-collection`, `create-playlist`, `update-playlist`, `delete-own-list` and `set-own-tags`. |
-| `page-rules` | `set-item-links`: [links on item pages](#item-links). `set-hidden-details`: [titles, descriptions, cast and chapter names hidden from a user](#hidden-details) until they have watched the item. |
+| `page-rules` | `set-item-links`: [links on item pages](#item-links). `set-hidden-details`: [titles, descriptions, cast, chapter names and pictures hidden from a user](#hidden-details) until they have watched the item. |
 | `web-scripts` | `web-transforms`: changing the web client for every user. |
 | `media-content` | What is in the media files: `extract-audio`, `extract-frames` and `extract-subtitle-track`; an item's pictures (`item-image`); and adding to an item with `write-lyrics`, `write-subtitles` and `write-media-segments`. |
 
@@ -975,12 +975,13 @@ so no plugin code runs when somebody opens a page.
   person's request, not while it loads.
 
 <a id="hidden-details"></a>
-**Spoilers (`set-hidden-details`, contract 0.6.0)** — a plugin hides titles, descriptions, the cast and
-chapter names of what a user has not watched yet: that user sees "Episode 5" and no description in every
-client, and everybody else sees the real ones. It hands over a list of rules per user and the server applies
+**Spoilers (`set-hidden-details`, contract 0.6.0)** — a plugin hides titles, descriptions, the cast,
+chapter names and pictures of what a user has not watched yet: that user sees "Episode 5" and no description in
+every client, and blurred pictures in those that send a picture's tag back when they load it, as the web
+client does. Everybody else sees the real ones. It hands over a list of rules per user and the server applies
 them, so no plugin code runs when somebody browses.
 
-- A rule names an item and any of four things to hide:
+- A rule names an item and any of five things to hide:
 
   | Flag | What goes |
   |---|---|
@@ -988,6 +989,7 @@ them, so no plugin code runs when somebody browses.
   | `description` | The description and the tagline. |
   | `cast` | Everybody in it and who made it. |
   | `chapters` | The names of its chapters, which become "Chapter 1", "Chapter 2". |
+  | `images` | Its pictures, those of its chapters and those it borrows from its season are blurred: colours and large shapes are left, no face and no writing. Those of its series stay. The seek bar has none of its own; the web client shows those of the chapters there. |
 
 - A movie or an episode is hidden itself, a movie with its other versions, and both with their extras and
   trailers. A season or series stands for everything in it, its extras and trailers too, and is not hidden
@@ -995,6 +997,11 @@ them, so no plugin code runs when somebody browses.
 - The plugin does not choose what is shown instead. It is "Movie", "Season 2", "Specials" or "Episode 5", in
   English. An episode without its title names its season by number too. A trailer is "Trailer", another extra
   "Video", and a file "Version 1 (1080p)".
+- The server blurs a picture itself, once per size, and keeps the result in its image cache beside the real
+  one; the file in the library is never changed. One it cannot draw (an SVG) is missing for that user
+  instead. The answer carries a picture's tag with `-blurred` at the end, and the client sends the tag back
+  with the request for the picture: that is how the server knows what to send, and why the real one shows as
+  soon as the item is watched.
 - It holds wherever that user would read it, not only on item pages: search and its suggestions, the version
   and track menus, "Because you liked …", the activity log, and what other people are playing. Two people who
   look at the same device each see it by their own rules.
@@ -1017,12 +1024,15 @@ them, so no plugin code runs when somebody browses.
   stored, but adding a person there replaces everyone who was not shown. That also holds while the plugin
   is disabled, and until the server restarts after it is uninstalled: somebody may have opened the editor
   before.
-- It keeps a spoiler out of sight and is **no access control**. Pictures still show. Lists are still sorted by
-  the real title and picked from by how it starts, the activity log can be filtered by it, the list of
-  somebody's films and episodes still has the hidden ones, and the list of the people in a season or a library
-  still names everybody. The address of a remote file, tags and external ids stay. A download has its file's
-  name. Searching for subtitles or with Identify shows names from outside. Plugins read the real texts, the
-  one that hides them too.
+- It keeps a spoiler out of sight and is **no access control**. Anybody who asks for a picture without its tag
+  gets the real one, as anybody can who knows the item's id, and so does an app that leaves the tag out. The
+  cover the server makes for a library, collection or playlist out of the pictures in it is not blurred, and
+  a watched episode still shows its season's. Lists are still sorted by the real title and picked from by how
+  it starts, the activity log can be filtered by it, the list of somebody's films and episodes still has the
+  hidden ones, and the list of the people in a season or a library still names everybody. The address of a
+  remote file, tags and external ids stay. A download has its file's name. Searching for subtitles or with
+  Identify shows names and pictures from outside. Plugins read the real texts and pictures, the one that
+  hides them too.
 - It needs the group `page-rules`. In a user's web request a plugin hides only from that user; in an
   administrator's, a task or an event, from anyone.
 
@@ -1197,10 +1207,10 @@ within that it reads the library without a group: for an administrator, all of i
   look like a site you know and lead to another. Whoever follows one tells that site their address, the
   item's external id and anything else the plugin wrote into the link, such as something it read. Links
   may lead to any host, whatever egress the plugin declares. They run nothing in the page.
-- **Hidden titles, descriptions, cast and chapter names** (`page-rules`). A plugin can hide those of any movie
-  or episode from any user, an administrator too, until they have watched it, but not choose what is shown
-  instead. That user does not find it by a search either, and reads "Episode 5" in the activity log and for
-  what others play. Nothing is changed on the item, and disabling the plugin shows everything again.
+- **Hidden titles, descriptions, cast, chapter names and pictures** (`page-rules`). A plugin can hide those of
+  any movie or episode from any user, an administrator too, until they have watched it, but not choose what is
+  shown instead. That user does not find it by a search either, and reads "Episode 5" in the activity log and
+  for what others play. Nothing is changed on the item, and disabling the plugin shows everything again.
 - **Messages on people's devices** (`messages`). A plugin can put a text of its choice on the screen of
   any user who is connected, up to 30 times a minute. Each starts with the plugin's name, which the
   plugin chose, and may ask for anything, such as to open a site: it runs nothing and has no link to

@@ -823,13 +823,15 @@ struct Stubs {
 
 /// An image processor that records each request (its `auto_orient`, and the
 /// whole options) and serves the original file, typed `mime_type` and dated
-/// `date_modified` when they are set (the image's own date otherwise).
+/// `date_modified` when they are set (the image's own date otherwise). A hidden
+/// image is served from `drawn`, when that is set.
 #[derive(Default)]
 struct RecordingProcessor {
     auto_orient: Mutex<Vec<bool>>,
     asked: Mutex<Vec<ferrofin_traits::options::ImageProcessingOptions>>,
     mime_type: Option<&'static str>,
     date_modified: Option<chrono::DateTime<chrono::Utc>>,
+    drawn: Option<String>,
 }
 
 #[async_trait]
@@ -889,8 +891,9 @@ impl ferrofin_traits::drawing::ImageProcessor for RecordingProcessor {
             .expect("lock")
             .push(options.auto_orient);
         self.asked.lock().expect("lock").push(options.clone());
+        let drawn = self.drawn.clone().filter(|_| options.hidden);
         Ok(ferrofin_traits::drawing::ProcessedImage {
-            path: options.image.path.clone(),
+            path: drawn.unwrap_or_else(|| options.image.path.clone()),
             mime_type: self.mime_type.map(str::to_owned),
             date_modified: self.date_modified.unwrap_or(options.image.date_modified),
         })
@@ -3200,6 +3203,55 @@ async fn the_positional_route_reads_its_query_string_transforms() {
         options.supported_output_formats,
         [ferrofin_model::drawing::ImageFormat::Jpg]
     );
+}
+
+/// A tag that says the picture is hidden from the user is answered with the
+/// blurred one on every route, and with none at all when that cannot be drawn:
+/// never with the original, which any other tag gets.
+#[tokio::test]
+async fn a_hidden_picture_is_never_served_as_it_is() {
+    let original = TempImage::new(b"ORIGINAL");
+    let blurred = TempImage::new(b"BLURRED");
+    let mut hidden = "0123456789abcdef".to_owned();
+    ferrofin_traits::page_rules::hide_image(&mut hidden);
+    let uris = |tag: &str| {
+        let images = format!("/Items/{ITEM_ID}/Images");
+        [
+            format!("{images}/Primary?tag={tag}"),
+            format!("{images}/Primary/0?tag={tag}&maxWidth=10&blur=1"),
+            format!("{images}/Primary/0/{tag}/jpg/100/100/0/0"),
+            format!("{images}/Chapter/0?tag={tag}"),
+        ]
+    };
+    let mut s = stubs(original.path(), String::new());
+    let mut ask = async |processor: Option<RecordingProcessor>, uri: &str| {
+        s.processor = processor.map(Arc::new);
+        send(&s, "GET", uri, None).await
+    };
+    let draws = || RecordingProcessor {
+        drawn: Some(blurred.path()),
+        ..RecordingProcessor::default()
+    };
+    for uri in uris(&hidden) {
+        let (status, body) = ask(Some(draws()), &uri).await;
+        assert_eq!((status, &*body), (StatusCode::OK, &b"BLURRED"[..]), "{uri}");
+        // A format it cannot draw, and a server that draws nothing.
+        for processor in [Some(RecordingProcessor::default()), None] {
+            let (status, body) = ask(processor, &uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+            assert!(!body.windows(8).any(|part| part == b"ORIGINAL"), "{uri}");
+        }
+    }
+    for tag in ["0123456789abcdef", &format!("{hidden}x")] {
+        for uri in uris(tag) {
+            let (status, body) = ask(Some(draws()), &uri).await;
+            assert_eq!(
+                (status, &*body),
+                (StatusCode::OK, &b"ORIGINAL"[..]),
+                "{uri}"
+            );
+        }
+    }
 }
 
 /// gl-1212: `GetItemImage2` passes its route's sizes and tag on as given. A

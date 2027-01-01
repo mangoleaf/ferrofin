@@ -889,8 +889,11 @@ pub(crate) async fn master_playlist(
 ) -> Result<Response, ApiError> {
     let item = request.item_id;
     let mut hidden = crate::hidden::hidden_items(state, auth.user.as_deref(), &[item]).await?;
-    let hidden = hidden.remove(&item).filter(|(_, hidden)| hidden.title);
-    request.title_hidden_of = hidden.map(|(row, _)| Box::new(row));
+    if let Some((row, hidden)) = hidden.remove(&item) {
+        // The pictures of the seek bar are not blurred, so they are left out.
+        request.enable_trickplay &= !hidden.images;
+        request.title_hidden_of = hidden.title.then(|| Box::new(row));
+    }
     let playlist = state.hls.master_playlist(&request, is_audio).await?;
     Ok(master_playlist_response(method, playlist))
 }

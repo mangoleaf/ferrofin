@@ -343,6 +343,11 @@ interface types {
         cast,
         /// The names of its chapters, which become "Chapter 3".
         chapters,
+        /// Its pictures, which are blurred until only colours and large shapes
+        /// are left: posters, backdrops, logos and those of its chapters, and
+        /// the ones it borrows, but not those of its series. There are no
+        /// pictures on the seek bar.
+        images,
     }
 
     /// One thing `set-hidden-details` hides from a user.
@@ -1445,8 +1450,9 @@ interface host {
     /// by their own rules. Playback itself does not change.
     ///
     /// This keeps a spoiler out of sight. It is no access control: lists are
-    /// still sorted by the real title, pictures still show, and the functions
-    /// here that read items have the real texts.
+    /// still sorted by the real title, a picture's address without its tag has
+    /// the real one, and the functions here that read items have the real texts
+    /// and pictures.
     ///
     /// In a web request, only for the user who asks; for an administrator, any
     /// user. Needs `page-rules`.

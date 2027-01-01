@@ -10873,6 +10873,7 @@ mod tests {
             description: true,
             cast: true,
             chapters: true,
+            images: true,
         };
         let db = test_db().await;
         let (alice_id, ben_id) = (Uuid::new_v4(), Uuid::new_v4());
@@ -11122,6 +11123,100 @@ mod tests {
         assert_eq!(trailer.url, shown.remote_trailers.as_ref().unwrap()[0].url);
         assert_eq!(title.chapters, shown.chapters);
         assert_eq!(title.people, shown.people);
+    }
+
+    /// Every picture in a hidden episode's response is marked, with the vague
+    /// preview a client shows while it loads, except those of its series.
+    #[test]
+    fn the_pictures_of_a_hidden_item_are_marked_but_not_its_series() {
+        use ferrofin_traits::page_rules::is_hidden_image;
+        let [series, season] = [1, 2].map(Uuid::from_u128);
+        let row = BaseItemEntity {
+            series_id: Some(series.to_string().to_uppercase()),
+            season_id: Some(season.to_string().to_uppercase()),
+            type_: BaseItemKind::Episode.stored_type_name().unwrap().to_owned(),
+            ..BaseItemEntity::default()
+        };
+        let tag = |tag: &str| Some(tag.to_owned());
+        let hashes = |tags: &[&str]| -> HashMap<String, String> {
+            let hash = |tag: &&str| ((*tag).to_owned(), format!("hash of {tag}"));
+            tags.iter().map(hash).collect()
+        };
+        let shown = BaseItemDto {
+            image_tags: Some(HashMap::from([
+                (ImageType::Primary, "own".to_owned()),
+                (ImageType::Logo, "logo".to_owned()),
+            ])),
+            backdrop_image_tags: Some(vec!["back1".to_owned(), "back2".to_owned()]),
+            parent_primary_image_item_id: Some(season),
+            parent_primary_image_tag: tag("season"),
+            series_primary_image_tag: tag("series"),
+            parent_thumb_item_id: Some(series),
+            parent_thumb_image_tag: tag("series-thumb"),
+            parent_backdrop_item_id: Some(season),
+            parent_backdrop_image_tags: Some(vec!["behind-season".to_owned()]),
+            image_blur_hashes: Some(HashMap::from([
+                (ImageType::Primary, hashes(&["own", "season", "series"])),
+                (ImageType::Thumb, hashes(&["series-thumb"])),
+            ])),
+            chapters: Some(vec![ChapterInfo {
+                image_tag: tag("chapter"),
+                ..ChapterInfo::default()
+            }]),
+            trickplay: Some([("1".to_owned(), HashMap::new())].into()),
+            ..BaseItemDto::default()
+        };
+        let hide = |hidden| {
+            let mut dto = shown.clone();
+            crate::page_rules::hide_details(&mut dto, &row, hidden);
+            dto
+        };
+        let all_but = HiddenDetails {
+            images: false,
+            title: true,
+            ..HiddenDetails::default()
+        };
+        let pictures = |dto: &BaseItemDto| {
+            let tags = dto.image_tags.clone().unwrap();
+            let chapter = dto.chapters.as_ref().unwrap()[0].image_tag.clone();
+            let mut tags: Vec<String> = tags.into_values().chain(chapter).collect();
+            tags.extend(dto.backdrop_image_tags.clone().unwrap());
+            tags.extend(dto.parent_backdrop_image_tags.clone().unwrap());
+            tags.extend(dto.parent_primary_image_tag.clone());
+            tags.sort();
+            tags
+        };
+        let titled = hide(all_but);
+        assert_eq!(pictures(&titled), pictures(&shown));
+        assert_eq!(titled.trickplay, shown.trickplay);
+
+        let hidden = hide(HiddenDetails {
+            images: true,
+            ..HiddenDetails::default()
+        });
+        let marked = pictures(&hidden);
+        assert_eq!(marked.len(), 7);
+        for (marked, shown) in marked.iter().zip(pictures(&shown)) {
+            assert!(
+                is_hidden_image(marked) && marked.starts_with(&shown),
+                "{marked}"
+            );
+        }
+        assert_eq!(
+            hidden.series_primary_image_tag,
+            shown.series_primary_image_tag
+        );
+        assert_eq!(hidden.parent_thumb_image_tag, shown.parent_thumb_image_tag);
+        // A preview is found by the tag of its picture.
+        let of = hidden.image_blur_hashes.as_ref().unwrap();
+        let primary = &hidden.image_tags.as_ref().unwrap()[&ImageType::Primary];
+        assert_eq!(of[&ImageType::Primary][primary], "hash of own");
+        assert_eq!(of[&ImageType::Primary].len(), 3);
+        assert_eq!(of[&ImageType::Primary]["series"], "hash of series");
+        assert_eq!(of[&ImageType::Thumb], hashes(&["series-thumb"]));
+        // The pictures of the seek bar are asked for without a tag.
+        assert!(hidden.trickplay.unwrap().is_empty());
+        assert_eq!(hidden.chapters.unwrap()[0].name, None);
     }
 
     /// An episode still being recorded is called by its series: its own title is

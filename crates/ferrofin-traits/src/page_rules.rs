@@ -48,6 +48,8 @@ pub struct HiddenDetails {
     pub cast: bool,
     /// The names of its chapters.
     pub chapters: bool,
+    /// Its pictures, those of its chapters too, which are blurred.
+    pub images: bool,
 }
 
 impl HiddenDetails {
@@ -67,8 +69,27 @@ impl std::ops::BitOr for HiddenDetails {
             description: self.description || other.description,
             cast: self.cast || other.cast,
             chapters: self.chapters || other.chapters,
+            images: self.images || other.images,
         }
     }
+}
+
+/// What the tag of a hidden picture ends with.
+const HIDDEN_IMAGE: &str = "-blurred";
+
+/// Marks `tag`, that of a picture in an answer, as one hidden from the user the
+/// answer is for. A client sends the tag back when it loads the picture, and is
+/// given a blurred one ([`is_hidden_image`]).
+pub fn hide_image(tag: &mut String) {
+    tag.push_str(HIDDEN_IMAGE);
+}
+
+/// Whether `tag`, which a picture was asked for with, was
+/// [marked](hide_image). Only how the tag ends counts: a picture is drawn
+/// blurred in one way, whatever else it says.
+#[must_use]
+pub fn is_hidden_image(tag: &str) -> bool {
+    tag.ends_with(HIDDEN_IMAGE)
 }
 
 /// What one user wants hidden, by the id of the movie, episode, season or
@@ -197,6 +218,11 @@ pub fn hide_in_chapters(chapters: &mut [ChapterInfo], hidden: HiddenDetails) {
             // The picture may be a file beside the video.
             chapter.image_path = None;
         }
+        if hidden.images
+            && let Some(tag) = &mut chapter.image_tag
+        {
+            hide_image(tag);
+        }
     }
 }
 
@@ -270,6 +296,7 @@ mod tests {
         description: false,
         cast: false,
         chapters: false,
+        images: false,
     };
     const TITLE: HiddenDetails = HiddenDetails {
         title: true,
@@ -414,6 +441,7 @@ mod tests {
         let chapter = ChapterInfo {
             name: Some("The Butler Did It".to_owned()),
             image_path: Some("/shows/Sour Secret-chapter.jpg".to_owned()),
+            image_tag: Some("c1".to_owned()),
             ..ChapterInfo::default()
         };
         let attachment = |name: &str| ferrofin_model::entities_media::MediaAttachment {
@@ -468,7 +496,24 @@ mod tests {
             ["Chapter 1", "Chapter 2"].map(|name| Some(name.to_owned()))
         );
         assert_eq!(file.chapters[0].image_path, chapter.image_path);
+        assert_eq!(file.chapters[0].image_tag, chapter.image_tag);
         assert_eq!(file.name, stored[0].name);
+
+        // Of a file only the pictures of its chapters are hidden: marked, and
+        // not taken away.
+        let images = HiddenDetails {
+            images: true,
+            ..NONE
+        };
+        let [file, _] = hide(images);
+        let tag = file.chapters[0].image_tag.as_deref().unwrap();
+        assert!(is_hidden_image(tag) && tag.starts_with("c1"), "{tag}");
+        assert!(!is_hidden_image("c1") && !is_hidden_image(""));
+        let shown = MediaSourceInfo {
+            chapters: stored[0].chapters.clone(),
+            ..file
+        };
+        assert_eq!(shown, stored[0]);
 
         let [file, remote] = hide(TITLE);
         assert_eq!(file.name.as_deref(), Some("Version 1 (1080p)"));

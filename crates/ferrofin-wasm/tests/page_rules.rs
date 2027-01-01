@@ -42,7 +42,7 @@ const DESCRIPTION: types::HiddenDetails = types::HiddenDetails::DESCRIPTION;
 
 /// What the rules in effect hide from `user`: each item's number, with a `t`
 /// when its title is hidden, a `d` for its description, an `a` for its cast and
-/// a `c` for its chapters.
+/// a `c` for its chapters and an `i` for its pictures.
 async fn hidden(store: &dyn PageRuleStore, user: uuid::Uuid) -> String {
     let rules = store.in_effect().await.expect("the rules");
     let of_user = rules.iter().filter_map(|rules| rules.hidden.get(&user));
@@ -54,12 +54,14 @@ async fn hidden(store: &dyn PageRuleStore, user: uuid::Uuid) -> String {
                 description,
                 cast,
                 chapters,
+                images,
             } = *hidden;
             let parts = [
                 (title, 't'),
                 (description, 'd'),
                 (cast, 'a'),
                 (chapters, 'c'),
+                (images, 'i'),
             ];
             let parts = parts.iter().filter(|(hidden, _)| *hidden);
             let parts: String = parts.map(|(_, letter)| letter).collect();
@@ -297,7 +299,7 @@ const GROUPS: [&str; 3] = ["library-background", "web-scripts", "page-rules"];
 async fn a_restart_brings_the_rules_back_and_a_failure_ends_only_the_links() {
     let (host, store) = restarted(&GROUPS, true).await;
     assert_eq!(hidden(store.as_ref(), ADA).await, "1t 2td");
-    assert_eq!(hidden(store.as_ref(), BEN).await, "3tdac");
+    assert_eq!(hidden(store.as_ref(), BEN).await, "3tdaci");
     assert_eq!(
         names(store.as_ref()).await,
         "Saved",
