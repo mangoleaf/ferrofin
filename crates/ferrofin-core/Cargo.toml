@@ -27,6 +27,7 @@ async-trait.workspace = true
 futures-util.workspace = true
 tokio = { workspace = true }
 notify.workspace = true
+walkdir.workspace = true
 sqlx.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

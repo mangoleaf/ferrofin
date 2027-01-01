@@ -123,6 +123,7 @@ futures-core = "0.3.34"
 tokio-tungstenite = "0.30.0"
 futures-util = "0.3.34"
 notify = "8.2"
+walkdir = "2.5"            # the version notify walks folders with
 
 # ── persistence: sqlx + SQLite, or PostgreSQL ──────────────────────
 # TLS (to PostgreSQL only) is aws-lc as everywhere else, with roots from the system store. `macros`
