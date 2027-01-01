@@ -68,6 +68,21 @@ jobs:
           elif [ "$latest" != "$pinned" ]; then
             echo "::warning::libjpeg-turbo $latest is out and the build pins $pinned: read its change log before tagging (RELEASE.md, step 1)"
           fi
+      # Nor the AppImage runtime (scripts/appimage.sh). Its `latest` release is `continuous`, rebuilt
+      # in place: the ones to pin are named by date.
+      - name: note an AppImage runtime newer than the pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pinned=$(sed -n 's/^RUNTIME_TAG=//p' scripts/appimage.sh)
+          latest=$(gh api 'repos/AppImage/type2-runtime/releases?per_page=100' \
+            --jq '[.[].tag_name | select(test("^[0-9]{8}$"))] | max // ""') || latest=
+          echo "AppImage runtime: pinned $pinned, latest dated release ${latest:-not found}"
+          if [ -z "$latest" ]; then
+            echo "::warning::could not read the AppImage runtime's releases: compare them with the pinned $pinned by hand (RELEASE.md, step 1)"
+          elif [ "$latest" != "$pinned" ]; then
+            echo "::warning::AppImage runtime $latest is out and scripts/appimage.sh pins $pinned: read its changes before tagging (RELEASE.md, step 1)"
+          fi
 
   # ── the manual gate: derive next version, tag, push (mirrors create-release) ──
   create-release:
@@ -521,19 +536,51 @@ jobs:
           esac
           rm -r "dist/$name"
           ls -l dist
-      # The same x86_64 binary as an AppImage too (scripts/appimage.sh: pinned runtime, the
-      # licenses inside). An extra format: when it fails, the tarball and the .deb still ship.
-      - name: AppImage
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -eu
-          sudo apt-get install -y --no-install-recommends squashfs-tools
-          scripts/appimage.sh target/x86_64-unknown-linux-gnu/release/ferrofin-server dist
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ferrofin-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  # ── the x86_64 tarball's binary as an AppImage too (scripts/appimage.sh) ──
+  # An extra format, in a job of its own: when it fails, the Release still goes out with everything
+  # else, and its notes start by saying there is no AppImage (github-release).
+  appimage:
+    if: github.event_name == 'push' && startsWith(github.ref_name, 'v')
+    needs: binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: ferrofin-x86_64-unknown-linux-gnu
+          path: tarball
+      - name: pack the tarball's binary
+        # The Release waits for this job, so a download that hangs must not hold it for GitHub's
+        # 6-hour default (the packing itself takes seconds). On the step, not the job: a step that
+        # times out fails the job, while GitHub cancels a job that does.
+        timeout-minutes: 15
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squashfs-tools
+          name="ferrofin-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu"
+          (cd tarball && sha256sum -c "$name.tar.gz.sha256" && tar xzf "$name.tar.gz")
+          mkdir target
+          cp "tarball/$name/THIRD-PARTY-NOTICES.txt" target/
+          scripts/appimage.sh "tarball/$name/ferrofin-server" dist
+          # What a user unpacks is the binary the tarball ships.
+          mkdir unpacked
+          (cd unpacked && "../dist/ferrofin-$GITHUB_REF_NAME-x86_64.AppImage" --appimage-extract > /dev/null)
+          cmp "tarball/$name/ferrofin-server" unpacked/squashfs-root/usr/bin/ferrofin-server
+          ls -l dist
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ferrofin-appimage
           path: dist/*
           if-no-files-found: error
 
@@ -543,8 +590,10 @@ jobs:
   # is published with a known vulnerability deny.toml has not accepted. A job of its own,
   # so the tool it installs never runs beside github-release's contents: write.
   audit-binaries:
-    if: github.event_name == 'push' && startsWith(github.ref_name, 'v')
-    needs: binaries
+    if: >-
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref_name, 'v') &&
+      needs.binaries.result == 'success'
+    needs: [binaries, appimage] # appimage may fail: the rest is audited and released without it
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -585,7 +634,7 @@ jobs:
       !contains(github.ref_name, '-rc.') &&
       needs.docker-image.result == 'success' && needs.binaries.result == 'success' &&
       needs.audit-binaries.result == 'success'
-    needs: [docker-image, binaries, audit-binaries]
+    needs: [docker-image, binaries, appimage, audit-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write # creates the Release
@@ -608,7 +657,15 @@ jobs:
       - name: create the GitHub Release as a draft
         env:
           GH_TOKEN: ${{ github.token }}
+          APPIMAGE: ${{ needs.appimage.result }}
         run: |
+          set -eu
+          if [ "$APPIMAGE" != success ]; then
+            echo "::warning::the appimage job did not succeed: this release has no AppImage"
+            printf '%s\n\n' "**This release has no AppImage:** packing it failed. The x86_64 tarball holds the same binary." \
+              | cat - release_notes.md > notes.tmp
+            mv notes.tmp release_notes.md
+          fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
             --title "Ferrofin $GITHUB_REF_NAME" --notes-file release_notes.md dist/*
 

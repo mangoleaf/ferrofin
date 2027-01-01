@@ -1624,7 +1624,8 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("fetch http://127.0.0.1:0"));
     }
 
-    /// The deadline these tests give the fetcher in place of the 100 s.
+    /// How long a source that never answers is given, in place of the 100 s.
+    /// Too short for an answer that has to arrive: a busy host can miss it.
     const SHORT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 
     /// Long enough for every fetch below to finish, short enough that a fetch
@@ -1746,10 +1747,15 @@ pub(crate) mod tests {
                 Some("#EXTINF:-1,A\n"),
                 Some("http://a\n"),
             ],
-            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(300),
         )
         .await;
-        let fetcher = short_timeout_fetcher();
+        // The headers have to beat this deadline on a busy host too, so it is
+        // not the short one; the body, 1.2 s of gaps, still outlasts it.
+        let fetcher = ReqwestFetcher {
+            timeout: std::time::Duration::from_secs(1),
+            ..ReqwestFetcher::new()
+        };
         let url = format!("{base}/list.m3u");
         let outcome = tokio::time::timeout(GUARD, async {
             let opened = fetcher.open(&url, None).await.expect("open");
@@ -1821,7 +1827,9 @@ pub(crate) mod tests {
     /// headers, and a refusal's body is read, within the timeout.
     #[tokio::test]
     async fn a_headers_only_request_reads_only_a_refusals_body() {
-        let fetcher = short_timeout_fetcher();
+        // The two answers that have to arrive have until `GUARD`, not the short
+        // deadline, which a busy host can miss.
+        let fetcher = ReqwestFetcher::new();
         let put = |base: &str| {
             super::SourceRequest::new(super::RequestMethod::Put, format!("{base}/lineups/X"))
                 .headers_only()
@@ -1856,7 +1864,10 @@ pub(crate) mod tests {
                 (refused.status, refused.body),
                 (400, br#"{"code":2100}"#.to_vec())
             );
-            assert_timed_out(fetcher.send(put(&stalled_refusal)).await, &stalled_refusal);
+            assert_timed_out(
+                short_timeout_fetcher().send(put(&stalled_refusal)).await,
+                &stalled_refusal,
+            );
         })
         .await;
         assert!(outcome.is_ok(), "a headers-only request never answered");

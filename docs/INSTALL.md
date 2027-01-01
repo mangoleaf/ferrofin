@@ -93,24 +93,42 @@ To check an installed binary, from the package or the tarball, for known vulnera
 
 ### Without installing: the AppImage
 
-For a quick try on an x86_64 desktop, the release also carries the same binary as an AppImage,
-one file with the license files inside. Like the tarball it brings neither ffmpeg nor the web
-client: ffmpeg is found on `PATH` (or `FERROFIN_FFMPEG_PATH`), the web client in
-`FERROFIN_WEB_DIR` (`/usr/share/jellyfin/web` after step 1). It runs as you, with its data in
-`~/.local/share/ferrofin`.
+For a quick try on an x86_64 desktop, releases from v1.7.0 also carry the same binary as an
+AppImage, one file with the license files inside. Like the tarball it brings neither ffmpeg nor
+the web client. Step 1 and `sudo apt-get install -y jellyfin-ffmpeg8 jellyfin-web` install both,
+where the two variables below point; without `FERROFIN_FFMPEG_PATH` it uses the ffmpeg on `PATH`. It
+runs as you, with its data in `~/.local/share/ferrofin`.
 
 ```sh
-V=v1.0.1
+V=$(curl -fsSL https://api.github.com/repos/mangoleaf/ferrofin/releases/latest \
+  | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
 curl -fsSLO "https://github.com/mangoleaf/ferrofin/releases/download/$V/ferrofin-$V-x86_64.AppImage"
 curl -fsSLO "https://github.com/mangoleaf/ferrofin/releases/download/$V/ferrofin-$V-x86_64.AppImage.sha256"
 sha256sum -c "ferrofin-$V-x86_64.AppImage.sha256"
 chmod +x "ferrofin-$V-x86_64.AppImage"
-FERROFIN_WEB_DIR=/usr/share/jellyfin/web "./ferrofin-$V-x86_64.AppImage"
+export FERROFIN_FFMPEG_PATH=/usr/lib/jellyfin-ffmpeg/ffmpeg FERROFIN_WEB_DIR=/usr/share/jellyfin/web
+"./ferrofin-$V-x86_64.AppImage" --bind 127.0.0.1
 ```
 
-It mounts itself with FUSE: the runtime brings its own library, so only `fusermount` (from
-`fuse3` or `fuse`) must be on `PATH`, not `libfuse2`. Without FUSE, as in most containers, set `APPIMAGE_EXTRACT_AND_RUN=1`. For a service, use
-the package or the tarball.
+Open <http://localhost:8096> on the same machine and set the administrator's password: until then
+the account has none, which is why the command listens on this machine only. Leave
+`--bind 127.0.0.1` out afterwards to reach the server from other devices.
+
+It mounts itself with FUSE: the runtime brings its own library, so only `fusermount3` or
+`fusermount` (from `fuse3` or `fuse`) must be on `PATH`, not `libfuse2`. Without FUSE, as in most
+containers, unpack it once and run the result, with the same two variables:
+
+```sh
+"./ferrofin-$V-x86_64.AppImage" --appimage-extract > /dev/null
+./squashfs-root/AppRun --bind 127.0.0.1
+```
+
+Avoid `APPIMAGE_EXTRACT_AND_RUN=1` for the server: the AppImage then starts it as a second process and
+does not pass signals on, so stopping the AppImage leaves the server running. For a service, use the
+package or the tarball.
+
+`ferrofin-<version>-appimage-sources.tar.gz`, beside it on the release, is the source of the runtime
+that mounts it and of the LGPL library in that runtime. You do not need it to run the server.
 
 ### RAR comics
 
