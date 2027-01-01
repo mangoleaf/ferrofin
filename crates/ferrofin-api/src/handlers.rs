@@ -5382,6 +5382,14 @@ pub const VERIFIED: &[Verified] = &[
                the seriesId return; a box set or playlist parent as DescendantOfId; \
                page_rows: GetPreferredVersion on the page's picks) → next_up_service.rs \
                (NextUpService, top_parent_ids → item_repository.rs view_top_parent_ids; \
+               projection_from_last_watched: without rewatching, on SQLite, a series is read \
+               from its last watched episode to the next unplayed one (PostgreSQL reads every \
+               episode, as with rewatching), where NextUpService.cs:93-117 \
+               and 204-247 read every played and every unplayed episode and pick the same \
+               two, the highest played position and the first unplayed one after it; a \
+               series with no last watched episode that has both numbers (:192-202) is read \
+               whole; the specials are read by id, and so are the version groups of the \
+               rows read, level by level; \
                linked_container_scope: SetTopParentIdsOrAncestors' LinkedChildren test, \
                DescendantQueryHelper's set, AddUserToQuery's scope_to_user_libraries; \
                merge_version_groups: GetMostRecentlyPlayedVersion's played version, a tie \
@@ -5395,7 +5403,7 @@ pub const VERIFIED: &[Verified] = &[
                next up and dates the series once both are watched; after a five-episode \
                season is marked as watched in one call, a rewatch continues after its \
                lowest id, S1E5 where that is episode 4 and S1E3 where it is episode 2)",
-        date: "2026-12-24",
+        date: "2026-12-29",
         divergences: &[
             "parentId naming a non-view item other than a box set or playlist: v12 routes it \
          to AncestorIds, which the keys statement ignores, so the answer is always empty; \
