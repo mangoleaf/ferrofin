@@ -41,7 +41,8 @@ pub struct NotifyFileSystemWatcher {
     inner: Arc<Mutex<RecommendedWatcher>>,
     /// Roots currently watched (without a trailing slash), for
     /// `unwatch_all` — and for the event callback, which drops a
-    /// metadata-only change of a root itself.
+    /// metadata-only change of a root itself. One whose watch failed is here
+    /// too: part of it may be watched.
     watched: Arc<Mutex<HashSet<String>>>,
     /// Every library location (without a trailing slash), from
     /// [`FileSystemWatcher::set_library_roots`]: the event callback drops a
@@ -195,20 +196,21 @@ impl FileSystemWatcher for NotifyFileSystemWatcher {
         // watch on a thread-pool task, `LibraryMonitor.StartWatchingPath`).
         //
         // The root joins the watched set in the same job, under the watcher's
-        // lock, once the watch exists: a job runs on even when this future is
+        // lock, once the walk is over: a job runs on even when this future is
         // dropped, and the set must still name every watch `unwatch_all` has
-        // to remove.
+        // to remove. So it joins when the walk failed too: that ends at the
+        // first folder that cannot be watched and keeps the ones before it.
         let inner = Arc::clone(&self.inner);
         let watched = Arc::clone(&self.watched);
         let root = path.to_owned();
         tokio::task::spawn_blocking(move || {
             let mut os_watcher = inner.lock().expect("watcher lock not poisoned");
-            os_watcher.watch(Path::new(&root), RecursiveMode::Recursive)?;
+            let walked = os_watcher.watch(Path::new(&root), RecursiveMode::Recursive);
             watched
                 .lock()
                 .expect("watched set not poisoned")
                 .insert(root_key(&root));
-            Ok::<_, notify::Error>(())
+            walked
         })
         .await
         .map_err(|e| ServiceError::backend(format!("watch task for {path} did not finish: {e}")))?
@@ -658,6 +660,33 @@ mod tests {
 
         walk.join().unwrap();
         assert!(watcher.watched.lock().unwrap().is_empty());
+    }
+
+    /// A walk ends at the first folder that cannot be watched, and what it had
+    /// watched until then is still removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unwatch_all_removes_a_root_that_was_watched_in_part() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let closed = dir.path().join("lost+found");
+        std::fs::create_dir(&closed).expect("folder");
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&closed, mode).expect("permissions");
+        };
+        let (watcher, mut rx) = NotifyFileSystemWatcher::new().expect("watcher");
+        allow(0o000);
+        // It succeeds for root, who may open every folder.
+        let _ = watcher.watch(&dir.path().to_string_lossy()).await;
+        allow(0o755);
+        watcher.unwatch_all().await.expect("unwatch_all");
+
+        std::fs::write(dir.path().join("after.mkv"), b"x").expect("write");
+        // Only this path: the change of permissions above may be reported.
+        let reported = recv_until(&mut rx, |path| path.ends_with("after.mkv"));
+        let got = tokio::time::timeout(Duration::from_millis(300), reported).await;
+        assert!(got.is_err(), "reported after unwatch_all: {got:?}");
     }
 
     #[tokio::test]
