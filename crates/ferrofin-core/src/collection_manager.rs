@@ -811,6 +811,40 @@ impl FerrofinCollectionManager {
         }
     }
 
+    /// Changes the members of a box set with `edit`, which says whether there
+    /// is anything to save: the save rewrites the box set's rows from 0
+    /// (gl-1637), re-rates it as `how` says and queues its refresh.
+    async fn edit_members(
+        &self,
+        collection_id: Uuid,
+        how: Rerate,
+        edit: impl FnOnce(&mut Vec<Entry>) -> bool + Send,
+    ) -> Result<(), ServiceError> {
+        let held = hold_metadata(self.providers.as_deref(), collection_id).await;
+        let parent = guid_to_db(collection_id);
+        // It reads before it writes, so it takes the lock first
+        // (CONTRIBUTING.md).
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        let mut entries = read_entries(&mut *tx, &parent).await?;
+        let changed = edit(&mut entries);
+        if changed {
+            write_entries_in(&mut tx, &parent, &entries).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        if !changed {
+            return Ok(());
+        }
+        self.update_rating_to_items(collection_id, how).await?;
+        self.save_membership(collection_id).await?;
+        drop(held);
+        queue_refresh(
+            self.providers.as_deref(),
+            collection_id,
+            force_save_refresh(),
+        )
+        .await
+    }
+
     /// `AddToCollectionAsync`'s check, made for every id before any is linked:
     /// an id naming no item (the empty one included, which upstream's
     /// `GetItemById` also refuses) is an `ArgumentException`, a 400, and no
@@ -954,43 +988,29 @@ impl CollectionManager for FerrofinCollectionManager {
     ) -> Result<(), ServiceError> {
         self.require_box_set(collection_id).await?;
         self.require_items(item_ids).await?;
-        // `AddToCollectionAsync` appends the items not yet listed and saves the
-        // whole list, which rewrites the box set's rows from 0 (gl-1637). It
-        // reads before it writes, so it takes the lock first (CONTRIBUTING.md).
-        let held = hold_metadata(self.providers.as_deref(), collection_id).await;
-        let parent = guid_to_db(collection_id);
-        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
-        let mut entries = read_entries(&mut *tx, &parent).await?;
-        let mut listed: std::collections::HashSet<Uuid> = entries
-            .iter()
-            .filter_map(|(child, _)| Uuid::parse_str(child).ok())
-            .collect();
-        let before = entries.len();
-        for item_id in item_ids {
-            if listed.insert(*item_id) {
-                entries.push((guid_to_db(*item_id), LINKED_CHILD_MANUAL));
-            }
-        }
-        let added = entries.len() > before;
-        if added {
-            write_entries_in(&mut tx, &parent, &entries).await?;
-        }
-        tx.commit().await.map_err(db_err)?;
-        // `AddToCollectionAsync` re-rates, saves and queues its refresh only
-        // when an item was new.
-        if added {
-            self.update_rating_to_items(collection_id, Rerate::Direct)
-                .await?;
-            self.save_membership(collection_id).await?;
-            drop(held);
-            queue_refresh(
-                self.providers.as_deref(),
-                collection_id,
-                force_save_refresh(),
-            )
-            .await?;
-        }
-        Ok(())
+        // `AddToCollectionAsync` appends the items not yet listed. It re-rates,
+        // saves and queues its refresh only when an item was new.
+        self.edit_members(collection_id, Rerate::Direct, |entries| {
+            let before = entries.len();
+            append_new(entries, item_ids);
+            entries.len() > before
+        })
+        .await
+    }
+
+    async fn set_collection_items(
+        &self,
+        collection_id: Uuid,
+        item_ids: &[Uuid],
+    ) -> Result<(), ServiceError> {
+        self.require_box_set(collection_id).await?;
+        self.require_items(item_ids).await?;
+        self.edit_members(collection_id, Rerate::Refresh, |entries| {
+            let before = std::mem::take(entries);
+            append_new(entries, item_ids);
+            *entries != before
+        })
+        .await
     }
 
     async fn remove_from_collection(
@@ -1004,26 +1024,13 @@ impl CollectionManager for FerrofinCollectionManager {
         if item_ids.contains(&Uuid::nil()) {
             return Err(ServiceError::invalid_input("Guid can't be empty"));
         }
-        // `collection.LinkedChildren = ….Except(list)` and the save, which
-        // rewrites the box set's rows from 0 whatever it removed (gl-1637).
-        let held = hold_metadata(self.providers.as_deref(), collection_id).await;
-        let parent = guid_to_db(collection_id);
-        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
-        let mut entries = read_entries(&mut *tx, &parent).await?;
-        entries.retain(|(child, _)| !Uuid::parse_str(child).is_ok_and(|c| item_ids.contains(&c)));
-        write_entries_in(&mut tx, &parent, &entries).await?;
-        tx.commit().await.map_err(db_err)?;
-        self.update_rating_to_items(collection_id, Rerate::Refresh)
-            .await?;
-        // `RemoveFromCollectionAsync` saves and queues its refresh whatever it
-        // removed.
-        self.save_membership(collection_id).await?;
-        drop(held);
-        queue_refresh(
-            self.providers.as_deref(),
-            collection_id,
-            force_save_refresh(),
-        )
+        // `collection.LinkedChildren = ….Except(list)`, then the save and the
+        // refresh, whatever `RemoveFromCollectionAsync` removed.
+        self.edit_members(collection_id, Rerate::Refresh, |entries| {
+            entries
+                .retain(|(child, _)| !Uuid::parse_str(child).is_ok_and(|c| item_ids.contains(&c)));
+            true
+        })
         .await
     }
 
@@ -2456,6 +2463,19 @@ mod saved_containers;
 /// One playlist or box-set entry: `(ChildId, ChildType)` as stored.
 type Entry = (String, i32);
 
+/// Adds the items of `item_ids` that `entries` does not list yet, each once.
+fn append_new(entries: &mut Vec<Entry>, item_ids: &[Uuid]) {
+    let mut listed: std::collections::HashSet<Uuid> = entries
+        .iter()
+        .filter_map(|(child, _)| Uuid::parse_str(child).ok())
+        .collect();
+    for item_id in item_ids {
+        if listed.insert(*item_id) {
+            entries.push((guid_to_db(*item_id), LINKED_CHILD_MANUAL));
+        }
+    }
+}
+
 /// A playlist's or box set's entries in stored order. A playlist's entries
 /// are positions, not a set: the same item may appear more than once (12.0's
 /// `(ParentId, SortOrder)` key); a box set lists each item once.
@@ -3540,6 +3560,29 @@ mod tests {
         mgr.remove_from_collection(set, &[d])
             .await
             .expect("remove the last");
+        assert_eq!(sort_orders(&db, set).await, Vec::new());
+
+        // A given list replaces the members, each once and in its order, or
+        // changes nothing when one of them does not exist.
+        for (items, members) in [
+            (vec![b, a, b], vec![(b, 0), (a, 1)]),
+            (vec![a, d, b], vec![(a, 0), (d, 1), (b, 2)]),
+        ] {
+            mgr.set_collection_items(set, &items).await.expect("set");
+            assert_eq!(sort_orders(&db, set).await, members);
+        }
+        for missing in [Uuid::nil(), Uuid::new_v4()] {
+            assert!(matches!(
+                mgr.set_collection_items(set, &[b, missing]).await,
+                Err(ferrofin_traits::error::ServiceError::InvalidInput(_))
+            ));
+        }
+        assert_eq!(
+            sort_orders(&db, set).await,
+            vec![(a, 0), (d, 1), (b, 2)],
+            "refused"
+        );
+        mgr.set_collection_items(set, &[]).await.expect("empty");
         assert_eq!(sort_orders(&db, set).await, Vec::new());
     }
 
@@ -6228,6 +6271,7 @@ mod tests {
         for result in [
             mgr.add_to_collection(movie, &[version]).await,
             mgr.remove_from_collection(movie, &[version]).await,
+            mgr.set_collection_items(movie, &[]).await,
         ] {
             assert!(
                 matches!(
@@ -6727,6 +6771,13 @@ mod tests {
             "a remove queues its refresh whatever it removed"
         );
         assert_eq!(queued.take_saved(), vec![(full, edit)], "and saves");
+        for changes in [1, 0] {
+            mgr.set_collection_items(full, &[movie_b, movie_a])
+                .await
+                .expect("set");
+            assert_eq!(queued.take(), vec![(full, Default, true); changes]);
+            assert_eq!(queued.take_saved(), vec![(full, edit); changes]);
+        }
     }
 
     /// `BoxSetMetadataService.MergeData` for a box set outside the data

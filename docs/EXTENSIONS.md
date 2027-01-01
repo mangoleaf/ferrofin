@@ -396,8 +396,8 @@ still succeeds, as on Jellyfin: the file is marked in `{config_dir}/plugins/stat
 each start deletes it before loading the directory and does not load it while it cannot.
 
 An uninstall takes effect at once, also while the plugin runs. A guest call in progress goes on,
-but the plugin's own storage takes nothing more from it (`set-state`, `create-collection` and
-`set-item-links` return an error), and the "Plugin media analysis" task offers the plugin no more than the page
+but the plugin's own storage takes nothing more from it (`set-state`, `set-item-links` and whatever
+makes or changes [its own lists and tags](#own-lists) return an error), and the "Plugin media analysis" task offers the plugin no more than the page
 of items it is on. The plugin installed again starts clean after the restart. A second server on
 the same data directory (the old one during a rolling update) does not know of the uninstall:
 what its copy of the plugin stores until it stops can stay behind.
@@ -511,7 +511,7 @@ address allowed for calling its own server:
   the page's script loads the items with that user's own session;
 - what only an administrator may do, such as choosing a collection's artwork, runs from its
   settings page, which has the administrator's session;
-- a task keeps collections up to date with `create-collection` and `update-collection`.
+- a task keeps [collections and playlists of its own](#own-lists) up to date.
 
 <a id="around-an-item"></a>
 **What surrounds an item** — read-only, and held to
@@ -594,12 +594,12 @@ artwork wherever the library's settings enable it.
 
 | Group | What it opens |
 |---|---|
-| `library-background` | Reading the whole library, and any user's view of it, while no user is asking: `query-items`, `next-up`, `item-details`, `media-info`, `item-segments`, `item-lyrics`, `item-containers`, `container-items`, `similar-items` and `libraries` in a task, an event, a scan or a metadata lookup. Analyzing items (`scan-targets`). Being asked for the metadata of every item without being a named provider (`provider-info`). The `LibraryChanged` event: the ids of the items added, updated and removed. |
+| `library-background` | Reading the whole library, and any user's view of it, while no user is asking: `query-items`, `next-up`, `item-details`, `media-info`, `item-segments`, `item-lyrics`, `item-containers`, `container-items`, `similar-items` and `libraries` in a task, an event, a scan or a metadata lookup. There also [`refresh-item` and `log-activity`](#refresh-and-activity). Analyzing items (`scan-targets`). Being asked for the metadata of every item without being a named provider (`provider-info`). The `LibraryChanged` event: the ids of the items added, updated and removed. |
 | `users` | The names and ids of the server's users (`users`). The `AuthenticationSucceeded` event: who signed in, on which device, from where. The `AuthenticationFailed` event: the name a refused sign-in tried. The `UserUpdated` event: the id of a user whose name or permissions were changed. The events `UserCreated`, `UserPasswordChanged`, `UserLockedOut` and `UserDeleted`: that user's id and name. The `UserDataSaved` event: what any user marks as watched, a favorite or liked, and starts or finishes watching. |
 | `now-playing` | What is playing and who plays it (`now-playing`). The events `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`, `SessionStarted` and `SessionEnded`. |
 | `watch-state-write` | `set-user-data`: marking an item watched, liked, a favorite, or partly watched. |
 | `messages` | `send-message`: [messages on people's devices](#messages). |
-| `own-lists` | `create-collection` and `update-collection`: collections the plugin made. |
+| `own-lists` | [The plugin's own collections, playlists and tags](#own-lists): `create-collection`, `update-collection`, `update-own-collection`, `create-playlist`, `update-playlist`, `delete-own-list` and `set-own-tags`. |
 | `page-rules` | `set-item-links`: [links on item pages](#item-links). |
 | `web-scripts` | `web-transforms`: changing the web client for every user. |
 | `media-content` | What is in the media files: `extract-audio`, `extract-frames` and `extract-subtitle-track`; an item's pictures (`item-image`); and adding to an item with `write-lyrics`, `write-subtitles` and `write-media-segments`. |
@@ -991,6 +991,52 @@ devices took it.
 - During a signed-in user's web request it reaches only that user.
 - It needs the group `messages`.
 
+<a id="own-lists"></a>
+**The plugin's own lists and tags** — a plugin can keep collections for everyone, playlists for one
+user, and tags on items. Ferrofin records what each plugin made, where the plugin cannot write, and
+refuses it everything else:
+
+| Function | What it does | In a web request |
+|---|---|---|
+| `create-collection`, `update-collection` | Makes a collection, adds and removes items (at most 1,000 a call) | For a user who may manage collections |
+| `update-own-collection` | Sets its name, sort name, description (10,000 characters) and poster (JPEG, PNG or WebP, 5 MiB), or gives it all its items (5,000) in the order clients show | For an administrator |
+| `create-playlist`, `update-playlist` | Makes a playlist that belongs to a named user, renames it, or gives it all its items (5,000) in order | For that user |
+| `delete-own-list` | Deletes one of its lists, never what is in it | For a user who may manage collections; a playlist, for its user |
+| `set-own-tags` | Gives up to 1,000 items a call the tags it wants on them (20 each, of 100 characters), and takes its former ones off | For an administrator |
+
+- All but the first two need a plugin built against 0.6.0, and all need the group `own-lists`.
+- A playlist holds only what its user may open; anything else is an error. So is a series, album or other
+  folder: the plugin names the episodes or tracks. Its user can rename it, share it or delete it like any
+  other.
+- A poster is decoded before it is saved, under the server's own limits on images. A broken or oversized one
+  is an error.
+- **Deleted stays deleted.** Once somebody deletes a list, every call on it is an error that starts with
+  `gone`, also when a new list has the same name. Ferrofin never makes it again; a plugin should take it
+  as a no. A list whose "date added" somebody changed also counts as gone, and so does a playlist its
+  user may not open any more. After `delete-own-list` a list is off the record: what somebody makes under
+  its name then is theirs, and refused as such.
+- What an administrator locked stays: a collection keeps a locked name or description, a locked collection
+  its texts and poster, and an item whose tags are locked gets none. A plugin's playlist has no such lock.
+- A collection a plugin made before Ferrofin recorded when is known by its id alone until the plugin next
+  uses it. If somebody deleted it before that and made one of the same name, the plugin takes it for its own.
+- A tag somebody else added is never taken away, even one the plugin wants too. Tags also carry parental
+  controls, so a tag that is allowed or blocked for any user is refused, and once it is, the plugin
+  cannot take it off either. By trying tags, a plugin can find out which ones those are.
+- An uninstalled plugin's lists and tags stay. They are the server's now: delete them as you would your
+  own.
+
+<a id="refresh-and-activity"></a>
+**A refresh and a line in the activity log (`refresh-item`, `log-activity`)** — for plugins built against
+0.6.0, in a task, an event or an administrator's web request:
+
+- `refresh-item` queues what "Scan for new and updated files" does for one item: it looks for what is new
+  and replaces nothing. A series, season, album, artist or photo album (a folder of a photo library) goes
+  with what is in it; a library or a plain folder is an error.
+- `log-activity` adds a line to the activity log on the dashboard. Ferrofin puts the plugin's name in front.
+  Both texts are one line of plain text, cut at 100 and 500 characters.
+- Each is limited to 60 an hour, also across a crash of the plugin, and needs `library-background` outside
+  an administrator's request.
+
 **Scoped writes (the 0.5 write family)** — all collaborator-armed, denied during load,
 and size-capped:
 
@@ -1012,10 +1058,7 @@ and size-capped:
   file name: the format is allowlisted to real lyric/subtitle extensions and the
   language reduced to a plain tag, so a plugin can never choose a path or drop a
   scanner-authoritative file (`.nfo`, `.strm`) next to your media.
-- **`create-collection` / `update-collection`** — plugin-owned collections only
-  (≤ 1000 item ids per call). The host records ownership in a `host:`-reserved state
-  key the guest cannot read or write; updating a collection the plugin did not create
-  is refused before any manager call.
+- **`create-collection` / `update-collection`** — see [the plugin's own lists](#own-lists).
 - **`extract-subtitle-track`** — one embedded subtitle stream as SRT bytes
   (≤ `FERROFIN_WASM_SUBTITLE_EXTRACT_MB`, default 10 MiB), same host-owned,
   item-addressed pipeline and shared decode budget as the other extraction functions.
@@ -1093,8 +1136,10 @@ within that it reads the library without a group: for an administrator, all of i
   names no provider is asked for the metadata of every item, which needs `library-background`);
   the ids of an item whose [Identify](#identify) result from the plugin you pick;
   lyrics and subtitles, which the server saves as files, beside the media
-  if the library says so, and its own media segments (`media-content`); its own collections
-  (`own-lists`). Without a group: the subtitles and lyrics you or the download tasks take from a
+  if the library says so, and its own media segments (`media-content`); its own collections and playlists,
+  and tags it adds to any item (`own-lists`; a user's playlist can appear without them asking for it).
+  A refresh of an item, and lines in the activity log that start with its name (`library-background`).
+  Without a group: the subtitles and lyrics you or the download tasks take from a
   plugin that is a [source](#media-sources) of them.
 - **Links on item pages** (`page-rules`), seen by every user and named as the plugin likes: one may
   look like a site you know and lead to another. Whoever follows one tells that site their address, the

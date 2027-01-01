@@ -1,24 +1,19 @@
-//! `send-message`: a short text on people's devices, which names the plugin.
+//! What a plugin tells people, which names it: `send-message`, a short text on
+//! their devices, and `log-activity`, a line in the server's activity log.
 
-use std::collections::VecDeque;
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ferrofin_model::dto::SessionInfoDto;
 use ferrofin_model::session::{GeneralCommandType, MessageCommand};
+use ferrofin_traits::activity::ActivityLogCreate;
 use uuid::Uuid;
 
 use crate::capabilities::{Collaborators, block_on_until, user_row};
 use crate::item_links::turns_text;
+use crate::rates::Rates;
 
-/// The most messages a plugin sends in a [`WINDOW`]. Documented in the WIT
-/// contract, as are the limits below.
-pub const MESSAGES_MAX: usize = 30;
-
-/// What [`MESSAGES_MAX`] counts in.
-const WINDOW: Duration = Duration::from_secs(60);
-
-/// The most characters of a title.
+/// The most characters of a title. Documented in the WIT contract, as are the
+/// limits below.
 const TITLE_MAX: usize = 100;
 
 /// The most characters of a text.
@@ -26,24 +21,6 @@ const TEXT_MAX: usize = 500;
 
 /// How long a message is shown, in seconds.
 const SECONDS: std::ops::RangeInclusive<u32> = 3..=30;
-
-/// When a plugin sent its messages of the last [`WINDOW`]. One for all the
-/// instances a plugin goes through, so that a trap does not start it anew.
-#[derive(Default)]
-pub struct Sent(Mutex<VecDeque<Instant>>);
-
-impl Sent {
-    /// Counts a message sent at `now`, unless it is one too many.
-    fn count(&self, now: Instant) -> Result<(), String> {
-        let mut sent = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        sent.retain(|at| now.saturating_duration_since(*at) < WINDOW);
-        if sent.len() >= MESSAGES_MAX {
-            return Err(format!("at most {MESSAGES_MAX} messages a minute"));
-        }
-        sent.push_back(now);
-        Ok(())
-    }
-}
 
 /// The first `max` characters of `text` on one line, without those that turn
 /// the direction of what is around them.
@@ -59,19 +36,26 @@ fn line(text: &str, max: usize) -> String {
     text.map(flat).take(max).collect::<String>()
 }
 
+/// The name of the plugin called `plugin` as people are shown it: one that can
+/// be read.
+fn shown(plugin: &str) -> Result<String, String> {
+    let plugin = line(plugin, TITLE_MAX);
+    // Hangul's four fillers are letters too, and are shown as blanks.
+    let seen = |c: char| c.is_alphanumeric() && !"\u{115f}\u{1160}\u{3164}\u{ffa0}".contains(c);
+    if !plugin.chars().any(seen) {
+        return Err("a plugin whose name has no letter or digit tells people nothing".to_owned());
+    }
+    Ok(plugin)
+}
+
 /// The message as clients get it. The name is in both parts, as the web client
-/// shows only the text, and has to be one that can be read.
+/// shows only the text.
 fn named(plugin: &str, title: &str, text: &str, seconds: u32) -> Result<MessageCommand, String> {
     let (title, text) = (line(title, TITLE_MAX), line(text, TEXT_MAX));
     if text.trim().is_empty() {
         return Err("a message needs a text".to_owned());
     }
-    let plugin = line(plugin, TITLE_MAX);
-    // Hangul's four fillers are letters too, and are shown as blanks.
-    let seen = |c: char| c.is_alphanumeric() && !"\u{115f}\u{1160}\u{3164}\u{ffa0}".contains(c);
-    if !plugin.chars().any(seen) {
-        return Err("a plugin whose name has no letter or digit sends no messages".to_owned());
-    }
+    let plugin = shown(plugin)?;
     let header = if title.trim().is_empty() {
         plugin.clone()
     } else {
@@ -103,13 +87,13 @@ fn takes(session: &SessionInfoDto, to: Option<Uuid>) -> bool {
 /// the user `to`, or to all that play something. Answers how many took it.
 ///
 /// # Errors
-/// An empty text, a name that shows nothing, no such user, more than [`MESSAGES_MAX`] messages in a
-/// minute, a manager failure, or [`OUT_OF_TIME`](crate::capabilities::OUT_OF_TIME), as the
+/// An empty text, a name that shows nothing, no such user, one message too many
+/// for the minute, a manager failure, or [`OUT_OF_TIME`](crate::capabilities::OUT_OF_TIME), as the
 /// guest-visible string.
 pub(crate) fn send(
     cx: &Collaborators,
     deadline: Instant,
-    sent: &Sent,
+    rates: &Rates,
     plugin: &str,
     to: Option<Uuid>,
     (title, text, seconds): (&str, &str, u32),
@@ -118,7 +102,7 @@ pub(crate) fn send(
     if let Some(user) = to {
         user_row(cx, deadline, user)?;
     }
-    sent.count(Instant::now())?;
+    rates.message()?;
     let devices = block_on_until(cx, deadline, async {
         let sessions = cx
             .sessions
@@ -137,6 +121,34 @@ pub(crate) fn send(
     .map_err(|e| format!("session read failed: {e}"))?;
     tracing::debug!(plugin, user_id = ?to, devices, "wasm plugin sent a message");
     Ok(devices)
+}
+
+/// Executes `log-activity` for the plugin called `plugin`.
+///
+/// # Errors
+/// An empty name, a plugin name that shows nothing, one entry too many for the
+/// hour, a manager failure, or [`OUT_OF_TIME`](crate::capabilities::OUT_OF_TIME), as the
+/// guest-visible string.
+pub(crate) fn log_activity(
+    cx: &Collaborators,
+    deadline: Instant,
+    rates: &Rates,
+    plugin: &str,
+    (name, text): (&str, &str),
+) -> Result<(), String> {
+    let (name, text) = (line(name, TITLE_MAX), line(text, TEXT_MAX));
+    if name.trim().is_empty() {
+        return Err("an activity entry needs a name".to_owned());
+    }
+    let entry = ActivityLogCreate {
+        name: format!("{}: {name}", shown(plugin)?),
+        type_: "Plugin".to_owned(),
+        short_overview: Some(text).filter(|text| !text.trim().is_empty()),
+        ..ActivityLogCreate::default()
+    };
+    rates.activity()?;
+    block_on_until(cx, deadline, cx.activity.create_entry(entry))?
+        .map_err(|e| format!("activity write failed: {e}"))
 }
 
 #[cfg(test)]
@@ -171,20 +183,6 @@ mod tests {
         // Names that would not show who sends it.
         for unseen in ["\u{202e}", "\u{200b}\u{3164}", " : "] {
             named(unseen, "Title", "text", 5).unwrap_err();
-        }
-    }
-
-    #[test]
-    fn a_plugin_sends_so_many_messages_a_minute() {
-        let (sent, start) = (Sent::default(), Instant::now());
-        for _ in 0..MESSAGES_MAX {
-            sent.count(start).unwrap();
-        }
-        let refusal = sent.count(start + WINDOW / 2).unwrap_err();
-        assert_eq!(refusal, "at most 30 messages a minute");
-        // A refused one does not count.
-        for _ in 0..MESSAGES_MAX {
-            sent.count(start + WINDOW).unwrap();
         }
     }
 }

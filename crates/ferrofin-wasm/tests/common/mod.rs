@@ -150,6 +150,9 @@ pub struct OneMovieLibrary {
 /// other one may open every item.
 pub const STALLED_USER: Uuid = Uuid::from_u128(0x5_7a11);
 
+/// The collection a [`StubCollections`] makes, which a [`OneMovieLibrary`] has.
+pub const STUB_COLLECTION: Uuid = Uuid::from_u128(0x1212_1212_3434_5656_7878_9090_9090_9090);
+
 /// The ids of the items a [`OneMovieLibrary`] was asked to refresh, in the
 /// test process that asked.
 pub static QUEUED_REFRESHES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -158,6 +161,10 @@ pub static QUEUED_REFRESHES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 #[allow(clippy::unimplemented)]
 impl LibraryManager for OneMovieLibrary {
     async fn get_item_by_id(&self, _id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError> {
+        // The box set a `StubCollections` makes.
+        if _id == STUB_COLLECTION {
+            return Ok(Some(item_row(_id, "Set", BaseItemKind::BoxSet)));
+        }
         // The canned movie, for the id it advertises; None otherwise (the
         // analysis capabilities resolve items through this).
         if _id.to_string() != "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01" {
@@ -1080,6 +1087,118 @@ impl ferrofin_traits::subtitles::SubtitleManager for StubSubtitles {
     }
 }
 
+/// Keeps the entries written to the activity log.
+#[derive(Default)]
+pub struct RecordingActivity(pub Mutex<Vec<ferrofin_traits::activity::ActivityLogCreate>>);
+
+#[async_trait::async_trait]
+impl ferrofin_traits::activity::ActivityManager for RecordingActivity {
+    async fn get_paged_result(
+        &self,
+        _query: &ferrofin_traits::activity::ActivityLogQuery,
+    ) -> Result<
+        ferrofin_model::querying::QueryResult<ferrofin_model::activity::ActivityLogEntry>,
+        ServiceError,
+    > {
+        unimplemented!("stub")
+    }
+    async fn create_entry(
+        &self,
+        entry: ferrofin_traits::activity::ActivityLogCreate,
+    ) -> Result<(), ServiceError> {
+        self.0.lock().unwrap().push(entry);
+        Ok(())
+    }
+    async fn clean(&self, _before: chrono::DateTime<chrono::Utc>) -> Result<u64, ServiceError> {
+        unimplemented!("stub")
+    }
+}
+
+/// Panic-on-call stub.
+pub struct StubPlaylists;
+
+#[async_trait::async_trait]
+#[allow(clippy::unimplemented)]
+impl ferrofin_traits::collections::PlaylistManager for StubPlaylists {
+    async fn get_playlist_access(
+        &self,
+        _playlist_id: Uuid,
+        _user_id: Uuid,
+    ) -> Result<ferrofin_traits::collections::PlaylistAccess, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn create_playlist(
+        &self,
+        _request: &ferrofin_model::playlists::PlaylistCreationRequest,
+    ) -> Result<ferrofin_model::playlists::PlaylistCreationResult, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn update_playlist(
+        &self,
+        _request: &ferrofin_model::playlists::PlaylistUpdateRequest,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn get_playlist_items(
+        &self,
+        _playlist_id: Uuid,
+        _user_id: Uuid,
+    ) -> Result<ferrofin_traits::persistence::PlaylistMembers, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn get_playlist_item_ids(&self, _playlist_id: Uuid) -> Result<Vec<Uuid>, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn add_user_to_shares(
+        &self,
+        _request: &ferrofin_model::playlists::PlaylistUserUpdateRequest,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn remove_user_from_shares(
+        &self,
+        _playlist_id: Uuid,
+        _user_id: Uuid,
+        _share: &ferrofin_model::entities_media::PlaylistUserPermissions,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn get_playlist_shares(
+        &self,
+        _playlist_id: Uuid,
+    ) -> Result<Vec<ferrofin_model::entities_media::PlaylistUserPermissions>, ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn add_item_to_playlist(
+        &self,
+        _playlist_id: Uuid,
+        _item_ids: &[Uuid],
+        _position: Option<i32>,
+        _user_id: Uuid,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn remove_item_from_playlist(
+        &self,
+        _playlist_id: &str,
+        _entry_ids: &[String],
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn move_item(
+        &self,
+        _playlist_id: &str,
+        _entry_id: &str,
+        _new_index: i32,
+        _calling_user_id: Uuid,
+    ) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+    async fn remove_playlists(&self, _user_id: Uuid) -> Result<(), ServiceError> {
+        unimplemented!("stub")
+    }
+}
+
 /// Recording/panic stub for the G2 write capabilities.
 #[derive(Default)]
 pub struct StubCollections {
@@ -1100,7 +1219,7 @@ impl ferrofin_traits::collections::CollectionManager for StubCollections {
             options.item_id_list.len().to_string(),
         ));
         Ok(BaseItemEntity {
-            id: "12121212-3434-5656-7878-909090909090".to_owned(),
+            id: STUB_COLLECTION.to_string(),
             ..BaseItemEntity::default()
         })
     }
@@ -1789,7 +1908,7 @@ pub fn host_state(collaborators: Arc<std::sync::OnceLock<Collaborators>>) -> Hos
         private_http_allowed: true, // tests hit a loopback listener
         caller: ferrofin_wasm::access::Caller::Background,
         groups: ferrofin_wasm::access::Group::ALL.into(),
-        sent: std::sync::Arc::default(),
+        rates: std::sync::Arc::default(),
         // Time left for the capability calls these tests make.
         call_deadline: std::time::Instant::now() + std::time::Duration::from_secs(600),
         wasi: HostState::empty_wasi(),
@@ -2085,6 +2204,9 @@ pub fn armed(handle: tokio::runtime::Handle) -> Collaborators {
         lyrics: std::sync::Arc::new(StubLyrics::default()),
         subtitles: std::sync::Arc::new(StubSubtitles::default()),
         collections: std::sync::Arc::new(StubCollections::default()),
+        playlists: Arc::new(StubPlaylists),
+        providers: Arc::new(ferrofin_providers::LocalProviderManager::new(Vec::new())),
+        activity: Arc::new(RecordingActivity::default()),
         linked_children: Arc::new(StubRelations::default()),
         similar_items: Arc::new(StubRelations::default()),
         sessions: Arc::new(StubSessions::default()),

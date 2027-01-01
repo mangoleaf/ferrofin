@@ -104,8 +104,8 @@ pub struct HostState {
     /// The access the plugin declared, or that was worked out for one built
     /// before plugins declared it. Empty during load.
     pub groups: crate::access::Groups,
-    /// The messages the plugin sent lately, in this instance and before.
-    pub sent: std::sync::Arc<crate::messages::Sent>,
+    /// What the plugin did lately that is limited, in this instance and before.
+    pub rates: std::sync::Arc<crate::rates::Rates>,
     /// The empty WASI context (see the struct docs).
     pub wasi: wasmtime_wasi::WasiCtx,
     /// The resource table WASI's generated bindings require.
@@ -138,6 +138,18 @@ impl HostState {
     #[must_use]
     pub fn empty_wasi() -> wasmtime_wasi::WasiCtx {
         wasmtime_wasi::WasiCtxBuilder::new().build()
+    }
+}
+
+impl HostState {
+    /// The plugin's own lists and tags, as a call with `access` may change them.
+    fn own<'a>(&'a self, access: crate::access::Access<'a>) -> crate::own_lists::Own<'a> {
+        crate::own_lists::Own {
+            access,
+            plugin_id: &self.plugin_id,
+            state_path: self.state_path.as_deref(),
+            state_cap: self.state_total_cap,
+        }
     }
 }
 
@@ -401,7 +413,7 @@ impl host::Host for HostState {
         crate::messages::send(
             access.cx,
             self.call_deadline,
-            &self.sent,
+            &self.rates,
             &self.plugin_name,
             to,
             (&title, &text, seconds),
@@ -450,14 +462,7 @@ impl host::Host for HostState {
         let access = self.access("create-collection")?;
         access.check_permission("manage collections", |p| p.enable_collection_management)?;
         access.check_items(&item_ids)?;
-        crate::capabilities::create_collection(
-            access.cx,
-            &self.plugin_id,
-            self.state_path.as_deref(),
-            self.state_total_cap,
-            &name,
-            &item_ids,
-        )
+        self.own(access).create_collection(&name, &item_ids)
     }
 
     fn update_collection(
@@ -467,16 +472,70 @@ impl host::Host for HostState {
         remove: Vec<String>,
     ) -> Result<(), String> {
         let access = self.access("update-collection")?;
-        access.check_permission("manage collections", |p| p.enable_collection_management)?;
-        access.check_items(std::slice::from_ref(&collection_id))?;
         access.check_items(&add)?;
         access.check_items(&remove)?;
-        crate::capabilities::update_collection(
+        self.own(access)
+            .update_collection(&collection_id, &add, &remove)
+    }
+
+    fn update_own_collection(
+        &mut self,
+        collection_id: String,
+        changes: types::CollectionChanges,
+    ) -> Result<(), String> {
+        let access = self.access("update-own-collection")?;
+        self.own(access)
+            .update_own_collection(&collection_id, &changes)
+    }
+
+    fn create_playlist(
+        &mut self,
+        owner_id: String,
+        name: String,
+        item_ids: Vec<String>,
+        public: bool,
+    ) -> Result<String, String> {
+        let access = self.access("create-playlist")?;
+        self.own(access)
+            .create_playlist(&owner_id, &name, &item_ids, public)
+    }
+
+    fn update_playlist(
+        &mut self,
+        playlist_id: String,
+        name: Option<String>,
+        item_ids: Option<Vec<String>>,
+    ) -> Result<(), String> {
+        let access = self.access("update-playlist")?;
+        self.own(access)
+            .update_playlist(&playlist_id, name.as_deref(), item_ids.as_deref())
+    }
+
+    fn delete_own_list(&mut self, list_id: String) -> Result<(), String> {
+        let access = self.access("delete-own-list")?;
+        self.own(access).delete_own_list(&list_id)
+    }
+
+    fn set_own_tags(&mut self, items: Vec<types::ItemTags>) -> Result<u32, String> {
+        let access = self.access("set-own-tags")?;
+        self.own(access).set_own_tags(&items)
+    }
+
+    fn refresh_item(&mut self, item_id: String) -> Result<(), String> {
+        let access = self.access("refresh-item")?;
+        access.check_administrator("refresh items")?;
+        crate::capabilities::refresh_item(access.cx, self.call_deadline, &self.rates, &item_id)
+    }
+
+    fn log_activity(&mut self, name: String, text: String) -> Result<(), String> {
+        let access = self.access("log-activity")?;
+        access.check_administrator("write to the activity log")?;
+        crate::messages::log_activity(
             access.cx,
-            self.state_path.as_deref(),
-            &collection_id,
-            &add,
-            &remove,
+            self.call_deadline,
+            &self.rates,
+            &self.plugin_name,
+            (&name, &text),
         )
     }
 

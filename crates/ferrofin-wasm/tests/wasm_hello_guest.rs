@@ -25,6 +25,8 @@ use ferrofin_wasm::capabilities::Collaborators;
 use ferrofin_wasm::{WasmPluginHost, WasmSettings};
 
 mod common;
+#[path = "common/lists.rs"]
+mod lists;
 use common::{EnabledStub, OneMovieLibrary, RecordingSegments, one_shot_http};
 
 /// Resident set size of this process in KiB, from `/proc/self/status`.
@@ -40,6 +42,11 @@ fn rss_kib() -> u64 {
 /// The reference plugin, built and loaded with the default settings, or `None`
 /// (with an explanation) when this run is not to build it.
 async fn loaded_guest() -> Option<WasmPluginHost> {
+    loaded_guest_in(tempfile::tempdir().unwrap().path()).await
+}
+
+/// [`loaded_guest`] from the plugin directory `dir`, where it keeps its state.
+async fn loaded_guest_in(dir: &std::path::Path) -> Option<WasmPluginHost> {
     if std::env::var("FERROFIN_WASM_GUEST_TESTS").as_deref() != Ok("1") {
         eprintln!("SKIP: set FERROFIN_WASM_GUEST_TESTS=1 to build+run the real guest");
         return None;
@@ -50,11 +57,10 @@ async fn loaded_guest() -> Option<WasmPluginHost> {
         .with_env_filter("ferrofin_wasm=debug")
         .with_test_writer()
         .try_init();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(&artifact, dir.path().join("hello.wasm")).unwrap();
-    let host = tokio::task::spawn_blocking(move || {
-        WasmPluginHost::load(dir.path(), &WasmSettings::default())
-    });
+    std::fs::copy(&artifact, dir.join("hello.wasm")).unwrap();
+    let dir = dir.to_owned();
+    let host =
+        tokio::task::spawn_blocking(move || WasmPluginHost::load(&dir, &WasmSettings::default()));
     Some(host.await.unwrap().unwrap())
 }
 
@@ -215,7 +221,11 @@ async fn real_guest_loads_runs_and_reports_rss() {
         plugin.descriptor.id.to_string(),
         "3f9a2f60-88f1-4f52-b3f4-6f3a1c2d9e01"
     );
-    assert_eq!(plugin.tasks.len(), 3, "greet, analyze and count advertised");
+    assert_eq!(
+        plugin.tasks.len(),
+        4,
+        "greet, analyze, count and picks advertised"
+    );
 
     // Deliver a couple of events, then run the real task through the real
     // ScheduledTask adapter (enabled-gate + config fetch + actor round-trip).
@@ -307,7 +317,7 @@ async fn real_guest_loads_runs_and_reports_rss() {
         format!(r#"{{"Greeting":"hi","ReportUrl":"{report_url}"}}"#).into_bytes(),
     ));
     let tasks = host.scheduled_tasks(&manager_with_report);
-    assert_eq!(tasks.len(), 3, "greet, analyze and count");
+    assert_eq!(tasks.len(), 4, "greet, analyze, count and picks");
     tasks[1]
         .execute(&progress)
         .await
@@ -321,7 +331,7 @@ async fn real_guest_loads_runs_and_reports_rss() {
     let counted = ferrofin_wasm::capabilities::get_state(Some(&state_file), "item-count");
     assert_eq!(counted.as_deref(), Some(b"4".as_slice()));
     let schedules = tasks.iter().map(|task| task.default_triggers().len());
-    assert_eq!(schedules.collect::<Vec<_>>(), [1, 0, 1]);
+    assert_eq!(schedules.collect::<Vec<_>>(), [1, 0, 1, 0]);
 
     // query-items → the canned movie; write-media-segments → provider-scoped
     // replace with one Intro segment, under the loaded producer's Jellyfin
@@ -1161,6 +1171,105 @@ async fn a_real_guest_records_what_was_watched_and_says_so() {
         told += 1;
     }
     assert_eq!(told, 29);
+}
+
+/// The reference plugin keeps a playlist for whoever asks, and in a task a
+/// collection with a tag on what is in it, until somebody deletes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_guest_keeps_lists_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(host) = loaded_guest_in(dir.path()).await else {
+        return;
+    };
+    let server = lists::Server::start().await;
+    let activity = Arc::new(common::RecordingActivity::default());
+    host.set_runtime_collaborators(Collaborators {
+        activity: activity.clone(),
+        ..server.collaborators()
+    });
+    let (a, b, c) = (server.a, server.b, server.c);
+
+    let viewer = Some(server.viewer);
+    let keep = async |ids: &[uuid::Uuid]| {
+        let ids: Vec<_> = ids.iter().map(uuid::Uuid::to_string).collect();
+        let query = format!("ids={}", ids.join(","));
+        let (status, answer) = ask("POST", &host, "/playlist", &query, viewer).await;
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        (status, answer["playlist"].as_str().map(str::to_owned))
+    };
+    // Not with what they may not open.
+    assert_eq!(keep(&[a, c]).await, (403, None));
+    let list = keep(&[b, a]).await.1.unwrap();
+    assert_eq!(server.members(&list).await, [b, a]);
+    assert_eq!(keep(&[a, b, a]).await, (200, Some(list.clone())));
+    assert_eq!(server.members(&list).await, [a, b, a]);
+    server.delete(&list).await;
+    let again = keep(&[b]).await.1.unwrap();
+    assert_eq!(server.members(&again).await, [b]);
+    for status in [204, 403] {
+        let answer = ask("DELETE", &host, "/playlist", "", viewer).await;
+        assert_eq!(answer.0, status);
+        assert!(server.row(&again).await.is_none());
+    }
+
+    let manager: Arc<dyn PluginManager> = Arc::new(EnabledStub(b"{}".to_vec()));
+    let picks = &host.scheduled_tasks(&manager)[3];
+    let run = async || {
+        let progress = ferrofin_core::TaskProgress::default();
+        picks.execute(&progress).await.expect("the picks task");
+    };
+    run().await;
+    let lines = std::mem::take(&mut *activity.0.lock().unwrap());
+    let [made] = &lines[..] else {
+        panic!("one line: {lines:?}")
+    };
+    assert_eq!(made.name, "Hello Ferrofin: Made a collection");
+    let state = format!("{}.state.json", host.plugins()[0].descriptor.id);
+    let state = dir.path().join(state);
+    let collection = ferrofin_wasm::capabilities::get_state(Some(&state), "picks").unwrap();
+    let collection = String::from_utf8(collection).unwrap();
+    let held = server.members(&collection).await;
+    assert_eq!(held.len(), 3);
+    let row = server.row(&collection).await.unwrap();
+    assert_eq!(row.overview.as_deref(), Some("The newest movies."));
+    assert_eq!(row.forced_sort_name.as_deref(), Some("0 Hello picks"));
+    let folder = std::fs::read_dir(row.path.unwrap()).unwrap();
+    assert_eq!(folder.count(), 1, "the poster");
+    for movie in [a, b, c] {
+        assert_eq!(server.tags(movie).await.as_deref(), Some("Hello pick"));
+    }
+    run().await;
+    assert_eq!(server.members(&collection).await, held);
+    // Without a movie the plugin deletes it itself, and makes it again later.
+    let film = r#"UPDATE "BaseItems" SET "Type" = 'MediaBrowser.Controller.Entities.Movies.Movie' WHERE "Id" = ?1"#;
+    let other = r#"UPDATE "BaseItems" SET "Type" = 'MediaBrowser.Controller.Entities.Video' WHERE "Id" = ?1"#;
+    for (kind, there) in [(other, false), (film, true)] {
+        for movie in [a, b, c] {
+            server.set(kind, &movie.to_string()).await;
+        }
+        run().await;
+        assert_eq!(server.row(&collection).await.is_some(), there);
+    }
+    assert_eq!(activity.0.lock().unwrap().drain(..).len(), 1);
+
+    // Deleted by a user, it stays so, and the tag goes.
+    server.delete(&collection).await;
+    for _ in 0..2 {
+        run().await;
+        assert!(server.row(&collection).await.is_none());
+        for movie in [a, b, c] {
+            assert_eq!(server.tags(movie).await.unwrap_or_default(), "");
+        }
+    }
+    // Nor does it come back with the first movie after there was none.
+    for kind in [other, film] {
+        for movie in [a, b, c] {
+            server.set(kind, &movie.to_string()).await;
+        }
+        run().await;
+        assert!(server.row(&collection).await.is_none());
+    }
+    assert!(activity.0.lock().unwrap().is_empty());
 }
 
 /// A page of the reference plugin lists a series' episodes by season and

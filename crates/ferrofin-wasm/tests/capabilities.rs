@@ -1387,9 +1387,15 @@ async fn a_users_request_opens_only_what_the_user_may() {
                 ] {
                     let want = match item {
                         "Visible" => Ok(()),
+                        // The plugin's own, which is there: only not for them.
+                        "Secret" => Err(format!("no such library item {id}")),
+                        _ if name.ends_with("of a collection") => Err("gone".to_owned()),
                         _ => Err(format!("no such library item {id}")),
                     };
-                    let got = call(host, ids, user, id.clone());
+                    let got = call(host, ids, user, id.clone()).map_err(|refusal| {
+                        let gone = refusal.starts_with("gone: ").then(|| "gone".to_owned());
+                        gone.unwrap_or(refusal)
+                    });
                     if got != want {
                         answers.push(format!("{name} on {item}: {got:?}"));
                     }
@@ -2740,23 +2746,94 @@ async fn analysis_capabilities_cap_resolve_and_extract() {
     assert!(start.abs() < f64::EPSILON && (dur - 10.0).abs() < 0.001);
 }
 
+/// A refresh and a line in the activity log are for background work and for
+/// administrators, and only so many an hour.
 #[tokio::test(flavor = "multi_thread")]
-async fn write_family_caps_ownership_and_plumbing() {
-    use ferrofin_wasm::capabilities::{
-        create_collection, set_user_data, update_collection, write_lyrics, write_subtitles,
-    };
+async fn a_plugin_asks_for_refreshes_and_writes_to_the_activity_log() {
+    let activity = Arc::new(common::RecordingActivity::default());
+    let mut cx = common::armed(tokio::runtime::Handle::current());
+    cx.activity = activity.clone();
+    let cx = Arc::new(std::sync::OnceLock::from(cx));
+    tokio::task::spawn_blocking(move || {
+        let movie = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01";
+        let mut host = common::host_state(cx);
+        let line = |host: &mut HostState, name: &str, text: &str| {
+            host.log_activity(name.to_owned(), text.to_owned())
+        };
+        for (caller, refused) in [
+            (Caller::User(Uuid::from_u128(1)), "the user may not"),
+            (Caller::Nobody, "needs a signed-in user"),
+        ] {
+            host.caller = caller;
+            for refusal in [
+                host.refresh_item(movie.to_owned()).unwrap_err(),
+                line(&mut host, "Synced", "").unwrap_err(),
+            ] {
+                assert!(refusal.contains(refused), "{refusal}");
+            }
+        }
+        // Without the group only an administrator's request does either.
+        host.groups.remove(&Group::LibraryBackground);
+        host.caller = Caller::Background;
+        host.refresh_item(movie.to_owned()).unwrap_err();
+        line(&mut host, "Synced", "").unwrap_err();
+        host.caller = Caller::Administrator(None);
+
+        for missing in ["junk", "00000000-0000-0000-0000-00000000dead"] {
+            host.refresh_item(missing.to_owned()).unwrap_err();
+        }
+        line(&mut host, " \n", "text").unwrap_err();
+        host.plugin_name = "\u{3164}".to_owned();
+        line(&mut host, "Synced", "text").unwrap_err();
+        host.plugin_name = "Sync".to_owned();
+        // What was refused does not count.
+        for _ in 0..60 {
+            host.refresh_item(movie.to_owned()).unwrap();
+            line(&mut host, "Synced\n12 films", " All\tof them ").unwrap();
+        }
+        let refusal = host.refresh_item(movie.to_owned()).unwrap_err();
+        assert_eq!(refusal, "at most 60 refreshes an hour");
+        let refusal = line(&mut host, "Synced", "").unwrap_err();
+        assert_eq!(refusal, "at most 60 activity entries an hour");
+    })
+    .await
+    .unwrap();
+    let asked = common::QUEUED_REFRESHES.lock().unwrap();
+    assert!(asked.contains(&"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEFF01".to_owned()));
+    let entries = activity.0.lock().unwrap();
+    assert_eq!(entries.len(), 60);
+    assert_eq!(entries[0].name, "Sync: Synced 12 films");
+    assert_eq!(entries[0].short_overview.as_deref(), Some("All of them"));
+    assert_eq!(entries[0].type_, "Plugin");
+    assert_eq!((entries[0].user_id, entries[0].item_id), (None, None));
+}
+
+/// A refresh reaches what is in an item, so one of a library would scan it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_cannot_refresh_a_library() {
+    let server = TwoLibraries::new().await;
+    server
+        .acting_for(Caller::Background, |host, ids, _| {
+            for folder in ["root", "Media Folders", "Shown"] {
+                let refusal = host.refresh_item(ids[folder].clone()).unwrap_err();
+                assert!(refusal.contains("is a library or folder"), "{refusal}");
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_writes_of_watch_state_lyrics_and_subtitles_reach_their_managers() {
+    use ferrofin_wasm::capabilities::{set_user_data, write_lyrics, write_subtitles};
     const ITEM: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01";
-    const PLUGIN: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff99";
     const WRITE_CAP: usize = 2 * 1024 * 1024;
     const USER: &str = "00000000-0000-0000-0000-000000000001";
 
     let lyrics = std::sync::Arc::new(common::StubLyrics::default());
     let subtitles = std::sync::Arc::new(common::StubSubtitles::default());
-    let collections = std::sync::Arc::new(common::StubCollections::default());
     let cx = Collaborators {
         lyrics: lyrics.clone(),
         subtitles: subtitles.clone(),
-        collections: collections.clone(),
         media_streams: std::sync::Arc::new(common::StubStreams),
         extractor: std::sync::Arc::new(common::StubExtractor::default()),
         analysis: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
@@ -2772,8 +2849,6 @@ async fn write_family_caps_ownership_and_plumbing() {
         plugins: std::sync::Arc::new(common::EnabledStub(b"{}".to_vec())),
         ..common::armed(tokio::runtime::Handle::current())
     };
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("p.state.json");
 
     tokio::task::spawn_blocking(move || {
         // set-user-data: bad ids error. (StubUserData::save_user_data records
@@ -2812,46 +2887,6 @@ async fn write_family_caps_ownership_and_plumbing() {
                 .iter()
                 .any(|id| id == "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEFF01")
         );
-
-        // Collections: an over-long name is refused before any manager call.
-        let err = create_collection(
-            &cx,
-            PLUGIN,
-            Some(&state),
-            8 * 1024 * 1024,
-            &"x".repeat(257),
-            &[ITEM.into()],
-        )
-        .unwrap_err();
-        assert!(err.contains("name exceeds"), "{err}");
-
-        // create records ownership; updating an unowned id is
-        // refused BEFORE any manager call; owned updates go through.
-        let cid = create_collection(
-            &cx,
-            PLUGIN,
-            Some(&state),
-            8 * 1024 * 1024,
-            "Best",
-            &[ITEM.into()],
-        )
-        .expect("create");
-        let err = update_collection(
-            &cx,
-            Some(&state),
-            &uuid::Uuid::from_u128(0xdead).to_string(),
-            &[ITEM.into()],
-            &[],
-        )
-        .unwrap_err();
-        assert!(err.contains("not owned"), "{err}");
-        update_collection(&cx, Some(&state), &cid, &[ITEM.into()], &[]).expect("owned update");
-        let w = collections.writes.lock().unwrap().clone();
-        assert_eq!(w.len(), 2, "create + add only: {w:?}");
-        assert_eq!(w[1].0, "add");
-        // The ownership ledger sits under a host-reserved key — invisible
-        // to guests (bindings-layer guard, proven elsewhere).
-        assert!(ferrofin_wasm::capabilities::get_state(Some(&state), "host:collections").is_some());
     })
     .await
     .unwrap();
