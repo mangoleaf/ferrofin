@@ -93,11 +93,11 @@ To check an installed binary, from the package or the tarball, for known vulnera
 
 ### Without installing: the AppImage
 
-For a quick try on an x86_64 desktop, releases from v1.7.0 also carry the same binary as an
-AppImage, one file with the license files inside. Like the tarball it brings neither ffmpeg nor
-the web client. Step 1 and `sudo apt-get install -y jellyfin-ffmpeg8 jellyfin-web` install both,
-where the two variables below point; without `FERROFIN_FFMPEG_PATH` it uses the ffmpeg on `PATH`. It
-runs as you, with its data in `~/.local/share/ferrofin`.
+For a quick try on an x86_64 desktop, releases from v1.7.0 also carry an AppImage: one file with the
+same binary, the web client the Docker image serves and the license files. It brings no ffmpeg. Step 1
+and `sudo apt-get install -y jellyfin-ffmpeg8` install one where the variable below points; without
+`FERROFIN_FFMPEG_PATH` it uses the ffmpeg on `PATH`. It runs as you, with its data in
+`~/.local/share/ferrofin`.
 
 ```sh
 V=$(curl -fsSL https://api.github.com/repos/mangoleaf/ferrofin/releases/latest \
@@ -106,7 +106,7 @@ curl -fsSLO "https://github.com/mangoleaf/ferrofin/releases/download/$V/ferrofin
 curl -fsSLO "https://github.com/mangoleaf/ferrofin/releases/download/$V/ferrofin-$V-x86_64.AppImage.sha256"
 sha256sum -c "ferrofin-$V-x86_64.AppImage.sha256"
 chmod +x "ferrofin-$V-x86_64.AppImage"
-export FERROFIN_FFMPEG_PATH=/usr/lib/jellyfin-ffmpeg/ffmpeg FERROFIN_WEB_DIR=/usr/share/jellyfin/web
+export FERROFIN_FFMPEG_PATH=/usr/lib/jellyfin-ffmpeg/ffmpeg
 "./ferrofin-$V-x86_64.AppImage" --bind 127.0.0.1
 ```
 
@@ -114,9 +114,13 @@ Open <http://localhost:8096> on the same machine and set the administrator's pas
 the account has none, which is why the command listens on this machine only. Leave
 `--bind 127.0.0.1` out afterwards to reach the server from other devices.
 
+To serve another web client, set `FERROFIN_WEB_DIR` to its directory. `web_dir` in `config.toml` has no
+effect here: the AppImage sets that variable when you do not, and it wins over the file.
+
 It mounts itself with FUSE: the runtime brings its own library, so only `fusermount3` or
 `fusermount` (from `fuse3` or `fuse`) must be on `PATH`, not `libfuse2`. Without FUSE, as in most
-containers, unpack it once and run the result, with the same two variables:
+containers, unpack it once and run the result, with `FERROFIN_FFMPEG_PATH` still set. A minimal
+container also needs the `ca-certificates` package, without which the server does not start.
 
 ```sh
 "./ferrofin-$V-x86_64.AppImage" --appimage-extract > /dev/null

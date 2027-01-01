@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Packs a built x86_64 ferrofin-server into an AppImage: one file that runs on most Linux desktops
-# without installing anything, beside the release tarball. It carries what the tarball carries,
+# without being installed, beside the release tarball. It carries what the tarball carries,
 # the binary and its license files (LICENSE, copyright, THIRD-PARTY-NOTICES.txt), plus the
-# .desktop entry and icon an AppImage needs and the notices of the AppImage runtime
-# (contrib/appimage/RUNTIME-NOTICES.txt). Like the tarball, it brings neither ffmpeg nor the
-# jellyfin-web client: docs/INSTALL.md says where the server finds them.
+# jellyfin-web client, the .desktop entry and icon an AppImage needs and the notices of the AppImage
+# runtime (contrib/appimage/RUNTIME-NOTICES.txt). Like the tarball, it brings no ffmpeg:
+# docs/INSTALL.md says where the server finds one.
 #
-#   scripts/appimage.sh <ferrofin-server> <output directory>
+#   scripts/appimage.sh <ferrofin-server> <web client directory> <output directory>
+#
+# The web client is the one our Docker image serves, with its license and the address of its source:
+# /usr/share/ferrofin/web in the image (release.yml takes it from there), or <dir>/dist after
+#   docker build --target web-build --output type=local,dest=<dir> .
 #
 # Writes two files into the output directory, each with a .sha256, the version being what the
 # binary's --version names (the release tag, in release.yml):
@@ -43,9 +47,10 @@ die() {
   exit 1
 }
 
-[ $# -eq 2 ] || die "usage: scripts/appimage.sh <ferrofin-server> <output directory>"
+[ $# -eq 3 ] || die "usage: scripts/appimage.sh <ferrofin-server> <web client directory> <output directory>"
 bin=$1
-dist=$2
+web=$2
+dist=$3
 root="$(cd "$(dirname "$0")/.." && pwd)"
 notices=$root/target/THIRD-PARTY-NOTICES.txt
 runtime_notices=$root/contrib/appimage/RUNTIME-NOTICES.txt
@@ -54,6 +59,9 @@ runtime_notices=$root/contrib/appimage/RUNTIME-NOTICES.txt
 # ELF, 64-bit, and e_machine (bytes 18-19, little-endian) 0x3e: x86-64. The runtime is x86_64 only.
 [[ "$(od -An -tx1 -N20 "$bin" | tr -d ' \n')" == 7f454c4602??????????????????????????3e00 ]] \
   || die "$bin is not an x86_64 Linux binary"
+for file in index.html LICENSE SOURCE.txt; do
+  [ -s "$web/$file" ] || die "$web/$file is missing: not a web client built by our Dockerfile"
+done
 [ -s "$notices" ] || die "$notices is missing: run scripts/third-party-notices.sh first"
 command -v mksquashfs >/dev/null || die "mksquashfs is missing: install squashfs-tools"
 
@@ -97,9 +105,19 @@ name=ferrofin-$version-x86_64.AppImage
 sources=ferrofin-$version-appimage-sources
 
 app=$work/Ferrofin.AppDir
-mkdir -p "$app/usr/bin" "$app/usr/share/applications" "$app/usr/share/doc/ferrofin"
+mkdir -p "$app/usr/bin" "$app/usr/share/applications" "$app/usr/share/doc/ferrofin" \
+  "$app/usr/share/ferrofin/web"
 install -m 755 "$bin" "$app/usr/bin/ferrofin-server"
-ln -s usr/bin/ferrofin-server "$app/AppRun"
+cp -R "$web/." "$app/usr/share/ferrofin/web/"
+# What an AppImage starts. It sets no other FERROFIN_* variable: each one overrides config.toml and
+# the dashboard. exec keeps the process the user started, so signals reach the server.
+cat >"$app/AppRun" <<'EOF'
+#!/bin/sh
+here=$(dirname "$(readlink -f "$0")")
+export FERROFIN_WEB_DIR="${FERROFIN_WEB_DIR:-$here/usr/share/ferrofin/web}"
+exec "$here/usr/bin/ferrofin-server" "$@"
+EOF
+chmod 755 "$app/AppRun"
 cat >"$app/ferrofin.desktop" <<EOF
 [Desktop Entry]
 Type=Application
