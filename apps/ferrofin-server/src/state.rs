@@ -2965,8 +2965,8 @@ pub async fn build_app_state(
     background.push(task_manager.start_scheduler());
 
     // ---- dto (consumes many of the above) ---------------------------------
-    // What plugins put on item pages: the plugin host fills it, the DTO service
-    // reads it.
+    // What plugins put on item pages and hide there: the plugin host fills it,
+    // the DTO service reads it, and so does saving an item.
     let page_rules: Arc<dyn ferrofin_traits::page_rules::PageRuleStore> = Arc::new(
         ferrofin_core::page_rules::FerrofinPageRuleStore::new(Arc::clone(&plugins)),
     );
@@ -3354,7 +3354,7 @@ pub async fn build_app_state(
         similar_items: Arc::clone(&similar_items),
         sessions: Arc::clone(&sessions),
         images: Arc::clone(&image_processor),
-        page_rules,
+        page_rules: Arc::clone(&page_rules),
         extractor: Arc::new(ferrofin_mediaencoding::FfmpegMediaExtractor::new(
             ffmpeg.ffmpeg.to_string_lossy().into_owned(),
         )),
@@ -3793,6 +3793,7 @@ pub async fn build_app_state(
         .with_sync_play(sync_play)
         .with_live_tv(live_tv)
         .with_file_transformations(Arc::clone(&file_transformations))
+        .with_page_rules(page_rules)
         .with_merge_versions(merge_versions)
         .with_ldap(ldap)
         .with_javascript_injector(javascript_injector)

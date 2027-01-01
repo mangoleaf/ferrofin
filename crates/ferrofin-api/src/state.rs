@@ -285,6 +285,10 @@ pub struct Inner {
     /// registration is accepted and dropped (nothing serves transformable
     /// files without the composition root's web mount anyway).
     pub file_transformations: Option<Arc<dyn ferrofin_traits::plugins::FileTransformationService>>,
+    /// What plugins hide on item pages, so that saving an item does not store
+    /// what was shown instead. `None` until the composition root wires it via
+    /// [`AppState::with_page_rules`]: nothing is hidden then.
+    pub page_rules: Option<Arc<dyn ferrofin_traits::page_rules::PageRuleStore>>,
     /// Dispatches `/Plugins/{id}/web/…` requests into the owning runtime
     /// plugin. `None` (no WASM host wired) ⇒ those routes 404.
     pub plugin_routes: Option<Arc<dyn ferrofin_traits::plugins::PluginRequestHandler>>,
@@ -488,6 +492,7 @@ impl AppState {
             session_bus: None,
             live_tv: None,
             file_transformations: None,
+            page_rules: None,
             plugin_routes: None,
             playback_metrics: None,
             merge_versions: None,
@@ -1018,6 +1023,22 @@ impl AppState {
         let inner = Arc::get_mut(&mut self.inner)
             .expect("with_file_transformations must be called before the state is shared");
         inner.file_transformations = Some(service);
+        self
+    }
+
+    /// Injects what plugins put on item pages and hide there.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the inner state is already shared (cloned).
+    #[must_use]
+    pub fn with_page_rules(
+        mut self,
+        page_rules: Arc<dyn ferrofin_traits::page_rules::PageRuleStore>,
+    ) -> Self {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("with_page_rules must be called before the state is shared");
+        inner.page_rules = Some(page_rules);
         self
     }
 
