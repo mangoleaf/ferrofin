@@ -49,6 +49,23 @@ pub(crate) async fn reachable(
         .map_err(db_err)
 }
 
+/// [`reachable`]'s rows with only the columns the visibility and rating checks read
+/// ([`HierarchyRow`]), every other one at its default: what a check reads above the rows
+/// it was handed (gl-2362). They are for those checks alone: never a row to save, to return
+/// as an item or to read another column of.
+pub(crate) async fn hierarchy(
+    db: &Database,
+    ids: &[Uuid],
+) -> Result<Vec<BaseItemEntity>, ServiceError> {
+    let ids: Vec<String> = ids.iter().map(|id| guid_to_db(*id)).collect();
+    let rows: Vec<HierarchyRow> = sql::query_as(HIERARCHY_SQL)
+        .bind(serde_json::to_string(&ids).map_err(ServiceError::backend_source)?)
+        .fetch_all(db.pool())
+        .await
+        .map_err(db_err)?;
+    Ok(rows.into_iter().map(BaseItemEntity::from).collect())
+}
+
 /// [`reachable`]'s statement: the walk is one recursive CTE over the primary key.
 pub(crate) const REACHABLE_SQL: &str = r#"
     WITH RECURSIVE reach("Id") AS (
@@ -60,6 +77,70 @@ pub(crate) const REACHABLE_SQL: &str = r#"
         WHERE ref.value IS NOT NULL
     )
     SELECT * FROM "BaseItems" WHERE "Id" IN (SELECT "Id" FROM reach)"#;
+
+/// [`hierarchy`]'s statement: [`REACHABLE_SQL`]'s walk and rows, [`HierarchyRow`]'s columns.
+pub(crate) const HIERARCHY_SQL: &str = r#"
+    WITH RECURSIVE reach("Id") AS (
+        SELECT value FROM json_each(?1)
+        UNION
+        SELECT ref.value FROM reach
+        JOIN "BaseItems" b ON b."Id" = reach."Id"
+        CROSS JOIN json_each(json_array(b."ParentId", b."OwnerId", b."ChannelId", b."SeasonId", b."SeriesId")) ref
+        WHERE ref.value IS NOT NULL
+    )
+    SELECT "Id", "Type", "IsFolder", "ParentId", "OwnerId", "ChannelId", "SeasonId", "SeriesId",
+        "Path", "Data", "Tags", "CustomRating", "OfficialRating", "PreferredMetadataCountryCode"
+    FROM "BaseItems" WHERE "Id" IN (SELECT "Id" FROM reach)"#;
+
+/// A row of [`HIERARCHY_SQL`]: every column `item_visibility`'s checks read of a row, decoded
+/// as [`BaseItemEntity`] decodes it. A check that comes to read another column of a row above
+/// its items adds it here and to the statement, as the test
+/// `the_checks_read_no_column_the_narrow_read_leaves_out` asks.
+#[derive(sqlx::FromRow)]
+#[sqlx(rename_all = "PascalCase")]
+struct HierarchyRow {
+    id: String,
+    #[sqlx(rename = "Type")]
+    type_: String,
+    is_folder: bool,
+    parent_id: Option<String>,
+    owner_id: Option<String>,
+    #[sqlx(try_from = "ferrofin_db::entities::unset::NonNilGuid")]
+    channel_id: Option<String>,
+    #[sqlx(try_from = "ferrofin_db::entities::unset::NonNilGuid")]
+    season_id: Option<String>,
+    #[sqlx(try_from = "ferrofin_db::entities::unset::NonNilGuid")]
+    series_id: Option<String>,
+    path: Option<String>,
+    data: Option<String>,
+    #[sqlx(try_from = "ferrofin_db::entities::unset::NonEmptyText")]
+    tags: Option<String>,
+    custom_rating: Option<String>,
+    official_rating: Option<String>,
+    preferred_metadata_country_code: Option<String>,
+}
+
+impl From<HierarchyRow> for BaseItemEntity {
+    fn from(row: HierarchyRow) -> Self {
+        Self {
+            id: row.id,
+            type_: row.type_,
+            is_folder: row.is_folder,
+            parent_id: row.parent_id,
+            owner_id: row.owner_id,
+            channel_id: row.channel_id,
+            season_id: row.season_id,
+            series_id: row.series_id,
+            path: row.path,
+            data: row.data,
+            tags: row.tags,
+            custom_rating: row.custom_rating,
+            official_rating: row.official_rating,
+            preferred_metadata_country_code: row.preferred_metadata_country_code,
+            ..Self::default()
+        }
+    }
+}
 
 /// The library set's rows, in one read: the `CollectionFolder` rows, then the
 /// `UserView` and playlists-folder rows an unscoped query's scope lists beside
@@ -187,7 +268,7 @@ pub(crate) async fn playlist_access(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{seed_child_item, seed_item, test_db};
+    use crate::test_support::{seed_child_item, seed_item, seed_named_item, test_db};
 
     /// The playlists a listing can reach come from a `(Type, TopParentId)` seek, or a
     /// `Type` seek without a scope: this read runs on mixed listings, and its cost must
@@ -293,6 +374,192 @@ mod tests {
 
         let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, [third, first, second].map(guid_to_db));
+    }
+
+    /// The narrow read returns `reachable`'s rows with the checks' columns, each decoded as
+    /// `BaseItemEntity` decodes it (a zero-GUID `ChannelId` and an empty `Tags` as none), and
+    /// every other column at its default, by the same walk and plan (gl-2362).
+    #[tokio::test]
+    async fn hierarchy_returns_reachables_rows_with_the_checks_columns_alone() {
+        let db = test_db().await;
+        let [root, library, folder, movie, other] =
+            [0x201, 0x202, 0x203, 0x204, 0x205].map(Uuid::from_u128);
+        seed_named_item(&db, root, BaseItemKind::AggregateFolder, "Root").await;
+        seed_child_item(
+            &db,
+            library,
+            BaseItemKind::CollectionFolder,
+            "Library",
+            root,
+        )
+        .await;
+        seed_child_item(&db, folder, BaseItemKind::Folder, "Folder", library).await;
+        seed_child_item(&db, movie, BaseItemKind::Movie, "Movie", folder).await;
+        seed_child_item(&db, other, BaseItemKind::Movie, "Other", folder).await;
+        // Every column the read carries, set on the folder; the "none" spellings on the library.
+        sql::query(
+            r#"UPDATE "BaseItems" SET "IsFolder" = ?2, "OwnerId" = ?3, "ChannelId" = ?4,
+               "SeasonId" = ?5, "SeriesId" = ?6, "Path" = '/media/folder', "Data" = '{"A":1}',
+               "Tags" = 'one|two', "CustomRating" = 'custom', "OfficialRating" = 'PG',
+               "PreferredMetadataCountryCode" = 'CA', "Overview" = 'not read'
+               WHERE "Id" = ?1"#,
+        )
+        .bind(guid_to_db(folder))
+        .bind(true)
+        .bind(guid_to_db(root))
+        .bind(guid_to_db(library))
+        .bind(guid_to_db(root))
+        .bind(guid_to_db(library))
+        .execute(db.writer())
+        .await
+        .expect("folder columns");
+        sql::query(r#"UPDATE "BaseItems" SET "ChannelId" = ?2, "Tags" = '' WHERE "Id" = ?1"#)
+            .bind(guid_to_db(library))
+            .bind(ferrofin_db::entities::unset::NIL_GUID)
+            .execute(db.writer())
+            .await
+            .expect("library columns");
+
+        let by_id = |mut rows: Vec<BaseItemEntity>| {
+            rows.sort_by(|a, b| a.id.cmp(&b.id));
+            rows
+        };
+        let full = by_id(reachable(&db, &[movie]).await.unwrap());
+        let narrow = by_id(hierarchy(&db, &[movie]).await.unwrap());
+        assert_eq!(full.len(), 4, "the chain, not the sibling");
+        let read: Vec<BaseItemEntity> = full
+            .iter()
+            .cloned()
+            .map(|row| BaseItemEntity {
+                id: row.id,
+                type_: row.type_,
+                is_folder: row.is_folder,
+                parent_id: row.parent_id,
+                owner_id: row.owner_id,
+                channel_id: row.channel_id,
+                season_id: row.season_id,
+                series_id: row.series_id,
+                path: row.path,
+                data: row.data,
+                tags: row.tags,
+                custom_rating: row.custom_rating,
+                official_rating: row.official_rating,
+                preferred_metadata_country_code: row.preferred_metadata_country_code,
+                ..BaseItemEntity::default()
+            })
+            .collect();
+        assert_eq!(narrow, read);
+        let stored = |id| narrow.iter().find(|row| row.id == guid_to_db(id)).unwrap();
+        assert_eq!(stored(folder).tags.as_deref(), Some("one|two"));
+        assert_eq!(stored(folder).series_id, Some(guid_to_db(library)));
+        assert_eq!(stored(library).channel_id, None, "the zero GUID");
+        assert_eq!(stored(library).tags, None, "the empty list");
+        assert!(full.iter().all(|row| row.name.is_some()));
+        assert!(narrow.iter().all(|row| row.name.is_none()));
+        assert_eq!(stored(folder).overview, None);
+
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            let mut plans = Vec::new();
+            for statement in [HIERARCHY_SQL, REACHABLE_SQL] {
+                let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(
+                    format!("EXPLAIN QUERY PLAN {statement}"),
+                ))
+                .bind(r#"["x"]"#)
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+                plans.push(plan.into_iter().map(|row| row.3).collect::<Vec<_>>());
+            }
+            assert_eq!(plans[0], plans[1], "the plan the other test pins");
+        }
+        // One walk in both: a reference added to one is added to the other.
+        let walk = |statement: &'static str| {
+            let (walk, _) = statement
+                .rsplit_once("    SELECT ")
+                .expect("the walk, its rows");
+            walk
+        };
+        assert_eq!(walk(HIERARCHY_SQL), walk(REACHABLE_SQL));
+        assert!(walk(REACHABLE_SQL).ends_with(")\n"), "{REACHABLE_SQL}");
+    }
+
+    /// The checks read no field of a row but those the narrow read carries (gl-2362): a rule
+    /// that came to read another of a row above its items would read its default and decide
+    /// on it. The three they write are the caller's items' own (`update_rating_scores`).
+    /// shortcut: sees `.field` in `item_visibility.rs` alone, not a pattern or a helper of
+    /// another module handed a row; give the rows above an item a type of their own if a
+    /// check ever does either.
+    #[test]
+    fn the_checks_read_no_column_the_narrow_read_leaves_out() {
+        /// Each field of `row` as `Debug` prints it. No value of these rows holds `", "`.
+        fn fields(row: &BaseItemEntity) -> Vec<(String, String)> {
+            let text = format!("{row:?}");
+            let inner = text
+                .strip_prefix("BaseItemEntity { ")
+                .and_then(|text| text.strip_suffix(" }"))
+                .expect("a struct");
+            inner
+                .split(", ")
+                .map(|field| field.split_once(": ").expect("a field"))
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect()
+        }
+        let set = || Some("x".to_owned());
+        let narrow = BaseItemEntity::from(HierarchyRow {
+            id: "x".into(),
+            type_: "x".into(),
+            is_folder: true,
+            parent_id: set(),
+            owner_id: set(),
+            channel_id: set(),
+            season_id: set(),
+            series_id: set(),
+            path: set(),
+            data: set(),
+            tags: set(),
+            custom_rating: set(),
+            official_rating: set(),
+            preferred_metadata_country_code: set(),
+        });
+        let unset = fields(&BaseItemEntity::default());
+        let carried: Vec<String> = fields(&narrow)
+            .into_iter()
+            .zip(&unset)
+            .filter(|(read, unset)| read.1 != unset.1)
+            .map(|(read, _)| read.0)
+            .collect();
+        assert_eq!(carried.len(), 14, "{carried:?}");
+        assert!(unset.len() > carried.len());
+
+        let written = [
+            "unrated_type",
+            "inherited_parental_rating_value",
+            "inherited_parental_rating_sub_value",
+        ];
+        let source = include_str!("item_visibility.rs").replace("\r\n", "\n");
+        let (checks, _) = source
+            .split_once("#[cfg(test)]\nmod tests {")
+            .expect("the checks, then their tests");
+        let code = checks
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim_start().starts_with("//"));
+        let mut read_and_left_out = Vec::new();
+        for (number, line) in code {
+            for (name, _) in &unset {
+                if carried.contains(name) || written.contains(&name.as_str()) {
+                    continue;
+                }
+                let found = line.match_indices(&format!(".{name}")).any(|(at, hit)| {
+                    let next = line[at + hit.len()..].chars().next();
+                    !next.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '(')
+                });
+                if found {
+                    read_and_left_out.push(format!("{name}: {}: {}", number + 1, line.trim()));
+                }
+            }
+        }
+        assert!(read_and_left_out.is_empty(), "{read_and_left_out:#?}");
     }
 
     /// One read returns the whole chain above an item, and reaches every row through the

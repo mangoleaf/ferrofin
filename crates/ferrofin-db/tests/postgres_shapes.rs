@@ -578,8 +578,23 @@ const REACHABLE: &str = r#"WITH RECURSIVE reach("Id") AS (
     )
     SELECT * FROM "BaseItems" WHERE "Id" IN (SELECT "Id" FROM reach)"#;
 
+/// [`REACHABLE`] with the columns the visibility checks read of the rows above an item
+/// (`item_visibility_repository.rs`, gl-2362).
+const HIERARCHY: &str = r#"WITH RECURSIVE reach("Id") AS (
+        SELECT value FROM json_each(?1)
+        UNION
+        SELECT ref.value FROM reach
+        JOIN "BaseItems" b ON b."Id" = reach."Id"
+        CROSS JOIN json_each(json_array(b."ParentId", b."OwnerId", b."ChannelId", b."SeasonId", b."SeriesId")) ref
+        WHERE ref.value IS NOT NULL
+    )
+    SELECT "Id", "Type", "IsFolder", "ParentId", "OwnerId", "ChannelId", "SeasonId", "SeriesId",
+        "Path", "Data", "Tags", "CustomRating", "OfficialRating", "PreferredMetadataCountryCode"
+    FROM "BaseItems" WHERE "Id" IN (SELECT "Id" FROM reach)"#;
+
 /// A walk from one item to the rows above it finds each by its id, before PostgreSQL
-/// has analysed the table and after, and does not read the whole library.
+/// has analysed the table and after, and does not read the whole library, whichever
+/// columns it returns.
 #[tokio::test]
 async fn a_walk_up_from_an_item_reads_no_other() {
     let Some(both) = Both::open().await else {
@@ -600,22 +615,25 @@ async fn a_walk_up_from_an_item_reads_no_other() {
     both.add_items("library", &items).await;
     // An item's parent has a twentieth of its number: 14999, 749, 37, 1, 0.
     let args = [r#"["I14999"]"#];
-    assert_eq!(
-        both.ids(&format!(r#"{REACHABLE} ORDER BY "Id""#), &args)
-            .await,
-        ["I00000", "I00001", "I00037", "I00749", "I14999"]
-    );
-    for analysed in [false, true] {
-        let plan = both.plan(REACHABLE, &args, analysed).await;
-        let walk = plan
-            .iter()
-            .skip_while(|line| !line.contains(r#" on "BaseItems" b"#));
-        let walk: Vec<&str> = walk.take(2).map(|line| line.trim()).collect();
-        assert!(
-            matches!(walk[..], [scan, by] if scan.contains("Index Scan using")
-                && by.starts_with(r#"Index Cond: ("Id" = "#)),
-            "{analysed} {plan:#?}"
+    for walk in [REACHABLE, HIERARCHY] {
+        assert_eq!(
+            both.ids(&format!(r#"{walk} ORDER BY "Id""#), &args).await,
+            ["I00000", "I00001", "I00037", "I00749", "I14999"]
         );
+    }
+    for analysed in [false, true] {
+        for statement in [REACHABLE, HIERARCHY] {
+            let plan = both.plan(statement, &args, analysed).await;
+            let walk = plan
+                .iter()
+                .skip_while(|line| !line.contains(r#" on "BaseItems" b"#));
+            let walk: Vec<&str> = walk.take(2).map(|line| line.trim()).collect();
+            assert!(
+                matches!(walk[..], [scan, by] if scan.contains("Index Scan using")
+                    && by.starts_with(r#"Index Cond: ("Id" = "#)),
+                "{analysed} {plan:#?}"
+            );
+        }
     }
 }
 

@@ -2964,6 +2964,225 @@ async fn hidden_playlists_take_no_place_in_a_searchs_window() {
     );
 }
 
+/// The names of the rows a `GET /Items` search answers `token`, sorted, which
+/// its `TotalRecordCount` must count.
+async fn searched(f: &Fixture, token: &str, query: &str) -> Vec<String> {
+    let uri = format!("/Items?recursive=true&enableTotalRecordCount=true&{query}");
+    let (status, found) = call(&f.router, "GET", &uri, Some(token), None).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {found}");
+    let mut names: Vec<String> = found["Items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no Items: {found}"))
+        .iter()
+        .map(|item| item["Name"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(found["TotalRecordCount"], names.len(), "{uri}: {found}");
+    names
+}
+
+/// The id `GET /Library/MediaFolders` lists the folder `name` under.
+async fn media_folder(f: &Fixture, name: &str) -> String {
+    let uri = "/Library/MediaFolders";
+    let (_, folders) = call(&f.router, "GET", uri, Some(&f.admin), None).await;
+    folders["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|folder| folder["Name"] == name)
+        .unwrap_or_else(|| panic!("no {name}: {folders}"))["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// gl-2362: a `GET /Items` search keeps to the libraries its user may open. The
+/// providers' candidates stop at them, and an id named beside the term leaves
+/// the rows before the count when the user may not open it, for a session and
+/// for an API key that names the user, whose ids nothing else checks.
+#[tokio::test]
+async fn a_search_keeps_to_the_libraries_its_user_may_open() {
+    let f = fixture().await;
+    let key = only_api_key(&f).await;
+    let viewer = format!("userId={}", f.viewer_id);
+    let none = Vec::<String>::new();
+
+    assert_eq!(
+        searched(&f, &f.viewer, "searchTerm=Alpha").await,
+        ["Alpha (1999)"]
+    );
+    assert_eq!(searched(&f, &f.viewer, "searchTerm=Gamma").await, none);
+    let as_viewer = format!("{viewer}&searchTerm=Gamma");
+    assert_eq!(searched(&f, &key, &as_viewer).await, none);
+    assert_eq!(
+        searched(&f, &f.admin, "searchTerm=Gamma").await,
+        ["Gamma (2001)"]
+    );
+    assert_eq!(
+        searched(&f, &key, "searchTerm=Gamma").await,
+        ["Gamma (2001)"]
+    );
+
+    let named = format!("ids={}&searchTerm=Alpha", f.hidden);
+    assert_eq!(searched(&f, &f.viewer, &named).await, ["Alpha (1999)"]);
+    let as_viewer = format!("{viewer}&{named}");
+    assert_eq!(searched(&f, &key, &as_viewer).await, ["Alpha (1999)"]);
+    let both = ["Alpha (1999)", "Gamma (2001)"];
+    assert_eq!(searched(&f, &f.admin, &named).await, both);
+    assert_eq!(searched(&f, &key, &named).await, both);
+}
+
+/// gl-2362: a disabled library leaves a search for everyone, the administrator
+/// included (`CollectionFolder.IsVisible`): its own row when an id names it, and
+/// what it holds from the candidates. A movie of it named by id stays, as on
+/// `/Items?ids=`: no library is above a scanned item in the tree, and the check
+/// of its folders asks who may open them, not whether they are enabled.
+#[tokio::test]
+async fn a_search_leaves_out_a_disabled_library() {
+    let f = fixture().await;
+    let key = only_api_key(&f).await;
+    let (_, me) = call(&f.router, "GET", "/Users/Me", Some(&f.admin), None).await;
+    let (_, folders) = call(
+        &f.router,
+        "GET",
+        "/Library/VirtualFolders",
+        Some(&f.admin),
+        None,
+    )
+    .await;
+    let allowed = folders
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|folder| folder["Name"] == "Allowed")
+        .unwrap()
+        .clone();
+    let library = allowed["ItemId"].as_str().unwrap();
+    // The library and one of its movies, beside a term that finds the other library's.
+    let named = format!(
+        "userId={}&ids={library},{}&searchTerm=Gamma",
+        me["Id"].as_str().unwrap(),
+        f.allowed
+    );
+    assert_eq!(
+        searched(&f, &key, &named).await,
+        ["Allowed", "Alpha (1999)", "Gamma (2001)"]
+    );
+    assert_eq!(
+        searched(&f, &f.admin, "searchTerm=Alpha").await,
+        ["Alpha (1999)"]
+    );
+
+    let mut options = allowed["LibraryOptions"].clone();
+    options["Enabled"] = json!(false);
+    let (status, _) = call(
+        &f.router,
+        "POST",
+        "/Library/VirtualFolders/LibraryOptions",
+        Some(&f.admin),
+        Some(json!({"Id": library, "LibraryOptions": options})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    assert_eq!(
+        searched(&f, &key, &named).await,
+        ["Alpha (1999)", "Gamma (2001)"]
+    );
+    let none = Vec::<String>::new();
+    assert_eq!(searched(&f, &f.admin, "searchTerm=Alpha").await, none);
+    assert_eq!(searched(&f, &f.viewer, "searchTerm=Alpha").await, none);
+}
+
+/// gl-2362: a search leaves out a box set whose members all sit in libraries
+/// its user may not open (`BoxSet.IsVisible`), before the count, for a session
+/// and for an API key that names the user.
+#[tokio::test]
+async fn a_search_leaves_out_a_box_set_of_libraries_its_user_may_not_open() {
+    let f = fixture().await;
+    for (name, member) in [("Open%20set", &f.allowed), ("Closed%20set", &f.hidden)] {
+        let uri = format!("/Collections?name={name}&ids={member}");
+        let (status, created) = call(&f.router, "POST", &uri, Some(&f.admin), None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {created}");
+    }
+    let folders = [
+        media_folder(&f, "Allowed").await,
+        media_folder(&f, "Collections").await,
+    ];
+    set_policy(&f, &f.viewer_id, |policy| {
+        policy["EnabledFolders"] = json!(folders);
+    })
+    .await;
+    let key = only_api_key(&f).await;
+    let as_viewer = format!("userId={}&searchTerm=set", f.viewer_id);
+
+    assert_eq!(
+        searched(&f, &f.viewer, "searchTerm=set").await,
+        ["Open set"]
+    );
+    assert_eq!(searched(&f, &key, &as_viewer).await, ["Open set"]);
+    let both = ["Closed set", "Open set"];
+    assert_eq!(searched(&f, &f.admin, "searchTerm=set").await, both);
+    assert_eq!(searched(&f, &key, "searchTerm=set").await, both);
+}
+
+/// gl-2362: a channel's item named beside a search term leaves the rows when
+/// its user may not open the channel (`Channel.IsChannelVisible`), whether the
+/// channel is its parent or only its `ChannelId`, and so does the channel
+/// itself (`Channel.IsVisible`).
+#[tokio::test]
+async fn a_search_leaves_out_the_items_of_a_channel_its_user_may_not_open() {
+    use ferrofin_db::entities::base_items::BaseItemEntity;
+    use ferrofin_db::store::guid_to_db;
+    use ferrofin_traits::persistence::ItemPersistenceService as _;
+
+    let f = fixture().await;
+    let key = only_api_key(&f).await;
+    let [channel, clip, loose] = [(); 3].map(|()| guid_to_db(uuid::Uuid::new_v4()));
+    // A channel's own `ChannelId` is its id, as `ChannelManager.GetChannel` stores one.
+    let row = |id: &str, kind: &str, name: &str, parent: Option<&str>| BaseItemEntity {
+        id: id.to_owned(),
+        type_: kind.to_owned(),
+        name: Some(name.to_owned()),
+        sort_name: Some(name.to_lowercase()),
+        clean_name: Some(name.to_lowercase()),
+        parent_id: parent.map(str::to_owned),
+        channel_id: Some(channel.clone()),
+        top_parent_id: Some(channel.clone()),
+        is_folder: kind.ends_with("Channel"),
+        ..Default::default()
+    };
+    let video = "MediaBrowser.Controller.Entities.Video";
+    ferrofin_core::FerrofinItemPersistenceService::new(f.h.db.clone())
+        .save_items(&[
+            row(
+                &channel,
+                "MediaBrowser.Controller.Channels.Channel",
+                "Channel",
+                None,
+            ),
+            row(&clip, video, "Channel clip", Some(&channel)),
+            row(&loose, video, "Loose clip", None),
+        ])
+        .await
+        .unwrap();
+    let named = format!(
+        "userId={}&ids={channel},{clip},{loose}&searchTerm=Alpha",
+        f.viewer_id
+    );
+
+    assert_eq!(
+        searched(&f, &key, &named).await,
+        ["Alpha (1999)", "Channel", "Channel clip", "Loose clip"]
+    );
+    set_policy(&f, &f.viewer_id, |policy| {
+        policy["EnableAllChannels"] = json!(false);
+    })
+    .await;
+    assert_eq!(searched(&f, &key, &named).await, ["Alpha (1999)"]);
+    assert_eq!(searched(&f, &f.viewer, &named).await, ["Alpha (1999)"]);
+}
+
 /// Sends `GET uri` with exactly the given headers (no default
 /// `Authorization`), for the credential forms a stream URL can carry.
 async fn status_with(router: &axum::Router, uri: &str, headers: &[(&str, String)]) -> StatusCode {

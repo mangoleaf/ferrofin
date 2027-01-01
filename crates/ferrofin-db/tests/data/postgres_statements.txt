@@ -364,6 +364,7 @@ SELECT ch.*, p."OwnerUserId" AS "PlaylistOwnerUserId", p."OpenAccess" AS "Playli
 
 # crates/ferrofin-core/src/item_visibility_repository.rs
 WITH RECURSIVE reach("Id") AS ( SELECT value FROM unnest($1::text[] COLLATE "C") AS json_each(value) UNION SELECT ref.value FROM reach CROSS JOIN LATERAL (SELECT * FROM "BaseItems" b WHERE b."Id" = reach."Id" OFFSET 0) AS b CROSS JOIN unnest(ARRAY[b."ParentId", b."OwnerId", b."ChannelId", b."SeasonId", b."SeriesId"]::text[] COLLATE "C") ref(value) WHERE ref.value IS NOT NULL) SELECT * FROM "BaseItems" WHERE "Id" IN (SELECT "Id" FROM reach)
+WITH RECURSIVE reach("Id") AS ( SELECT value FROM unnest($1::text[] COLLATE "C") AS json_each(value) UNION SELECT ref.value FROM reach CROSS JOIN LATERAL (SELECT * FROM "BaseItems" b WHERE b."Id" = reach."Id" OFFSET 0) AS b CROSS JOIN unnest(ARRAY[b."ParentId", b."OwnerId", b."ChannelId", b."SeasonId", b."SeriesId"]::text[] COLLATE "C") ref(value) WHERE ref.value IS NOT NULL) SELECT "Id", "Type", "IsFolder", "ParentId", "OwnerId", "ChannelId", "SeasonId", "SeriesId", "Path", "Data", "Tags", "CustomRating", "OfficialRating", "PreferredMetadataCountryCode" FROM "BaseItems" WHERE "Id" IN (SELECT "Id" FROM reach)
 SELECT * FROM "BaseItems" WHERE "Type" = ANY ($1) ORDER BY "SortName" NULLS FIRST, "FerrofinSeq" NULLS FIRST
 SELECT bi."OfficialRating" FROM "LinkedChildren" lc JOIN "BaseItems" bi ON bi."Id" = lc."ChildId" WHERE lc."ParentId" = $1 ORDER BY lc."SortOrder" NULLS FIRST, "bi"."FerrofinSeq"
 

@@ -97,7 +97,8 @@ impl ItemVisibility {
         self.library_loads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// How many times a hierarchy walk read rows ([`repository::reachable`]).
+    /// How many times a hierarchy walk read rows ([`repository::hierarchy`],
+    /// [`repository::reachable`]).
     #[cfg(test)]
     pub(crate) fn hierarchy_reads(&self) -> usize {
         self.hierarchy_reads
@@ -691,7 +692,9 @@ impl ItemVisibility {
     /// their chain once. An item is never above itself, so a job that saves
     /// each parent before scoring its children reads every parent after its
     /// save. A caller empties `ancestors` when a row in it may have been
-    /// written since; an error empties it too.
+    /// written since; an error empties it too. The rows are for the next
+    /// call alone: one this read holds only the columns the checks read
+    /// ([`repository::hierarchy`]), every other at its default.
     ///
     /// # Errors
     /// Returns storage errors or an error for a cyclic hierarchy.
@@ -796,7 +799,8 @@ impl ItemVisibility {
 
     /// Reads `wanted` and everything `rows` and those rows refer to up the hierarchy, and box
     /// sets' members, into `rows` and `links`. `examined` holds the rows whose references were
-    /// already followed, so a later call reads only what its own `wanted` adds.
+    /// already followed, so a later call reads only what its own `wanted` adds. The rows it
+    /// reads carry only the columns the checks read ([`repository::hierarchy`]).
     async fn load_hierarchy(
         &self,
         rows: &mut HashMap<Uuid, RowRef<'_>>,
@@ -815,7 +819,7 @@ impl ItemVisibility {
                 self.hierarchy_reads
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 for row in
-                    repository::reachable(&self.db, &wanted.drain().collect::<Vec<_>>()).await?
+                    repository::hierarchy(&self.db, &wanted.drain().collect::<Vec<_>>()).await?
                 {
                     #[cfg(test)]
                     self.hierarchy_rows
@@ -1161,7 +1165,8 @@ struct Context<'a> {
     service: &'a ItemVisibility,
     user: Option<&'a UserEntity>,
     /// Every row the checks read, by id, its path expanded: borrowed from the caller and the
-    /// library set, owned when [`ItemVisibility::load_hierarchy`] read it or its path changed.
+    /// library set, owned when [`ItemVisibility::load_hierarchy`] read it (with the checks'
+    /// columns alone) or its path changed.
     rows: HashMap<Uuid, RowRef<'a>>,
     /// Every library's id, in the set's order, with its `PhysicalLocationsList` expanded.
     library_locations: Vec<(Uuid, Vec<Cow<'a, str>>)>,
@@ -1176,7 +1181,8 @@ struct Context<'a> {
     preferences: HashMap<i32, Vec<String>>,
 }
 
-/// The rows `row` refers to up its hierarchy: the columns [`repository::reachable`] walks.
+/// The rows `row` refers to up its hierarchy: the columns [`repository::reachable`] and
+/// [`repository::hierarchy`] walk.
 fn references(row: &BaseItemEntity) -> impl Iterator<Item = Uuid> + '_ {
     [
         row.parent_id.as_deref(),
@@ -1223,7 +1229,7 @@ impl Context<'_> {
 
     /// The rows above `items` by the references [`ItemVisibility::load_hierarchy`] follows, short
     /// of the library set's: the ids of those borrowed from the caller's `known` rows, and those
-    /// this context owns.
+    /// this context owns. One it read holds only the columns the checks read.
     fn into_ancestors(mut self, items: &[BaseItemEntity]) -> (HashSet<Uuid>, Vec<BaseItemEntity>) {
         let mut seen: HashSet<Uuid> = items
             .iter()
@@ -1684,11 +1690,26 @@ impl Context<'_> {
         Ok(libraries.is_empty() || libraries.iter().any(|id| self.folder_allowed(*id, false)))
     }
 
+    /// `IsParentalAllowed`: the tag, rating and unrated rules. A user none of them can reject
+    /// ([`ItemVisibility::parental_can_reject`] with the allowed tags counted) passes without
+    /// the walks they read, which `visible` would take for the row and again for each row
+    /// above it (gl-2362); a cycle only those walks would meet is then no error.
     fn parental(&self, item: &BaseItemEntity, skip_allowed: bool) -> Result<bool, ServiceError> {
-        let parents = self.chain(item, false)?;
-        let libraries = self.libraries(item)?;
         let blocked = self.preference(PreferenceKind::BlockedTags);
         let allowed = self.preference(PreferenceKind::AllowedTags);
+        if blocked.is_empty()
+            && allowed.is_empty()
+            && self
+                .preference(PreferenceKind::BlockUnratedItems)
+                .is_empty()
+            && self
+                .user
+                .is_some_and(|user| user.max_parental_rating_score.is_none())
+        {
+            return Ok(true);
+        }
+        let parents = self.chain(item, false)?;
+        let libraries = self.libraries(item)?;
         if !blocked.is_empty() || !allowed.is_empty() {
             let tags: HashSet<_> = parents
                 .iter()
@@ -2882,6 +2903,117 @@ mod tests {
             ancestors.is_empty(),
             "the series' chain is not above the movie"
         );
+    }
+
+    /// The rows a check reads above its items carry the columns the checks read and no other
+    /// (gl-2362). The batch scorer shows them: it hands back the rows it read above its item.
+    #[tokio::test]
+    async fn the_rows_read_above_an_item_carry_the_checks_columns_alone() {
+        let f = Fixture::new().await;
+        let [_, series, season, mut episode, ..] = rated_season(&f).await;
+        let libraries = f.service.rating_libraries().await.expect("libraries");
+        let mut ancestors = Vec::new();
+        f.service
+            .update_rating_scores_in(
+                std::slice::from_mut(&mut episode),
+                &libraries,
+                &mut ancestors,
+            )
+            .await
+            .expect("score");
+        assert_eq!(scores(std::slice::from_ref(&episode)), [(Some(8), Some(1))]);
+        ancestors.sort_by(|a, b| a.id.cmp(&b.id));
+        let read: Vec<BaseItemEntity> = [series, season]
+            .into_iter()
+            .map(|stored| {
+                assert_eq!(stored.name.as_deref(), Some("fixture"));
+                BaseItemEntity {
+                    id: stored.id,
+                    type_: stored.type_,
+                    is_folder: stored.is_folder,
+                    parent_id: stored.parent_id,
+                    owner_id: stored.owner_id,
+                    channel_id: stored.channel_id,
+                    season_id: stored.season_id,
+                    series_id: stored.series_id,
+                    path: stored.path,
+                    data: stored.data,
+                    tags: stored.tags,
+                    custom_rating: stored.custom_rating,
+                    official_rating: stored.official_rating,
+                    preferred_metadata_country_code: stored.preferred_metadata_country_code,
+                    ..BaseItemEntity::default()
+                }
+            })
+            .collect();
+        assert_eq!(ancestors, read);
+    }
+
+    /// One read brings the rows above every item of a batch, whatever their parents: a
+    /// search's rows (gl-2362).
+    #[tokio::test]
+    async fn one_read_brings_the_rows_above_every_item_of_a_batch() {
+        let f = Fixture::new().await;
+        let [_, _, _, first, second, _] = rated_season(&f).await;
+        let movies = f
+            .item(77, BaseItemKind::CollectionFolder, Some("/movies"), None)
+            .await;
+        let mut rows = vec![first, second];
+        for (id, folder) in [(78, "/movies/a"), (80, "/movies/b")] {
+            let folder_row = f
+                .item(id, BaseItemKind::Folder, Some(folder), Some(&movies))
+                .await;
+            let path = format!("{folder}/movie.mkv");
+            rows.push(
+                f.item(id + 1, BaseItemKind::Movie, Some(&path), Some(&folder_row))
+                    .await,
+            );
+        }
+        let (reads, read) = (f.service.hierarchy_reads(), f.service.hierarchy_rows());
+        let visible = f
+            .service
+            .visible(&rows, &f.user, true)
+            .await
+            .expect("check");
+        assert_eq!(visible, [true; 4]);
+        assert_eq!(f.service.hierarchy_reads() - reads, 1);
+        assert_eq!(
+            f.service.hierarchy_rows() - read,
+            6,
+            "the season, the series, the two folders and the two libraries above them"
+        );
+    }
+
+    /// A user no rating, tag or unrated rule can reject passes them without the walk they
+    /// read (gl-2362): a season that names its own episode as its series, a cycle only the
+    /// rating's walk follows, fails the check of a rating-limited user alone. The walk up the
+    /// parents, which decides access, is still taken for that user: a row that is its own
+    /// parent fails the check.
+    #[tokio::test]
+    async fn a_user_no_parental_rule_can_reject_takes_no_rating_walk() {
+        let mut f = Fixture::new().await;
+        let [_, _, mut season, episode, ..] = rated_season(&f).await;
+        season.series_id = Some(episode.id.clone());
+        f.save(&season).await;
+        assert!(
+            !f.service
+                .parental_can_reject(&f.user, false)
+                .await
+                .expect("policy")
+        );
+        assert!(f.visible(&episode).await);
+        f.user.max_parental_rating_score = Some(13);
+        let limited = f
+            .service
+            .visible(std::slice::from_ref(&episode), &f.user, true)
+            .await;
+        assert!(limited.is_err(), "{limited:?}");
+        f.user.max_parental_rating_score = None;
+        let mut looped = episode.clone();
+        looped.parent_id = Some(episode.id.clone());
+        f.save(&looped).await;
+        let cyclic = f.service.visible(&[looped], &f.user, true).await;
+        assert!(cyclic.is_err(), "{cyclic:?}");
     }
 
     /// A parent the batch scorer carries is scored and saved again: it leaves the carry with its
