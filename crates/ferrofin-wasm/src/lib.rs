@@ -25,6 +25,7 @@ pub mod access;
 pub mod bindings;
 pub mod capabilities;
 pub mod contract;
+mod hidden_details;
 mod item_links;
 mod media_sources;
 pub mod messages;
@@ -860,12 +861,10 @@ impl WasmPluginHost {
             if !plugin.may_use("set-item-links") {
                 continue;
             }
+            let (name, id) = (&plugin.descriptor.name, plugin.descriptor.id);
             let rules = PageRules {
-                item_links: item_links::saved_links(
-                    &plugin.descriptor.name,
-                    plugin.descriptor.id,
-                    &plugin.state_path,
-                ),
+                item_links: item_links::saved_links(name, id, &plugin.state_path),
+                hidden: hidden_details::saved(name, id, &plugin.state_path),
             };
             // Weak: the plugin's thread holds the collaborators, and with them
             // this store.

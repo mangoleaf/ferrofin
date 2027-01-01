@@ -120,7 +120,8 @@ pub struct Collaborators {
     pub similar_items: Arc<dyn ferrofin_traits::library::SimilarItemsManager>,
     /// Who is connected, and what they play.
     pub sessions: Arc<dyn ferrofin_traits::session::SessionManager>,
-    /// What plugins put on item pages, behind `set-item-links`.
+    /// What plugins put on item pages and hide there, behind `set-item-links`
+    /// and `set-hidden-details`.
     pub page_rules: Arc<dyn ferrofin_traits::page_rules::PageRuleStore>,
     /// The resizer behind `item-image`.
     pub images: Arc<dyn ferrofin_traits::drawing::ImageProcessor>,
@@ -1631,6 +1632,21 @@ fn read_state_for_write(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(std::collections::BTreeMap::new()),
         Err(e) => Err(format!("reading plugin state: {e}")),
     }
+}
+
+/// What the state in the file at `path` has under the keys that start with
+/// `prefix`, by the rest of the key; a value that cannot be read is empty. For
+/// the start of the server: the map is not kept.
+///
+/// # Errors
+/// An unreadable or corrupt state file.
+pub(crate) fn state_under(path: &Path, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let map = read_state_for_write(path, None)?;
+    let under = map.iter().filter_map(|(key, value)| {
+        let rest = key.strip_prefix(prefix)?;
+        Some((rest.to_owned(), from_hex(value).unwrap_or_default()))
+    });
+    Ok(under.collect())
 }
 
 /// Executes `get-state` for a guest. A missing or corrupt state file reads

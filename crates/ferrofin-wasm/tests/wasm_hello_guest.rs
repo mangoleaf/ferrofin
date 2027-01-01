@@ -1173,6 +1173,40 @@ async fn a_real_guest_records_what_was_watched_and_says_so() {
     assert_eq!(told, 29);
 }
 
+/// The reference plugin hides what somebody names from them, and shows it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_guest_hides_what_its_viewer_has_not_seen() {
+    use ferrofin_traits::page_rules::{HiddenDetails, HiddenItems};
+    let Some(host) = loaded_guest().await else {
+        return;
+    };
+    let store = common::page_rules();
+    host.set_runtime_collaborators(Collaborators {
+        page_rules: Arc::clone(&store),
+        ..common::armed(tokio::runtime::Handle::current())
+    });
+    let (ada, series) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    let hidden = async || {
+        let rules = store.in_effect().await.unwrap();
+        rules.first().map(|rules| rules.hidden.clone())
+    };
+    let named = format!("id={series}");
+    // Nobody signed in, and nothing that is an item.
+    assert_eq!(ask("POST", &host, "/hide", &named, None).await.0, 403);
+    assert_eq!(ask("POST", &host, "/hide", "id=x", Some(ada)).await.0, 403);
+    assert_eq!(hidden().await, None);
+
+    assert_eq!(ask("POST", &host, "/hide", &named, Some(ada)).await.0, 204);
+    let all = HiddenDetails {
+        title: true,
+        description: true,
+    };
+    let rules = Arc::new(HiddenItems::from([(series, all)]));
+    assert_eq!(hidden().await, Some([(ada, rules)].into()));
+    assert_eq!(ask("POST", &host, "/hide", "", Some(ada)).await.0, 204);
+    assert_eq!(hidden().await, None);
+}
+
 /// The reference plugin keeps a playlist for whoever asks, and in a task a
 /// collection with a tag on what is in it, until somebody deletes it.
 #[tokio::test(flavor = "multi_thread")]

@@ -2198,6 +2198,24 @@ pub fn page_rules() -> Arc<dyn ferrofin_traits::page_rules::PageRuleStore> {
     ))
 }
 
+/// A server's user manager with the users `names`, and their ids.
+pub async fn server_with_users(
+    names: &[&str],
+) -> (
+    Arc<dyn ferrofin_traits::library::UserManager>,
+    Vec<uuid::Uuid>,
+) {
+    use ferrofin_traits::library::UserManager as _;
+    let db = ferrofin_db::test_support::test_db().await;
+    let users = ferrofin_core::FerrofinUserManager::new(db);
+    let mut ids = Vec::new();
+    for name in names {
+        let user = users.create_user(name).await.expect("a user");
+        ids.push(user.id.parse().expect("an id"));
+    }
+    (Arc::new(users), ids)
+}
+
 /// Collaborators of stubs, on `handle`.
 pub fn armed(handle: tokio::runtime::Handle) -> Collaborators {
     Collaborators {
