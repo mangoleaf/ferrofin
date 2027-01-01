@@ -93,11 +93,11 @@ To check an installed binary, from the package or the tarball, for known vulnera
 
 ### Without installing: the AppImage
 
-For a quick try on an x86_64 desktop, releases from v1.7.0 also carry an AppImage: one file with the
-same binary, the web client the Docker image serves and the license files. It brings no ffmpeg. Step 1
-and `sudo apt-get install -y jellyfin-ffmpeg8` install one where the variable below points; without
-`FERROFIN_FFMPEG_PATH` it uses the ffmpeg on `PATH`. It runs as you, with its data in
-`~/.local/share/ferrofin`.
+For a quick try on an x86_64 desktop, releases from v1.7.0 also carry an AppImage: the whole server in
+one file of about 154 MB, with the same binary, the web client the Docker image serves and Jellyfin's
+ffmpeg. It needs glibc 2.34 or later (Ubuntu 22.04, Debian 12) and runs as you, with its data in
+`~/.local/share/ferrofin`. Covers of RAR comics need `7z` or `bsdtar` on the machine
+([RAR comics](#rar-comics)).
 
 ```sh
 V=$(curl -fsSL https://api.github.com/repos/mangoleaf/ferrofin/releases/latest \
@@ -106,7 +106,6 @@ curl -fsSLO "https://github.com/mangoleaf/ferrofin/releases/download/$V/ferrofin
 curl -fsSLO "https://github.com/mangoleaf/ferrofin/releases/download/$V/ferrofin-$V-x86_64.AppImage.sha256"
 sha256sum -c "ferrofin-$V-x86_64.AppImage.sha256"
 chmod +x "ferrofin-$V-x86_64.AppImage"
-export FERROFIN_FFMPEG_PATH=/usr/lib/jellyfin-ffmpeg/ffmpeg
 "./ferrofin-$V-x86_64.AppImage" --bind 127.0.0.1
 ```
 
@@ -117,10 +116,18 @@ the account has none, which is why the command listens on this machine only. Lea
 To serve another web client, set `FERROFIN_WEB_DIR` to its directory. `web_dir` in `config.toml` has no
 effect here: the AppImage sets that variable when you do not, and it wins over the file.
 
+Another ffmpeg is used when one is configured: with `--ffmpeg`, `FERROFIN_FFMPEG_PATH`, `ffmpeg_path` in
+`config.toml`, or the encoder path of an adopted Jellyfin's encoding configuration. One that is only on
+`PATH` is not: the AppImage's own comes first.
+
+Hardware transcoding uses the graphics drivers installed on the machine. NVENC was tested with this
+ffmpeg; VAAPI and QSV were not. Choose only hardware the machine has: as in Jellyfin, a video that has
+to be transcoded does not play while the dashboard names hardware that is missing.
+
 It mounts itself with FUSE: the runtime brings its own library, so only `fusermount3` or
 `fusermount` (from `fuse3` or `fuse`) must be on `PATH`, not `libfuse2`. Without FUSE, as in most
-containers, unpack it once and run the result, with `FERROFIN_FFMPEG_PATH` still set. A minimal
-container also needs the `ca-certificates` package, without which the server does not start.
+containers, unpack it once and run the result. A minimal container also needs the `ca-certificates`
+package, without which the server does not start.
 
 ```sh
 "./ferrofin-$V-x86_64.AppImage" --appimage-extract > /dev/null
@@ -132,7 +139,10 @@ does not pass signals on, so stopping the AppImage leaves the server running. Fo
 package or the tarball.
 
 `ferrofin-<version>-appimage-sources.tar.gz`, beside it on the release, is the source of the runtime
-that mounts it and of the LGPL library in that runtime. You do not need it to run the server.
+that mounts it and of the LGPL library in that runtime. You do not need it to run the server. The
+licenses of the ffmpeg inside, and where its source is, are in
+[`contrib/appimage/FFMPEG-NOTICES.txt`](../contrib/appimage/FFMPEG-NOTICES.txt), which the AppImage
+carries too.
 
 ### RAR comics
 

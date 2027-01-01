@@ -83,6 +83,21 @@ jobs:
           elif [ "$latest" != "$pinned" ]; then
             echo "::warning::AppImage runtime $latest is out and scripts/appimage.sh pins $pinned: read its changes before tagging (RELEASE.md, step 1)"
           fi
+      # Nor the AppImage's ffmpeg. The image and the .deb take the newest from Jellyfin's apt repository.
+      - name: note a jellyfin-ffmpeg newer than the AppImage's
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pinned=v$(sed -n 's/^FFMPEG_VERSION=//p' scripts/appimage.sh)
+          # Of the pinned major version: older ones are released beside it.
+          latest=$(gh api 'repos/jellyfin/jellyfin-ffmpeg/releases?per_page=100' \
+            --jq "[.[] | select(.prerelease | not) | .tag_name | select(startswith(\"${pinned%%.*}.\"))][0] // empty") || latest=
+          echo "jellyfin-ffmpeg: pinned $pinned, latest release ${latest:-not found}"
+          if [ -z "$latest" ]; then
+            echo "::warning::could not read jellyfin-ffmpeg's latest release: compare it with the pinned $pinned by hand (RELEASE.md, step 1)"
+          elif [ "$latest" != "$pinned" ]; then
+            echo "::warning::jellyfin-ffmpeg $latest is out and scripts/appimage.sh pins $pinned: move the pin before tagging (RELEASE.md, step 1)"
+          fi
 
   # ── the manual gate: derive next version, tag, push (mirrors create-release) ──
   create-release:
@@ -542,7 +557,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # ── the x86_64 tarball's binary and the image's web client as an AppImage (scripts/appimage.sh) ──
+  # ── the x86_64 tarball's binary, the image's web client and ffmpeg as an AppImage (scripts/appimage.sh) ──
   # An extra format, in a job of its own: when it fails, the Release still goes out with everything
   # else, and its notes start by saying there is no AppImage (github-release). Waiting for the image
   # costs the Release nothing: without one there is no Release either.
@@ -560,7 +575,7 @@ jobs:
         with:
           name: ferrofin-x86_64-unknown-linux-gnu
           path: tarball
-      - name: pack the tarball's binary and the image's web client
+      - name: pack the tarball's binary, the image's web client and ffmpeg
         # The Release waits for this job, so a download that hangs must not hold it for GitHub's
         # 6-hour default (the packing itself takes seconds). On the step, not the job: a step that
         # times out fails the job, while GitHub cancels a job that does.
@@ -586,14 +601,15 @@ jobs:
           cmp "tarball/$name/ferrofin-server" unpacked/squashfs-root/usr/bin/ferrofin-server
           diff -r web unpacked/squashfs-root/usr/share/ferrofin/web
           ls -l dist
-      - name: start the AppImage where no web client is installed
+      - name: start the AppImage where neither ffmpeg nor a web client is installed
         timeout-minutes: 5
         run: |
           set -eu
-          # The slim image has no CA certificates, which every desktop has and the server needs to start.
+          # Its glibc, 2.35, is close to the oldest the server starts on (2.34). The image has no CA
+          # certificates, which every desktop has and the server needs to start.
           certs=/etc/ssl/certs/ca-certificates.crt
           docker run -d --name smoke -p 8096:8096 -v "$PWD/dist:/dist:ro" -v "$certs:$certs:ro" \
-            -e APPIMAGE_EXTRACT_AND_RUN=1 debian:trixie-slim "/dist/ferrofin-$GITHUB_REF_NAME-x86_64.AppImage"
+            -e APPIMAGE_EXTRACT_AND_RUN=1 ubuntu:22.04 "/dist/ferrofin-$GITHUB_REF_NAME-x86_64.AppImage"
           # Ready, not live: until startup is done everything but the probes is 503.
           for _ in $(seq 1 30); do
             if curl -fsS -o /dev/null http://127.0.0.1:8096/health/ready 2>/dev/null; then break; fi
@@ -601,6 +617,10 @@ jobs:
           done
           curl -fsS http://127.0.0.1:8096/health/ready > /dev/null || { echo "never became ready"; docker logs smoke; exit 1; }
           curl -fsS -o /dev/null http://127.0.0.1:8096/web/ || { echo "/web not served"; docker logs smoke; exit 1; }
+          docker logs smoke > smoke.log 2>&1
+          grep -Eq 'libfdk_aac[=":]+true' smoke.log || { echo "server did not probe the ffmpeg it carries"; cat smoke.log; exit 1; }
+          docker exec smoke sh -c '/tmp/appimage_extracted_*/usr/lib/jellyfin-ffmpeg/ffmpeg -v error \
+            -f lavfi -i testsrc2=d=1 -f lavfi -i sine=d=1 -c:v libx264 -c:a libfdk_aac -f null -'
           docker rm -f smoke
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

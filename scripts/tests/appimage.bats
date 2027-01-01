@@ -12,7 +12,7 @@ setup() {
   cp "$REPO/scripts/appimage.sh" "$TREE/scripts/"
   cp "$REPO/LICENSE" "$TREE/"
   cp "$REPO/contrib/debian/copyright" "$TREE/contrib/debian/"
-  cp "$REPO/contrib/appimage/RUNTIME-NOTICES.txt" "$TREE/contrib/appimage/"
+  cp "$REPO/contrib/appimage/"*-NOTICES.txt "$TREE/contrib/appimage/"
   cp "$REPO/docs/assets/ferrofin-logo.png" "$TREE/docs/assets/"
   echo "notices" >"$TREE/target/THIRD-PARTY-NOTICES.txt"
   WEB="$BATS_TEST_TMPDIR/web client"
@@ -72,6 +72,14 @@ packable() {
   LIBFUSE="$SERVED/fuse-$(sed -n 's/^LIBFUSE_VERSION=//p' "$TREE/scripts/appimage.sh").tar.xz"
   echo "libfuse source" >"$LIBFUSE"
   pin LIBFUSE_SHA256 "$LIBFUSE"
+  mkdir "$BATS_TEST_TMPDIR/ffmpeg"
+  for program in ffmpeg ffprobe; do
+    echo "$program" >"$BATS_TEST_TMPDIR/ffmpeg/$program"
+    chmod 755 "$BATS_TEST_TMPDIR/ffmpeg/$program"
+  done
+  FFMPEG="$SERVED/jellyfin-ffmpeg_$(sed -n 's/^FFMPEG_VERSION=//p' "$TREE/scripts/appimage.sh")_portable_linux64-gpl.tar.xz"
+  tar -cJf "$FFMPEG" -C "$BATS_TEST_TMPDIR/ffmpeg" ffmpeg ffprobe
+  pin FFMPEG_SHA256 "$FFMPEG"
   cat >"$BATS_TEST_TMPDIR/bin/mksquashfs" <<'FAKE'
 #!/bin/sh
 cp -R "$1" "$PACKED" && echo squashfs >"$2"
@@ -86,7 +94,7 @@ serve_runtime() {
 }
 
 # Packs, moves the result to $APP, a path with a space, and puts a server in it that says how it was
-# started: its process, the FERROFIN_* variables and each argument.
+# started: its process, the FERROFIN_* variables, PATH and each argument.
 started_app() {
   packable
   "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
@@ -96,6 +104,7 @@ started_app() {
 #!/bin/sh
 echo "pid $$"
 env | grep '^FERROFIN_'
+echo "PATH=$PATH"
 for arg; do echo "<$arg>"; done
 FAKE
 }
@@ -122,30 +131,38 @@ pin() {
   cmp RUNTIME-NOTICES.txt "$REPO/contrib/appimage/RUNTIME-NOTICES.txt"
 }
 
-@test "the AppImage holds the binary, the web client, what a desktop needs and every notice" {
+@test "the AppImage holds the binary, the web client, ffmpeg, what a desktop needs and every notice" {
   packable
+  umask 077
   run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   [ "$status" -eq 0 ]
   cmp "$BIN" "$PACKED/usr/bin/ferrofin-server"
   [ -x "$PACKED/usr/bin/ferrofin-server" ]
   [ -x "$PACKED/AppRun" ]
   diff -r "$WEB" "$PACKED/usr/share/ferrofin/web"
+  diff -r "$BATS_TEST_TMPDIR/ffmpeg" "$PACKED/usr/lib/jellyfin-ffmpeg"
+  # Root owns what is packed, whatever the umask it was packed under: everyone else has to reach it.
+  for path in usr usr/lib/jellyfin-ffmpeg usr/lib/jellyfin-ffmpeg/ffmpeg usr/lib/jellyfin-ffmpeg/ffprobe; do
+    [ "$(stat -c %a "$PACKED/$path")" = 755 ]
+  done
   [ "$PACKED/.DirIcon" -ef "$PACKED/ferrofin.png" ]
   grep -qx "X-AppImage-Version=${VERSION_LINE##* }" "$PACKED/ferrofin.desktop"
   cmp "$REPO/LICENSE" "$PACKED/usr/share/doc/ferrofin/LICENSE"
   cmp "$REPO/contrib/debian/copyright" "$PACKED/usr/share/doc/ferrofin/copyright"
   cmp "$TREE/target/THIRD-PARTY-NOTICES.txt" "$PACKED/usr/share/doc/ferrofin/THIRD-PARTY-NOTICES.txt"
   cmp "$REPO/contrib/appimage/RUNTIME-NOTICES.txt" "$PACKED/usr/share/doc/ferrofin/RUNTIME-NOTICES.txt"
+  cmp "$REPO/contrib/appimage/FFMPEG-NOTICES.txt" "$PACKED/usr/share/doc/ferrofin/FFMPEG-NOTICES.txt"
 }
 
-@test "the start script serves the web client beside it, and sets nothing else" {
+@test "the start script serves the web client beside it, puts its ffmpeg first on PATH, and sets nothing else" {
   started_app
   ln -s "$APP/AppRun" "$BATS_TEST_TMPDIR/ferrofin"
   for start in "$APP/AppRun" "$BATS_TEST_TMPDIR/ferrofin"; do
     run env -i PATH="$PATH" "$start"
     [ "$status" -eq 0 ]
-    [ "${#lines[@]}" -eq 2 ]
+    [ "${#lines[@]}" -eq 3 ]
     [ "${lines[1]}" = "FERROFIN_WEB_DIR=$APP/usr/share/ferrofin/web" ]
+    [ "${lines[2]}" = "PATH=$APP/usr/lib/jellyfin-ffmpeg:$PATH" ]
   done
   # Empty is unset, as it is to the server.
   run env -i PATH="$PATH" FERROFIN_WEB_DIR= "$APP/AppRun"
@@ -157,11 +174,11 @@ pin() {
   run env -i PATH="$PATH" FERROFIN_WEB_DIR="/my web" "$APP/AppRun" --data-dir "/my data" "" "*"
   [ "$status" -eq 0 ]
   [ "${lines[1]}" = "FERROFIN_WEB_DIR=/my web" ]
-  [ "${lines[2]}" = "<--data-dir>" ]
-  [ "${lines[3]}" = "</my data>" ]
-  [ "${lines[4]}" = "<>" ]
-  [ "${lines[5]}" = "<*>" ]
-  [ "${#lines[@]}" -eq 6 ]
+  [ "${lines[3]}" = "<--data-dir>" ]
+  [ "${lines[4]}" = "</my data>" ]
+  [ "${lines[5]}" = "<>" ]
+  [ "${lines[6]}" = "<*>" ]
+  [ "${#lines[@]}" -eq 7 ]
 }
 
 @test "the server replaces the start script, so a signal to the process started reaches it" {
@@ -190,7 +207,7 @@ pin() {
   cmp "$SERVED/runtime-x86_64" "$XDG_CACHE_HOME/ferrofin-appimage/runtime-x86_64-$TAG"
 }
 
-@test "a source archive with another checksum is refused, and nothing is packed" {
+@test "a source or ffmpeg archive with another checksum is refused, and nothing is packed" {
   packable
   # In the order they are fetched: a good one is cached and would not be asked for again.
   echo "tampered" >"$RUNTIME_SOURCE"
@@ -202,6 +219,11 @@ pin() {
   run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
   [ "$status" -eq 1 ]
   [[ "$output" == *"/${LIBFUSE##*/} does not have the pinned SHA-256"* ]]
+  echo "libfuse source" >"$LIBFUSE"
+  echo "tampered" >>"$FFMPEG"
+  run "$TREE/scripts/appimage.sh" "$BIN" "$WEB" "$DIST"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"/${FFMPEG##*/} does not have the pinned SHA-256"* ]]
   [ ! -e "$PACKED" ]
   [ ! -e "$DIST" ]
 }
@@ -238,10 +260,12 @@ pin() {
   [ ! -e "$DIST" ]
 }
 
-@test "the runtime's notices name the pinned runtime and libfuse" {
+@test "the notices name the pinned runtime, libfuse and ffmpeg" {
   grep -q "^  type2-runtime  *$TAG " "$TREE/contrib/appimage/RUNTIME-NOTICES.txt"
   grep -q "^  libfuse  *$(sed -n 's/^LIBFUSE_VERSION=//p' "$TREE/scripts/appimage.sh") " \
     "$TREE/contrib/appimage/RUNTIME-NOTICES.txt"
+  grep -q "/archive/refs/tags/v$(sed -n 's/^FFMPEG_VERSION=//p' "$TREE/scripts/appimage.sh").tar.gz$" \
+    "$TREE/contrib/appimage/FFMPEG-NOTICES.txt"
 }
 
 @test "a runtime download with another checksum is refused and nothing is packed" {

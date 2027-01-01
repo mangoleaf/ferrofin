@@ -58,8 +58,8 @@ B=squashfs-root/usr/bin/ferrofin-server
 cargo audit bin --max-binary-size "$(stat -c %s "$B")" "$B"
 ```
 
-cargo-audit does not see the AppImage's own runtime, the small program that mounts it:
-[`docs/SUPPLY_CHAIN.md`](docs/SUPPLY_CHAIN.md) records what is known about that.
+cargo-audit does not see the AppImage's own runtime, the small program that mounts it, or the ffmpeg it
+carries: [`docs/SUPPLY_CHAIN.md`](docs/SUPPLY_CHAIN.md) records what is known about both.
 
 An advisory in [`deny.toml`](deny.toml)'s `ignore` list is expected in the output:
 unmaintained and unsound notices appear as warnings, a vulnerability as an error that

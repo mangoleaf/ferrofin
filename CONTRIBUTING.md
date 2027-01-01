@@ -98,8 +98,9 @@ The image and the AppImage also carry jellyfin-web, whose build (`Dockerfile`, `
 adds its `LICENSE` and the address of its source, `SOURCE.txt`, to the directory they serve.
 The AppImage also carries the notices of the AppImage runtime and the libraries linked into it, in
 `contrib/appimage/RUNTIME-NOTICES.txt`, written by hand. Moving the runtime's pin in
-`scripts/appimage.sh` updates it too, as that script's header says, and `scripts/tests/appimage.bats`
-fails while the two name different releases of the runtime or of libfuse.
+`scripts/appimage.sh` updates it too, as that script's header says. The notices of its ffmpeg are in
+`contrib/appimage/FFMPEG-NOTICES.txt`, which `scripts/ffmpeg-notices.sh` writes: run it when that pin moves.
+`scripts/tests/appimage.bats` fails while either file names another release than the script pins.
 
 **Dependency cooldown.** `.cargo/config.toml` holds Cargo's dependency cooldown:
 `cargo update`, and resolving a newly added dependency, never pick a crate version published

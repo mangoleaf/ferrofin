@@ -69,6 +69,12 @@ from.
    one is out, read what changed in it and in the libfuse and squashfuse it links; a security fix
    that reaches an AppImage of ours moves the pin before the release, as the script's header
    describes. `docs/SUPPLY_CHAIN.md` says which known advisories do not reach one.
+
+   **And its ffmpeg**, Jellyfin's portable build of jellyfin-ffmpeg (the same script pins its release).
+   The image and the `.deb` take the newest jellyfin-ffmpeg from Jellyfin's apt repository on their own;
+   the AppImage keeps its pin. When the same job warns that a newer release of the same major version is
+   out (by hand, `gh release list -R jellyfin/jellyfin-ffmpeg --exclude-pre-releases`), move the pin
+   before the release, as the script's header describes.
 2. **Freeze and measure the release branch.** PRs are not benchmarked individually, so this
    is the only performance gate.
 
@@ -320,12 +326,13 @@ from.
    skill collects every commit and merged PR since the previous final tag, drafts notes by
    area with each PR linked, and on approval edits the Release and publishes it. Do this
    after the verification below and before announcing the release.
-   When `appimage`, which packs the x86_64 tarball's binary and the image's web client and then starts
-   the result, fails, the Release is created all the same, without an AppImage, and the placeholder
-   notes start with a line saying so. To add it while the Release is still a draft, delete the draft
-   first (`gh release delete vX.Y.Z`, which keeps the tag; copy its notes if they are already
-   written), then re-run the failed job: `github-release` runs again after it and creates a new draft.
-   Otherwise release without it, and keep that line in the real notes.
+   When `appimage`, which packs the x86_64 tarball's binary, the image's web client and jellyfin-ffmpeg,
+   then starts the result and encodes a second of video with it, fails, the Release is created all the
+   same, without an AppImage, and the placeholder notes start with a line saying so. To add it while
+   the Release is still a draft, delete the draft first (`gh release delete vX.Y.Z`, which keeps the
+   tag; copy its notes if they are already written), then re-run the failed job: `github-release` runs
+   again after it and creates a new draft. Otherwise release without it, and keep that line in the real
+   notes.
 5. **Record the results** after the tag, so the record never moves the frozen head: attach
    the benchmark gate's `report.md` files (A/B, scan, endpoints, PostgreSQL and, when it was run, ramp) to the release
    PR (release branch → `main`), or to the GitHub Release for a patch release from `main`, and

@@ -122,6 +122,16 @@ the one `scripts/appimage.sh` appended to it: whoever can change that image can 
 it. No dated runtime release has a newer squashfuse yet. RELEASE.md's first step looks for one before a version
 is tagged.
 
+The AppImage's ffmpeg and ffprobe are prebuilt too, and no cargo tool sees them. They are the portable build of
+jellyfin-ffmpeg `8.1.4-1`, which Jellyfin's own build publishes on GitHub. `scripts/appimage.sh` pins the archive's
+SHA-256 (`76c57d49…f3d55`, the digest GitHub's release page reports for the asset). The release carries no
+signature and no build attestation, so that digest shows the file is the one published there, and nothing about how
+it was built. Some forty libraries are built into them;
+[`contrib/appimage/FFMPEG-NOTICES.txt`](../contrib/appimage/FFMPEG-NOTICES.txt) lists each with the commit that
+build takes. Their advisories were not checked one by one. Ferrofin follows Jellyfin's releases for their fixes, as
+the image and the `.deb` do through Jellyfin's apt repository: RELEASE.md's first step moves the pin to the newest
+one before a version is tagged.
+
 - **Published source against upstream.** For each crate, the commit recorded in its `.cargo_vcs_info.json` was
   fetched from the upstream repository and compared with the published source (`src/`, `build.rs`, tests, benches,
   examples). Nothing differs and nothing exists only in the published crate, apart from cargo's own `.cargo-ok`
