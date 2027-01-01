@@ -75,6 +75,37 @@ RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.li
  && apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false curl gnupg \
  && rm -rf /var/lib/apt/lists/*
 
+# ── slim runtime rootfs ─────────────────────────────────────────────────
+# What the server never runs at run time goes before the rootfs is copied into
+# the scratch image as one layer: the base's apt, perl and coreutils, the 7z
+# wrapper scripts, and the runtime's docs, man pages and locales.
+# /var/lib/dpkg/status stays: it is the OS package inventory image scanners
+# read. Kept: glibc with its gconv tables, ffmpeg's libraries, the CA bundle,
+# zoneinfo, the fonts libass falls back on, /bin/sh (dash, the shebang of a
+# script RecordingPostProcessor) and tar (kubectl cp streams through it).
+# ffmpeg, ffprobe and 7z are the only programs the server runs; 7z is found as
+# /usr/lib/7zip/7z on PATH because it loads 7z.so and Codecs/ from the
+# directory it is run from. Applies to a locally built runtime and to CI's
+# prebuilt one alike.
+FROM ${RUNTIME_IMAGE} AS runtime-slim
+RUN rm -f /usr/lib/7zip/7za /usr/lib/7zip/7zr /usr/lib/7zip/7zCon.sfx \
+ && useradd --uid 1000 --user-group --home-dir /data --no-create-home \
+      --shell /usr/sbin/nologin ferrofin \
+ && mkdir -p /data && chown ferrofin:ferrofin /data \
+ && rm -rf /var/lib/apt /var/lib/dpkg/info /var/lib/dpkg/triggers \
+      /var/lib/dpkg/updates /var/lib/dpkg/alternatives /var/cache /var/log \
+      /usr/share/doc /usr/share/man /usr/share/info /usr/share/locale \
+      /usr/share/i18n /usr/share/perl5 /usr/share/perl /usr/share/lintian \
+      /usr/share/terminfo /usr/share/bash-completion \
+      /usr/lib/*/perl-base /usr/lib/apt /usr/lib/dpkg /usr/lib/locale \
+      /usr/lib/systemd /usr/lib/*/security /usr/lib/tmpfiles.d \
+      /etc/apt /etc/dpkg /etc/pam.d /etc/security /etc/skel \
+      /etc/cron.daily /etc/logrotate.d /etc/update-motd.d /etc/selinux /etc/systemd \
+ && mkdir -p /var/cache/fontconfig && chown ferrofin:ferrofin /var/cache/fontconfig \
+ && rm -rf /usr/sbin /usr/libexec \
+ && mv /usr/bin/tar /usr/local/bin/tar \
+ && find /usr/bin -mindepth 1 ! -name dash ! -name sh -delete
+
 # ── prebuilt-or-local indirection ───────────────────────────────────────
 FROM ${WEB_IMAGE} AS web
 
@@ -109,14 +140,22 @@ COPY . .
 # which ferrofin-health's build.rs treats as unset → crate version fallback).
 ARG SERVICE_VERSION=
 ENV FERROFIN_GIT_DESCRIBE=${SERVICE_VERSION}
-# Strip the container binary while leaving local profiling builds unchanged (the record survives).
-# What the image ships must link the pinned libjpeg-turbo, whatever the environment offered.
-RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo auditable build --locked --release -p ferrofin-server \
+# [profile.release] (Cargo.toml) strips the binary and runs thin LTO; what the image
+# ships must link the pinned libjpeg-turbo, whatever the environment offered.
+RUN cargo auditable build --locked --release -p ferrofin-server \
  && scripts/libjpeg-turbo.sh --check target/release/ferrofin-server
 RUN scripts/third-party-notices.sh
 
 # ── runtime ─────────────────────────────────────────────────────────────
-FROM ${RUNTIME_IMAGE}
+# The slim rootfs and the binaries as one scratch image: no base layer, no
+# package database, no shell. Run as a fixed non-root UID (1000, the
+# conventional first-user id media containers standardize on). runtime-slim
+# created the user and chowned /data BEFORE the VOLUME declaration, so
+# anonymous volumes inherit the ownership; bind mounts are the operator's job —
+# chown them to 1000:1000 or override with `docker run --user`.
+FROM scratch
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/lib/7zip:/usr/sbin:/usr/bin:/sbin:/bin
+COPY --from=runtime-slim / /
 COPY --from=build /src/target/release/ferrofin-server /usr/local/bin/ferrofin-server
 COPY --from=web /dist /usr/share/ferrofin/web
 # The licenses of the binary: Ferrofin's own and the third-party code it is built from.
@@ -129,13 +168,6 @@ ENV SERVICE_VERSION=$SERVICE_VERSION
 # would shadow anything baked under it.
 ENV FERROFIN_DATA_DIR=/data FERROFIN_BIND_ADDR=0.0.0.0 FERROFIN_PORT=8096 \
     FERROFIN_WEB_DIR=/usr/share/ferrofin/web
-# Run as a fixed non-root UID (1000, the conventional first-user id media
-# containers standardize on). /data is chowned BEFORE the VOLUME declaration so
-# anonymous volumes inherit the ownership; bind mounts are the operator's job —
-# chown them to 1000:1000 or override with `docker run --user`.
-RUN useradd --uid 1000 --user-group --home-dir /data --no-create-home \
-      --shell /usr/sbin/nologin ferrofin \
- && mkdir -p /data && chown ferrofin:ferrofin /data
 USER ferrofin
 # The commit the image was built from, for gates/run to check before it measures anything:
 # docker build --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" -t <image> .

@@ -219,8 +219,8 @@ jobs:
           # libx264), never Debian's — owner rule.
           docker exec smoke ffmpeg -version | head -1 | tee ffmpeg.txt
           grep -qi jellyfin ffmpeg.txt || { echo "ffmpeg in the image is not jellyfin-ffmpeg"; exit 1; }
-          docker exec smoke test -s /usr/share/doc/ferrofin/THIRD-PARTY-NOTICES.txt \
-            || { echo "the image ships no third-party notices"; exit 1; }
+          docker cp smoke:/usr/share/doc/ferrofin/THIRD-PARTY-NOTICES.txt notices.txt
+          test -s notices.txt || { echo "the image ships no third-party notices"; exit 1; }
           docker rm -f smoke
       # Upgrade check: a populated install of the PREVIOUS release and of v1.0.0, the oldest,
       # must keep its user data under this one. v1.0.0 shipped with a modified released
