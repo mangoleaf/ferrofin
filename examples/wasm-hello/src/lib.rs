@@ -26,8 +26,8 @@ wit_bindgen::generate!({
 
 use ferrofin::plugin::host;
 use ferrofin::plugin::types::{
-    CreditedPerson, ItemQuery, ItemScope, LogLevel, PageAccess, TaskContinuation, TaskTrigger,
-    Weekday, WeeklyTime,
+    CreditedPerson, ItemQuery, ItemScope, LikeChange, LogLevel, MessageTarget, PageAccess,
+    TaskContinuation, TaskTrigger, UserDataUpdate, Weekday, WeeklyTime,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 // PluginDescriptor/TaskDescriptor/ItemSummary/MetadataRequest/MetadataResult are hoisted to
@@ -125,15 +125,18 @@ impl Guest for HelloPlugin {
     fn declared_access() -> Vec<String> {
         // All the host lets this plugin do beyond what every plugin may: the
         // analyze task reads the library, writes a segment and puts a link on
-        // item pages, the `/around` page reads a poster, and the `/people` page
-        // lists users and what they play. The pages need no group for the
-        // rest, as they read for whoever asks.
+        // item pages, the `/around` page reads a poster, the `/people` page
+        // lists users and what they play, and the `/seen` page writes a watch
+        // state and sends a message. The pages need no group for the rest, as
+        // they read for whoever asks.
         [
             "library-background",
             "media-content",
             "users",
             "now-playing",
             "page-rules",
+            "watch-state-write",
+            "messages",
         ]
         .map(str::to_owned)
         .to_vec()
@@ -271,6 +274,16 @@ impl Guest for HelloPlugin {
                     }
                 }
             }
+            // Records that the caller watched and liked an item
+            // (`?id=…&on=2025-03-01`), and tells them so on their devices. The
+            // host refuses an item they may not open and a day still to come.
+            ("POST", "/seen") => match record_seen(&request) {
+                Ok(devices) => json_response(200, &format!("{{\"devices\":{devices}}}")),
+                Err(refusal) => {
+                    host::log(LogLevel::Debug, &format!("not recorded: {refusal}"));
+                    json_response(403, "{\"error\":\"not recorded\"}")
+                }
+            },
             _ => json_response(404, "{\"error\":\"not found\"}"),
         }
     }
@@ -719,6 +732,28 @@ fn describe_people() -> Result<String, String> {
         ));
     }
     Ok(text)
+}
+
+/// Records a watched item for whoever asks, and returns how many of their
+/// devices were told.
+fn record_seen(request: &PluginRequest) -> Result<u32, String> {
+    let user = request.user_id.clone().ok_or("no user asks")?;
+    let field = |name: &str| {
+        let mut pairs = request.query.split('&').filter_map(|pair| pair.split_once('='));
+        pairs.find(|(key, _)| *key == name).map(|(_, value)| value.to_owned())
+    };
+    let item = field("id").ok_or("no id")?;
+    // Nothing is worked out from `played`: the date and the count go with it.
+    let update = UserDataUpdate {
+        played: Some(true),
+        favorite: None,
+        playback_position_ticks: Some(0),
+        last_played_date: field("on"),
+        play_count: Some(1),
+        likes: Some(LikeChange::Like),
+    };
+    host::set_user_data(&user, &item, &update)?;
+    host::send_message(&MessageTarget::User(user), "Recorded", "It is marked as watched", 5)
 }
 
 /// A series' episodes, read page by page. The host answers and counts only

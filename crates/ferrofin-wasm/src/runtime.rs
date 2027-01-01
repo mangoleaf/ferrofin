@@ -445,6 +445,8 @@ pub struct InstanceSpec {
     pub egress: Arc<crate::capabilities::EgressPolicy>,
     /// The plugin's access groups (empty until they are read).
     pub groups: crate::access::Groups,
+    /// The messages the plugin sent lately.
+    pub sent: Arc<crate::messages::Sent>,
     /// The operator-configured total state cap, in bytes.
     pub state_total_cap: usize,
     /// The operator-configured lyric/subtitle write cap, in bytes.
@@ -486,6 +488,7 @@ impl InstanceSpec {
             call_deadline: std::time::Instant::now(), // placeholder; armed below
             caller: Caller::Nobody,
             groups: self.groups.clone(),
+            sent: Arc::clone(&self.sent),
             wasi: HostState::empty_wasi(),
             table: wasmtime::component::ResourceTable::new(),
         };

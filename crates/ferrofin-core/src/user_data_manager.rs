@@ -1867,6 +1867,7 @@ impl UserDataManager for FerrofinUserDataManager {
             user_id,
             item_id,
             user_data,
+            false,
             UserDataSaveReason::UpdateUserData,
         )
         .await
@@ -1877,6 +1878,7 @@ impl UserDataManager for FerrofinUserDataManager {
         user_id: Uuid,
         item_id: Uuid,
         user_data: &UpdateUserItemDataDto,
+        clear_likes: bool,
         reason: UserDataSaveReason,
     ) -> Result<(), ServiceError> {
         // Preserve the source comparisons, including its NaN behavior.
@@ -1903,9 +1905,9 @@ impl UserDataManager for FerrofinUserDataManager {
             if let Some(v) = user_data.is_favorite {
                 row.is_favorite = v;
             }
-            if let Some(likes) = user_data.likes {
-                row.likes = Some(likes);
-                row.rating = Some(if likes { 10.0 } else { 1.0 });
+            if user_data.likes.is_some() || clear_likes {
+                row.likes = user_data.likes;
+                row.rating = user_data.likes.map(|likes| if likes { 10.0 } else { 1.0 });
             }
             if let Some(v) = user_data.played {
                 row.played = v;
@@ -4829,6 +4831,7 @@ mod tests {
                 user,
                 item,
                 &favorite_dto(),
+                false,
                 UserDataSaveReason::UpdateUserRating,
             )
             .await
@@ -5064,6 +5067,7 @@ mod tests {
                 user,
                 item,
                 &favorite_dto(),
+                false,
                 UserDataSaveReason::UpdateUserRating,
             ),
         )
@@ -5415,6 +5419,7 @@ mod tests {
                         user,
                         item,
                         &favorite_dto(),
+                        false,
                         UserDataSaveReason::UpdateUserRating,
                     )
                     .await
@@ -5634,6 +5639,7 @@ mod tests {
                 user,
                 item,
                 &favorite_dto(),
+                false,
                 UserDataSaveReason::UpdateUserRating,
             ),
         )

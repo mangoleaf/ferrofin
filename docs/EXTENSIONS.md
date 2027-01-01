@@ -574,6 +574,8 @@ for [the people](#people) follow it too:
 | An administrator's, or one with an API key | Everything. |
 | A task, an event, a library scan or a metadata lookup | Everything its [declared access](#declared-access) covers: it acts for the server, not for a person. |
 
+`set-user-data` is stricter: in every row, the user it names must be able to open the item.
+
 The limit is on the calls, not on what the plugin remembers. A plugin can store what a task
 or an administrator's request read (`set-state`, or its own memory) and show it to someone
 else later, so a page that answers from such a store must not be given titles or item details:
@@ -595,8 +597,8 @@ artwork wherever the library's settings enable it.
 | `library-background` | Reading the whole library, and any user's view of it, while no user is asking: `query-items`, `next-up`, `item-details`, `media-info`, `item-segments`, `item-lyrics`, `item-containers`, `container-items`, `similar-items` and `libraries` in a task, an event, a scan or a metadata lookup. Analyzing items (`scan-targets`). Being asked for the metadata of every item without being a named provider (`provider-info`). The `LibraryChanged` event: the ids of the items added, updated and removed. |
 | `users` | The names and ids of the server's users (`users`). The `AuthenticationSucceeded` event: who signed in, on which device, from where. The `AuthenticationFailed` event: the name a refused sign-in tried. The `UserUpdated` event: the id of a user whose name or permissions were changed. The events `UserCreated`, `UserPasswordChanged`, `UserLockedOut` and `UserDeleted`: that user's id and name. The `UserDataSaved` event: what any user marks as watched, a favorite or liked, and starts or finishes watching. |
 | `now-playing` | What is playing and who plays it (`now-playing`). The events `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`, `SessionStarted` and `SessionEnded`. |
-| `watch-state-write` | `set-user-data`: marking an item watched, a favorite, or partly watched. |
-| `messages` | Nothing yet. |
+| `watch-state-write` | `set-user-data`: marking an item watched, liked, a favorite, or partly watched. |
+| `messages` | `send-message`: [messages on people's devices](#messages). |
 | `own-lists` | `create-collection` and `update-collection`: collections the plugin made. |
 | `page-rules` | `set-item-links`: [links on item pages](#item-links). |
 | `web-scripts` | `web-transforms`: changing the web client for every user. |
@@ -972,11 +974,31 @@ so no plugin code runs when somebody opens a page.
 - It needs the group `page-rules`. A plugin sets its links in a task, an event or a signed-in
   person's request, not while it loads.
 
+<a id="messages"></a>
+**Messages (`send-message`)** — a plugin built against 0.6.0 can show a short text on people's
+devices: on those of one user, or on every device that plays something now. It returns how many
+devices took it.
+
+- Ferrofin puts the plugin's name in front of the title and of the text, so a message cannot pose as
+  the server's. Both, because some apps show only one: the web client's popup leaves the title out.
+  A plugin whose name has no letter or digit cannot send any.
+- It is plain text on one line: line breaks become spaces, and the web client shows markup as it is
+  written. The title is cut at 100 characters and the text at 500. An empty text is an error.
+- It is asked to stay for 3 to 30 seconds. The web client shows its popup for 3 whatever it is asked.
+- Only devices connected now whose app takes remote control and shows messages get it. Nothing is kept
+  for later.
+- A plugin sends at most 30 messages a minute; the next is an error.
+- During a signed-in user's web request it reaches only that user.
+- It needs the group `messages`.
+
 **Scoped writes (the 0.5 write family)** — all collaborator-armed, denied during load,
 and size-capped:
 
-- **`set-user-data`** — updates played/favorite/resume-position for a named user+item;
-  during a user's web request, only that user's.
+- **`set-user-data`** — updates a named user's watch state for an item that user may open: played,
+  favorite and resume position, and since 0.6.0 when they last played it, how often, and whether they
+  like it (`like`, `dislike` or `clear`). During a user's web request, only that user's. A field left
+  out keeps its value, and none is worked out from another: `played` alone sets no date and no count.
+  A date still to come is refused.
   TRUST NOTE: elsewhere this mutates **real watch state for ANY user** — the strongest
   write a plugin has (it exists for scrobble-sync plugins like Trakt). Each plugin call that
   writes logs one info line with the plugin named and the number of writes, and each
@@ -1063,8 +1085,9 @@ within that it reads the library without a group: for an administrator, all of i
   favorite or left unfinished, including from before it was installed. Without a group,
   `caller-limits` tells a page whether the person asking has library, rating or tag limits: enough
   to guess that an account is a child's.
-- **Changes to your data.** Any user's watched state, favorites and resume position
-  (`watch-state-write`); an item's metadata (its title, dates, cast and parental rating among it),
+- **Changes to your data.** Any user's watched state, favorites, likes, resume position, play counts
+  and dates (`watch-state-write`), for the items that user may open; an item's metadata (its title,
+  dates, cast and parental rating among it),
   its [artwork](#plugin-artwork) of any type, and the photo and external ids of the people in its cast, when a refresh asks the
   plugin for them (a named provider is asked in the libraries whose settings enable it; one that
   names no provider is asked for the metadata of every item, which needs `library-background`);
@@ -1077,6 +1100,11 @@ within that it reads the library without a group: for an administrator, all of i
   look like a site you know and lead to another. Whoever follows one tells that site their address, the
   item's external id and anything else the plugin wrote into the link, such as something it read. Links
   may lead to any host, whatever egress the plugin declares. They run nothing in the page.
+- **Messages on people's devices** (`messages`). A plugin can put a text of its choice on the screen of
+  any user who is connected, up to 30 times a minute. Each starts with the plugin's name, which the
+  plugin chose, and may ask for anything, such as to open a site: it runs nothing and has no link to
+  press. The count it gets back tells the plugin whether a user is connected, and how many devices
+  play something.
 - **When it runs** (without a group). A task can come with a [schedule](#tasks), so a plugin you never
   started by hand runs by itself, from the first start of the server with it, and uses what it has
   access to then. A long task may go on for as long as it says it moves on. The schedule is on the

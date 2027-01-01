@@ -18,14 +18,18 @@ use common::{
 };
 
 const USER: Uuid = Uuid::from_u128(0xCA11);
-const ITEM: Uuid = Uuid::from_u128(0xF11);
+/// The stub library's one movie.
+const ITEM: Uuid = Uuid::from_u128(0xaaaa_aaaa_bbbb_cccc_dddd_eeee_eeee_ff01);
 
 /// `fixture` with a task that marks [`ITEM`] as [`USER`]'s favorite.
 fn writing_favorite(fixture: &str) -> String {
     let prelude = r#"
   (type $host-interface (instance
+    (type $like0 (enum "like" "dislike" "clear"))
+    (export "like-change" (type $like (eq $like0)))
     (type $update0 (record (field "played" (option bool)) (field "favorite" (option bool))
-      (field "playback-position-ticks" (option s64))))
+      (field "playback-position-ticks" (option s64)) (field "last-played-date" (option string))
+      (field "play-count" (option u32)) (field "likes" (option $like))))
     (export "user-data-update" (type $update (eq $update0)))
     (type $write (func (param "user-id" string) (param "item-id" string) (param "update" $update)
       (result (result (error string)))))
@@ -46,19 +50,19 @@ fn writing_favorite(fixture: &str) -> String {
   (core instance $host-lowered (export "write" (func $write)))
 "#;
     let imports = r#"(core module $m
-    (import "host" "write" (func $write (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i64 i32)))
+    (import "host" "write" (func $write (param i32 i32)))
     (import "mem" "memory" (memory 1)) (export "memory" (memory 0))"#;
     let task = format!(
         r#"(data (i32.const 2300) "{USER}{ITEM}")
+    ;; user-id, item-id and the update, favorite set, as one record.
+    (data (i32.const 2400) "\fc\08\00\00\24\00\00\00\20\09\00\00\24\00\00\00\00\00\01\01")
     ;; run-task: "#
     );
     // Its answer lands at 2208, a tag first.
     let write = ";; 'f'av
       (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 102))
         (then
-          (call $write (i32.const 2300) (i32.const 36) (i32.const 2336) (i32.const 36)
-            (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 1) (i32.const 0) (i64.const 0)
-            (i32.const 2208))
+          (call $write (i32.const 2400) (i32.const 2208))
           (if (i32.load8_u (i32.const 2208)) (then unreachable))
           (i32.store (i32.const 768) (i32.const 0))
           (i32.store (i32.const 772) (i32.const 0))

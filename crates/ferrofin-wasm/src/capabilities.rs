@@ -1877,7 +1877,8 @@ pub(crate) fn parse_uuid(what: &str, raw: &str) -> Result<Uuid, String> {
 /// see the WIT trust note).
 ///
 /// # Errors
-/// Invalid ids or a manager failure, as the guest-visible string.
+/// Invalid ids, a date that is none or is to come, a play count beyond what is
+/// stored, or a manager failure, as the guest-visible string.
 pub fn set_user_data(
     cx: &Collaborators,
     plugin_name: &str,
@@ -1885,6 +1886,7 @@ pub fn set_user_data(
     item_id: &str,
     update: &crate::bindings::types::UserDataUpdate,
 ) -> Result<(), String> {
+    use crate::bindings::types::LikeChange;
     let uid = parse_uuid("user-id", user_id)?;
     let iid = parse_uuid("item-id", item_id)?;
     tracing::debug!(
@@ -1894,19 +1896,40 @@ pub fn set_user_data(
         played = ?update.played,
         favorite = ?update.favorite,
         position = ?update.playback_position_ticks,
+        last_played = ?update.last_played_date,
+        play_count = ?update.play_count,
+        likes = ?update.likes,
         "wasm plugin writes user data"
     );
+    let watched = |text: &String| match crate::answered_date(text) {
+        None => Err("last-played-date is not an ISO-8601 date".to_owned()),
+        Some(date) if date > chrono::Utc::now() => {
+            Err("last-played-date is in the future".to_owned())
+        }
+        Some(date) => Ok(date),
+    };
+    let last_played_date = update.last_played_date.as_ref().map(watched).transpose()?;
+    let play_count = update.play_count.map(i32::try_from).transpose();
     let dto = ferrofin_model::dto::UpdateUserItemDataDto {
         played: update.played,
         is_favorite: update.favorite,
         playback_position_ticks: update.playback_position_ticks,
+        last_played_date,
+        play_count: play_count.map_err(|_| "play-count is too large".to_owned())?,
+        likes: match update.likes {
+            Some(LikeChange::Like) => Some(true),
+            Some(LikeChange::Dislike) => Some(false),
+            Some(LikeChange::Clear) | None => None,
+        },
         ..Default::default()
     };
+    let clear_likes = update.likes == Some(LikeChange::Clear);
     // `Import`, as upstream's sync plugins save.
     let save = cx.user_data.save_user_data_with_reason(
         uid,
         iid,
         &dto,
+        clear_likes,
         ferrofin_model::entities::UserDataSaveReason::Import,
     );
     cx.handle

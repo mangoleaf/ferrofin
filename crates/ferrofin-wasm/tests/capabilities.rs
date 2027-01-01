@@ -17,7 +17,9 @@ use ferrofin_traits::media_segments::MediaSegmentManager;
 use ferrofin_wasm::access::{Caller, Group};
 use ferrofin_wasm::bindings::HostState;
 use ferrofin_wasm::bindings::host::Host as _;
-use ferrofin_wasm::bindings::types::{self, HttpRequest, ItemQuery, ItemScope, MediaSegment};
+use ferrofin_wasm::bindings::types::{
+    self, HttpRequest, ItemQuery, ItemScope, MediaSegment, MessageTarget,
+};
 use ferrofin_wasm::capabilities::{
     Collaborators, MAX_FILTER_VALUES, MAX_QUERY_ROWS, http_fetch, query_items, set_state,
     write_media_segments,
@@ -1058,6 +1060,11 @@ impl TwoLibraries {
 
         let mut cx = collaborators(library, Arc::new(RecordingSegments::default()));
         cx.users = users;
+        let config = common::server_configuration().await;
+        cx.user_data = Arc::new(ferrofin_core::FerrofinUserDataManager::new(
+            db.clone(),
+            config,
+        ));
         cx.linked_children = Arc::new(links);
         let items = ferrofin_core::FerrofinItemRepository::new(
             db.clone(),
@@ -1221,11 +1228,7 @@ const ITEM_CALLS: [(&str, Needs, HostCall); 19] = [
         |host, _, _, item| host.extract_subtitle_track(item, 0).map(drop),
     ),
     ("set-user-data", Needs::Nothing, |host, _, user, item| {
-        let update = types::UserDataUpdate {
-            played: Some(true),
-            favorite: None,
-            playback_position_ticks: None,
-        };
+        let update = common::watched();
         host.set_user_data(user.to_owned(), item, update)
     }),
     ("write-lyrics", Needs::Permission, |host, _, _, item| {
@@ -1276,7 +1279,7 @@ enum Needs {
 }
 
 /// The host functions that name no item but reach the library or its users.
-const LIBRARY_READS: [(&str, HostCall); 5] = [
+const LIBRARY_READS: [(&str, HostCall); 6] = [
     ("query-items", |host, _, _, item| {
         let query = ItemQuery {
             ids: vec![item],
@@ -1292,6 +1295,11 @@ const LIBRARY_READS: [(&str, HostCall); 5] = [
     }),
     ("users", |host, _, _, _| host.users().map(drop)),
     ("now-playing", |host, _, _, _| host.now_playing().map(drop)),
+    ("send-message", |host, _, user, _| {
+        let to = MessageTarget::User(user.to_owned());
+        host.send_message(to, String::new(), "hi".to_owned(), 5)
+            .map(drop)
+    }),
 ];
 
 /// The access group a function of the tables above needs.
@@ -1304,6 +1312,7 @@ fn group_for(function: &str) -> Group {
         "users" => Group::Users,
         "now-playing" => Group::NowPlaying,
         "set-user-data" => Group::WatchStateWrite,
+        "send-message" => Group::Messages,
         "create-collection" | "update-collection" => Group::OwnLists,
         _ => Group::MediaContent,
     }
@@ -1390,6 +1399,85 @@ async fn a_users_request_opens_only_what_the_user_may() {
         })
         .await;
     assert!(answers.is_empty(), "{answers:#?}");
+}
+
+/// A watch state is written only for an item its user may open, whoever the
+/// plugin acts for, and keeps what the write does not name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_state_is_written_for_what_its_user_may_open() {
+    let server = TwoLibraries::new().await;
+    let viewer: Uuid = server.user.parse().unwrap();
+    let item: Uuid = server.ids["Visible"].parse().unwrap();
+    let stored = async || {
+        let user_data = &server.cx.get().unwrap().user_data;
+        let stored = user_data.get_user_data_dto(item, viewer).await.unwrap();
+        let stored = stored.unwrap();
+        let date = stored.last_played_date.map(|date| date.to_rfc3339());
+        (stored.played, stored.play_count, date, stored.likes)
+    };
+    for caller in [
+        server.as_user(),
+        Caller::Administrator(None),
+        Caller::Background,
+    ] {
+        server
+            .acting_for(caller, move |host, ids, user| {
+                let mut write = |item: &str, change: fn(&mut types::UserDataUpdate)| {
+                    let mut update = common::watched();
+                    change(&mut update);
+                    host.set_user_data(user.to_owned(), ids[item].clone(), update)
+                };
+                for hidden in ["A hidden movie", "Restricted", "Secret"] {
+                    let refusal = format!("no such library item {}", ids[hidden]);
+                    assert_eq!(write(hidden, |_| {}), Err(refusal), "{caller:?}");
+                }
+                let set = |update: &mut types::UserDataUpdate| {
+                    update.last_played_date = Some("2025-03-01T20:15:00+02:00".to_owned());
+                    update.play_count = Some(3);
+                    update.likes = Some(types::LikeChange::Like);
+                };
+                assert_eq!(write("Visible", set), Ok(()));
+                for (bad, refusal) in [
+                    ("2999-01-01T00:00:00Z", "last-played-date is in the future"),
+                    ("yesterday", "last-played-date is not an ISO-8601 date"),
+                    ("0000-01-01", "last-played-date is not an ISO-8601 date"),
+                ] {
+                    let mut update = common::watched();
+                    update.last_played_date = Some(bad.to_owned());
+                    let item = ids["Visible"].clone();
+                    let answer = host.set_user_data(user.to_owned(), item, update);
+                    assert_eq!(answer, Err(refusal.to_owned()));
+                }
+                let mut update = common::watched();
+                update.play_count = Some(u32::MAX);
+                let item = ids["Visible"].clone();
+                let answer = host.set_user_data(user.to_owned(), item, update);
+                assert_eq!(answer, Err("play-count is too large".to_owned()));
+                assert_eq!(host.user_data_writes, 1);
+            })
+            .await;
+        let date = Some("2025-03-01T18:15:00+00:00".to_owned());
+        assert_eq!(stored().await, (true, 3, date.clone(), Some(true)));
+
+        for (likes, then) in [
+            (Some(types::LikeChange::Dislike), Some(false)),
+            (None, Some(false)),
+            (Some(types::LikeChange::Clear), None),
+        ] {
+            server
+                .acting_for(caller, move |host, ids, user| {
+                    let update = types::UserDataUpdate {
+                        played: Some(false),
+                        likes,
+                        ..common::watched()
+                    };
+                    host.set_user_data(user.to_owned(), ids["Visible"].clone(), update)
+                })
+                .await
+                .unwrap();
+            assert_eq!(stored().await, (false, 3, date.clone(), then));
+        }
+    }
 }
 
 /// `item-details` answers one entry per id, in the order asked, and nothing for
@@ -1557,11 +1645,7 @@ async fn a_users_request_acts_only_for_that_user() {
             ];
             assert_eq!(refusals, [REFUSED; 4]);
 
-            let update = types::UserDataUpdate {
-                played: Some(true),
-                favorite: None,
-                playback_position_ticks: None,
-            };
+            let update = common::watched();
             let item = ids["Visible"].clone();
             assert_eq!(
                 host.set_user_data(other, item, update).unwrap_err(),
@@ -1604,7 +1688,8 @@ async fn a_0_5_0_query_for_a_user_is_held_to_them() {
         .await;
 }
 
-/// An administrator's request, and the server's own calls, reach everything.
+/// An administrator's request, and the server's own calls, reach everything. A
+/// watch state is the exception: its user must be able to open the item.
 #[rstest::rstest]
 #[case::an_administrator(Caller::Administrator(None))]
 #[case::in_the_background(Caller::Background)]
@@ -1616,7 +1701,13 @@ async fn an_administrator_and_the_background_reach_everything(#[case] caller: Ca
             for (name, _, call) in ITEM_CALLS {
                 for item in ["Visible", "A hidden movie", "Restricted"] {
                     let answer = call(host, ids, user, ids[item].clone());
-                    assert_eq!(answer, Ok(()), "{name} on {item}");
+                    let want = match (name, item) {
+                        ("set-user-data", "A hidden movie" | "Restricted") => {
+                            Err(format!("no such library item {}", ids[item]))
+                        }
+                        _ => Ok(()),
+                    };
+                    assert_eq!(answer, want, "{name} on {item}");
                 }
             }
             let mut query = |scope| {
@@ -2462,11 +2553,7 @@ async fn an_empty_user_id_is_refused() {
         let cx = cell.get().unwrap();
         let err = next_up(cx, far_deadline(), "", 5).unwrap_err();
         assert_eq!(err, "user-id `` is not a valid UUID");
-        let update = ferrofin_wasm::bindings::types::UserDataUpdate {
-            played: Some(true),
-            favorite: None,
-            playback_position_ticks: None,
-        };
+        let update = common::watched();
         let err = set_user_data(cx, "test-plugin", "", &item, &update).unwrap_err();
         assert_eq!(err, "user-id `` is not a valid UUID");
     })
@@ -2689,16 +2776,11 @@ async fn write_family_caps_ownership_and_plumbing() {
     let state = dir.path().join("p.state.json");
 
     tokio::task::spawn_blocking(move || {
-        use ferrofin_wasm::bindings::types::UserDataUpdate;
         // set-user-data: bad ids error. (StubUserData::save_user_data records
         // nothing — the proof here is the error shape; the manager plumbing
         // is covered by the trait call compiling against the real signature,
         // and the write's count by host_impl.rs.)
-        let update = UserDataUpdate {
-            played: Some(true),
-            favorite: None,
-            playback_position_ticks: Some(123),
-        };
+        let update = common::watched();
         let err = set_user_data(&cx, "p", "junk", ITEM, &update).unwrap_err();
         assert!(err.contains("user-id"), "{err}");
         let err = set_user_data(&cx, "p", USER, "junk", &update).unwrap_err();
@@ -3077,15 +3159,18 @@ async fn what_is_playing_is_shown_to_who_may_know() {
         user_id: viewer,
         user_name: Some("viewer".to_owned()),
     }]);
-    cx.sessions = Arc::new(common::StubSessions(vec![
-        watching,
-        session(viewer, "viewer", "idle", None),
-        session(viewer, "viewer", "closed since", item("A hidden movie")),
-        session(viewer, "viewer", "rated", item("Restricted")),
-        joined,
-        session(Uuid::nil(), "", "key", item("Visible")),
-        session(stranger, "stranger", "gone", Some(Uuid::from_u128(0xdead))),
-    ]));
+    cx.sessions = Arc::new(common::StubSessions(
+        vec![
+            watching,
+            session(viewer, "viewer", "idle", None),
+            session(viewer, "viewer", "closed since", item("A hidden movie")),
+            session(viewer, "viewer", "rated", item("Restricted")),
+            joined,
+            session(Uuid::nil(), "", "key", item("Visible")),
+            session(stranger, "stranger", "gone", Some(Uuid::from_u128(0xdead))),
+        ],
+        common::SentMessages::default(),
+    ));
     let server = TwoLibraries {
         cx: Arc::new(std::sync::OnceLock::from(cx)),
         user,
@@ -3143,6 +3228,105 @@ async fn what_is_playing_is_shown_to_who_may_know() {
     }
 }
 
+/// A message reaches the devices of the user it is for, or all that play
+/// something, with the plugin's name, and in a user's web request only theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_reaches_only_who_it_is_for() {
+    use ferrofin_model::dto::{BaseItemDto, SessionInfoDto};
+    use ferrofin_model::session::{GeneralCommandType, SessionUserInfo};
+
+    let TwoLibraries { cx, user, ids } = TwoLibraries::new().await;
+    let mut cx = Arc::into_inner(cx).unwrap().into_inner().unwrap();
+    let viewer: Uuid = user.parse().unwrap();
+    let stranger = Uuid::from_u128(0x57a9);
+    let session = |id: &str, user_id: Uuid, plays: bool| SessionInfoDto {
+        id: Some(id.to_owned()),
+        user_id,
+        supports_remote_control: true,
+        supported_commands: vec![GeneralCommandType::DisplayMessage],
+        now_playing_item: plays.then(BaseItemDto::default),
+        ..Default::default()
+    };
+    let mut joined = session("joined", stranger, false);
+    joined.additional_users = Some(vec![SessionUserInfo {
+        user_id: viewer,
+        user_name: Some("viewer".to_owned()),
+    }]);
+    let sent = common::SentMessages::default();
+    cx.sessions = Arc::new(common::StubSessions(
+        vec![
+            session("tv", viewer, true),
+            session("phone", viewer, false),
+            SessionInfoDto {
+                supports_remote_control: false,
+                ..session("closed", viewer, true)
+            },
+            SessionInfoDto {
+                supported_commands: vec![GeneralCommandType::Mute],
+                ..session("mute", viewer, true)
+            },
+            session("gone", viewer, true),
+            joined,
+            session("other", stranger, true),
+            session("key", Uuid::nil(), true),
+        ],
+        Arc::clone(&sent),
+    ));
+    let server = TwoLibraries {
+        cx: Arc::new(std::sync::OnceLock::from(cx)),
+        user: user.clone(),
+        ids,
+    };
+
+    let to = |id: &str| MessageTarget::User(id.to_owned());
+    let own = Err("a web request acts only for the user who made it".to_owned());
+    let only = Err("a web request sends only to the user who made it".to_owned());
+    // The sessions of an API key have this one.
+    let nobody = Uuid::nil().to_string();
+    let unknown = format!("no such user {nobody}");
+    let (all, playing) = (MessageTarget::NowPlaying, ["tv", "other", "key"]);
+    let cases = [
+        (server.as_user(), to(&user), Ok(2), vec!["tv", "phone"]),
+        (server.as_user(), to(&stranger.to_string()), own, vec![]),
+        (server.as_user(), all.clone(), only, vec![]),
+        (Caller::Background, to(&user), Ok(2), vec!["tv", "phone"]),
+        (Caller::Background, to(&nobody), Err(unknown), vec![]),
+        (Caller::Background, all.clone(), Ok(3), playing.to_vec()),
+        (Caller::Administrator(None), all, Ok(3), playing.to_vec()),
+    ];
+    for (caller, target, answer, reached) in cases {
+        let what = format!("{caller:?} to {target:?}");
+        let got = server
+            .acting_for(caller, |host, _, _| {
+                host.send_message(target, "Hi".to_owned(), "<b>there</b>".to_owned(), 5)
+            })
+            .await;
+        assert_eq!(got, answer, "{what}");
+        let sent = std::mem::take(&mut *sent.lock().unwrap());
+        let ids: Vec<&str> = sent.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, reached, "{what}");
+        for (_, message) in sent {
+            assert_eq!(message.header.as_deref(), Some("host-impl-test: Hi"));
+            assert_eq!(message.text, "host-impl-test: <b>there</b>");
+            assert_eq!(message.timeout_ms, Some(5_000));
+        }
+    }
+
+    let last = server
+        .acting_for(server.as_user(), move |host, _, _| {
+            let mut say = |text: &str| {
+                let to = MessageTarget::User(user.clone());
+                host.send_message(to, String::new(), text.to_owned(), 5)
+            };
+            // An empty one is not sent, so it does not count.
+            say(" ").unwrap_err();
+            (0..30).for_each(|_| assert_eq!(say("hi"), Ok(2)));
+            say("hi")
+        })
+        .await;
+    assert_eq!(last, Err("at most 30 messages a minute".to_owned()));
+}
+
 /// A server with more people than one call lists says so, and one with more
 /// clients playing shows those active last.
 #[tokio::test(flavor = "multi_thread")]
@@ -3155,7 +3339,10 @@ async fn lists_of_people_have_an_end() {
         now_playing_item: Some(ferrofin_model::dto::BaseItemDto::default()),
         ..Default::default()
     };
-    cx.sessions = Arc::new(common::StubSessions((0..=1_000).map(playing).collect()));
+    cx.sessions = Arc::new(common::StubSessions(
+        (0..=1_000).map(playing).collect(),
+        common::SentMessages::default(),
+    ));
     let cx = Arc::new(std::sync::OnceLock::from(cx));
     let server = TwoLibraries { cx, user, ids };
     let (users, playing) = server

@@ -64,9 +64,9 @@ pub enum Group {
     Users,
     /// What is playing, and the sessions that play it.
     NowPlaying,
-    /// Marking items played, favourite or partly watched.
+    /// Marking items played, liked, favourite or partly watched, and when.
     WatchStateWrite,
-    /// Messages to a user. No host function yet.
+    /// Messages on people's devices.
     Messages,
     /// Collections the plugin made.
     OwnLists,
@@ -143,6 +143,7 @@ impl Group {
             "now-playing" | "PlaybackStart" | "PlaybackProgress" | "PlaybackStopped"
             | "SessionStarted" | "SessionEnded" => Self::NowPlaying,
             "set-user-data" => Self::WatchStateWrite,
+            "send-message" => Self::Messages,
             "create-collection" | "update-collection" => Self::OwnLists,
             "set-item-links" => Self::PageRules,
             "web-transforms" => Self::WebScripts,
@@ -301,6 +302,12 @@ impl Access<'_> {
         if ids.len() > COLLECTION_IDS_MAX {
             return Err(format!("at most {COLLECTION_IDS_MAX} items per call"));
         }
+        self.check_items_of(user, ids)
+    }
+
+    /// Checks that `user` may open every item of `ids`, whoever the call acts
+    /// for. One they may not open answers as one that does not exist.
+    pub fn check_items_of(&self, user: Uuid, ids: &[String]) -> Result<(), String> {
         let ids = ids
             .iter()
             .map(|id| parse_uuid("item-id", id))
