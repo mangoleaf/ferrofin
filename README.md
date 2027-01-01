@@ -75,8 +75,10 @@ the clients that connect to it, and the server code it ports. Thank you.
   or a flag). Change them there, save to `config.toml` and restart from the same page.
 - **One binary, no runtime.** A single `ferrofin-server` executable plus ffmpeg: no .NET
   runtime, no JIT warm-up. The Docker image, for amd64 and arm64, bundles jellyfin-ffmpeg and
-  the jellyfin-web client, so `docker run` gives you the whole server. A Helm chart, a `.deb`,
-  Linux archives and an x86_64 AppImage ship with every release, with experimental macOS and Windows builds.
+  the jellyfin-web client, so `docker run` gives you the whole server. So does the AppImage, one
+  file for x86_64 Linux desktops with glibc 2.34 or later
+  ([its limits](docs/INSTALL.md#without-installing-the-appimage)). A Helm chart, a `.deb` and Linux
+  archives ship with every release too, with experimental macOS and Windows builds.
 - **Plugins cannot own your server.** Jellyfin loads plugins as full-trust .NET code inside
   the server process. Ferrofin does not, and will not. Third-party plugins run as
   sandboxed WASM with no filesystem or network access of their own. This is the one place
@@ -487,8 +489,9 @@ image, the `.deb` and the AppImage, and at the top of a release archive. The ima
 also carry jellyfin-web, with its `LICENSE` and the address of its source (`SOURCE.txt`) in
 `/usr/share/ferrofin/web/`. The AppImage adds the notices of the runtime that mounts it
 ([`contrib/appimage/RUNTIME-NOTICES.txt`](contrib/appimage/RUNTIME-NOTICES.txt)), whose source is
-attached to the same release. The binary links libjpeg-turbo, so this software is based in part on
-the work of the Independent JPEG Group.
+attached to the same release, and those of the jellyfin-ffmpeg in it, with the address of its source
+([`contrib/appimage/FFMPEG-NOTICES.txt`](contrib/appimage/FFMPEG-NOTICES.txt)). The binary links
+libjpeg-turbo, so this software is based in part on the work of the Independent JPEG Group.
 
 ## Star history
 
