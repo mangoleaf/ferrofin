@@ -2841,6 +2841,134 @@ async fn hidden_pictures_are_blurred_until_the_item_is_watched() {
     assert_eq!(seek_bar().await, (1, true));
 }
 
+/// The badges a plugin puts on an item are on its poster for every user, in every
+/// answer and on top of a hidden picture, and its file stays as it is. Without
+/// them, or with the plugin off, everything is as before.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one library scan for every step of a badge's life
+async fn badges_are_drawn_on_the_poster_for_every_user() {
+    use ferrofin_traits::page_rules::{
+        Badge, BadgeCorner, BadgedItems, HiddenDetails, HiddenItems, PageRules, hide_image,
+    };
+    let harness = boot(&["Heat (1995)/Heat (1995).mkv"]).await;
+    let folder = std::path::Path::new(&harness.movies_dir).join("Heat (1995)");
+    let grey = image::RgbImage::from_pixel(400, 600, image::Rgb([128; 3]));
+    for name in ["poster.png", "backdrop.png"] {
+        grey.save(folder.join(name)).expect("picture");
+    }
+    let file = std::fs::read(folder.join("poster.png")).expect("the poster");
+    let router = ferrofin_api::create_router(harness.wired.state.clone());
+    let (admin, admin_id) = sign_in_and_scan(&harness, &router).await;
+    let any = ("EnableLiveTvAccess", false.into());
+    let (ben, _) = limited_user(&router, &admin, "ben", any).await;
+    let get = async |auth: &str, uri: &str| {
+        let (status, body) = send(&router, auth, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        body
+    };
+    let found = get(&admin, "/Items?recursive=true&includeItemTypes=Movie").await;
+    let heat = found["Items"][0]["Id"].as_str().expect("an id").to_owned();
+    // The poster's tag in every answer, which is the same in all of them.
+    let poster = async |auth: &str| {
+        let item = get(auth, &format!("/Items/{heat}")).await;
+        let listed = get(auth, "/Items?recursive=true&includeItemTypes=Movie").await;
+        let latest = get(auth, "/Items/Latest").await;
+        let hints = get(auth, "/Search/Hints?searchTerm=heat").await;
+        let tag = &item["ImageTags"]["Primary"];
+        assert_eq!(&listed["Items"][0]["ImageTags"]["Primary"], tag);
+        assert_eq!(&latest[0]["ImageTags"]["Primary"], tag);
+        assert_eq!(&hints["SearchHints"][0]["PrimaryImageTag"], tag);
+        let backdrop = item["BackdropImageTags"][0].as_str().expect("a tag");
+        assert!(!backdrop.contains("-badges-"), "{backdrop}");
+        tag.as_str().expect("a tag").to_owned()
+    };
+    let answer = async |picture: &str, tag: &str| {
+        let uri = format!("/Items/{heat}/Images/{picture}?tag={tag}");
+        let request = Request::get(&uri).body(Body::empty()).expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        response
+    };
+    // Whether a client may keep the poster under `tag` for good.
+    let is_kept = async |tag: &str| {
+        let response = answer("Primary", tag).await;
+        response.headers()["cache-control"] == "public, max-age=31536000, immutable"
+    };
+    let picture = async |picture: &str, tag: &str| {
+        let response = answer(picture, tag).await;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        bytes.expect("read body").to_vec()
+    };
+
+    let plain = poster(&admin).await;
+    let rules = harness.wired.state.page_rules.clone().expect("wired");
+    let plugins = &harness.wired.state.plugins;
+    let plugin = plugins.list_plugins().await.expect("plugins");
+    let plugin = plugin.iter().find(|plugin| plugin.enabled).expect("one").id;
+    rules.add_plugin(plugin, PageRules::default(), Arc::new(|| true));
+    let id = heat.parse().expect("id");
+    let badges = |text: &str| {
+        let (text, corner) = (text.to_owned(), BadgeCorner::TopLeft);
+        BadgedItems::from([(id, [Badge { text, corner }].into())])
+    };
+    rules.set_badges(plugin, badges("4K"));
+    let with_4k = poster(&admin).await;
+    assert!(
+        with_4k.starts_with(&format!("{plain}-badges-")),
+        "{with_4k}"
+    );
+    assert_eq!(poster(&ben).await, with_4k, "the same for everybody");
+
+    let drawn = picture("Primary", &with_4k).await;
+    let pixels = image::load_from_memory(&drawn)
+        .expect("a picture")
+        .to_luma8();
+    assert_eq!(pixels.dimensions(), (400, 600));
+    let has = |wanted: fn(u8) -> bool| pixels.pixels().any(|pixel| wanted(pixel.0[0]));
+    assert!(has(|grey| grey > 245) && has(|grey| grey < 60), "no badge");
+    assert!(picture("Primary", &plain).await == file, "not the file");
+    // A tag says that there are badges, not which, and no backdrop has any.
+    let made_up = format!("{plain}-badges-00000000");
+    assert!(picture("Primary", &made_up).await == drawn);
+    assert!(picture("Backdrop/0", &made_up).await == file);
+    rules.set_badges(plugin, badges("HDR"));
+    let with_hdr = poster(&admin).await;
+    assert_ne!(with_hdr, with_4k);
+    assert!(picture("Primary", &with_hdr).await != drawn);
+    // An older tag gets what the item has now, and is not kept: the badges it
+    // stands for can come back.
+    assert!(is_kept(&with_hdr).await && !is_kept(&with_4k).await);
+
+    // Blurred first: what is written on it can still be read.
+    let images = HiddenDetails {
+        images: true,
+        ..HiddenDetails::default()
+    };
+    let admin_user = admin_id.parse().expect("id");
+    rules.set_hidden_items(plugin, admin_user, HiddenItems::from([(id, images)]));
+    let mut hidden = with_hdr.clone();
+    hide_image(&mut hidden);
+    assert_eq!(poster(&admin).await, hidden);
+    assert_eq!(poster(&ben).await, with_hdr);
+    assert!(is_kept(&hidden).await);
+    let on_blurred = image::load_from_memory(&picture("Primary", &hidden).await);
+    let on_blurred = on_blurred.expect("a picture").to_luma8();
+    assert!(on_blurred.pixels().any(|pixel| pixel.0[0] > 245));
+    rules.set_hidden_items(plugin, admin_user, HiddenItems::new());
+
+    plugins.disable_plugin(plugin).await.expect("disabled");
+    assert_eq!(poster(&admin).await, plain);
+    plugins.enable_plugin(plugin).await.expect("enabled");
+    assert_eq!(poster(&admin).await, with_hdr);
+    rules.set_badges(plugin, BadgedItems::new());
+    assert_eq!(poster(&ben).await, plain);
+    // What a client still has the tag of is the picture without.
+    assert!(picture("Primary", &with_hdr).await == file);
+    assert!(is_kept(&plain).await && !is_kept(&with_hdr).await);
+    let now = std::fs::read(folder.join("poster.png"));
+    assert!(now.expect("the poster") == file, "it was changed");
+}
+
 /// Creates `name` with the policy member `limit.0` set to `limit.1`, through
 /// the admin's `admin` header, and signs it in; returns its authorization
 /// header and id.

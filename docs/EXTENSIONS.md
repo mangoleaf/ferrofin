@@ -600,7 +600,7 @@ artwork wherever the library's settings enable it.
 | `watch-state-write` | `set-user-data`: marking an item watched, liked, a favorite, or partly watched. |
 | `messages` | `send-message`: [messages on people's devices](#messages). |
 | `own-lists` | [The plugin's own collections, playlists and tags](#own-lists): `create-collection`, `update-collection`, `update-own-collection`, `create-playlist`, `update-playlist`, `delete-own-list` and `set-own-tags`. |
-| `page-rules` | `set-item-links`: [links on item pages](#item-links). `set-hidden-details`: [titles, descriptions, cast, chapter names and pictures hidden from a user](#hidden-details) until they have watched the item. |
+| `page-rules` | `set-item-links`: [links on item pages](#item-links). `set-hidden-details`: [titles, descriptions, cast, chapter names and pictures hidden from a user](#hidden-details) until they have watched the item. `set-badges`: [short texts on posters](#badges). |
 | `web-scripts` | `web-transforms`: changing the web client for every user. |
 | `media-content` | What is in the media files: `extract-audio`, `extract-frames` and `extract-subtitle-track`; an item's pictures (`item-image`); and adding to an item with `write-lyrics`, `write-subtitles` and `write-media-segments`. |
 
@@ -1036,6 +1036,35 @@ them, so no plugin code runs when somebody browses.
 - It needs the group `page-rules`. In a user's web request a plugin hides only from that user; in an
   administrator's, a task or an event, from anyone.
 
+<a id="badges"></a>
+**Badges on posters (`set-badges`, contract 0.6.0)** — a plugin puts short texts such as "4K", "HDR" or "8.1"
+on the poster and the thumbnail of an item, for every user. Ferrofin draws them, white on a dark box, when it
+sends the picture; the file in the library is never changed, and no plugin code runs when somebody browses.
+
+- A badge is a text of at most 12 characters and a corner of the picture; an item has at most 4 from one
+  plugin. Those of one corner are stacked, the first at the edge. Size, font and colour are Ferrofin's, the
+  same for every plugin, and a long text is drawn smaller, so that two corners never meet. Clients draw marks
+  of their own over a poster: the web client has its tick for "watched" at the top right and the number of
+  versions at the top left, so the bottom left is the safest.
+- The font is Noto Sans Bold: Latin, Greek and Cyrillic letters, digits and signs. A character it does not
+  have, such as an emoji or a Chinese one, is left out, and a badge with nothing else is not drawn.
+- Each call names the items that change: what it gives for an item replaces what the plugin had on it, and an
+  empty list removes that. All other items keep theirs. At most 50,000 items per call and per plugin. A call
+  that breaks a rule changes nothing.
+- The picture is made once per size and kept in the server's image cache, beside the one without badges. The
+  tag of a picture changes with its badges, so a client loads the new one as soon as it loads the item again:
+  the web client within a minute. An app that asks for a picture without its tag gets it without badges.
+- Backdrops, logos, chapter pictures, people, GIFs and SVGs have none, nor does a picture sent less than 120
+  pixels high, where they could not be read. Live TV shows a picture it borrows from a channel or a series
+  without them. On a picture [hidden from a user](#hidden-details) they are drawn over the blur, so a badge
+  should not give away what happens.
+- The badges of several plugins are all drawn, as long as their corner has room, which is half the height of
+  the picture. They are saved with the plugin's state and count towards its size: 20,000 items with the same
+  few badges take about 0.8 MB. They are back after a restart before the plugin has run, stay when it crashes
+  or fails for good, are not shown while it is disabled, and are deleted when it is uninstalled.
+- It needs the group `page-rules`. A plugin sets badges in a task, an event or an administrator's web request,
+  not in another user's: a poster is everybody's. Nor while it loads.
+
 <a id="messages"></a>
 **Messages (`send-message`)** — a plugin built against 0.6.0 can show a short text on people's
 devices: on those of one user, or on every device that plays something now. It returns how many
@@ -1211,6 +1240,9 @@ within that it reads the library without a group: for an administrator, all of i
   any movie or episode from any user, an administrator too, until they have watched it, but not choose what is
   shown instead. That user does not find it by a search either, and reads "Episode 5" in the activity log and
   for what others play. Nothing is changed on the item, and disabling the plugin shows everything again.
+- **Badges on posters** (`page-rules`). A plugin can write up to four short texts of its choice on the poster
+  and thumbnail of any item, for everybody, in the clients that send a picture's tag back. Nothing is changed
+  on the item or its files, and disabling the plugin removes them.
 - **Messages on people's devices** (`messages`). A plugin can put a text of its choice on the screen of
   any user who is connected, up to 30 times a minute. Each starts with the plugin's name, which the
   plugin chose, and may ask for anything, such as to open a site: it runs nothing and has no link to

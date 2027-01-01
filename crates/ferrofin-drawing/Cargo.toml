@@ -17,6 +17,9 @@ ferrofin-common.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 image.workspace = true
+# Draws the badges plugins put on posters, with the font in fonts/.
+ab_glyph_rasterizer.workspace = true
+skrifa.workspace = true
 kamadak-exif.workspace = true
 webp.workspace = true
 turbojpeg.workspace = true

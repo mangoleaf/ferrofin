@@ -1,18 +1,20 @@
 //! The in-memory [`PageRuleStore`], what plugins put on item pages, and how
 //! the details they hide leave an item's response.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::BaseItemDto;
+use ferrofin_model::entities::ImageType;
 use ferrofin_model::search::SearchHint;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::page_rules::{
-    HiddenDetails, HiddenItems, IsRunning, ItemLink, PageRuleStore, PageRules, hidden_details,
-    hidden_season_title, hidden_title, hide_image, hide_in_chapters, hide_in_sources,
-    hide_in_streams,
+    BadgedItems, HiddenDetails, HiddenItems, IsRunning, ItemLink, PageRuleStore, PageRules,
+    badge_image, badges_of, carries_badges, hidden_details, hidden_season_title, hidden_title,
+    hide_image, hide_in_chapters, hide_in_sources, hide_in_streams,
 };
 use ferrofin_traits::plugins::PluginManager;
 use uuid::Uuid;
@@ -98,30 +100,92 @@ fn hide_images(dto: &mut BaseItemDto, item: &BaseItemEntity) {
         dto.screenshot_image_tags.as_mut(),
         backdrops,
     ];
-    let mut hidden = HashSet::new();
+    let mut marked = HashMap::new();
     for tag in own
         .chain(borrowed)
         .chain(lists.into_iter().flatten().flatten())
     {
-        hidden.insert(tag.clone());
+        let plain = tag.clone();
         hide_image(tag);
+        marked.insert(plain, tag.clone());
     }
-    // The previews are found by the tags. They show no more than the picture.
-    for previews in dto
-        .image_blur_hashes
-        .iter_mut()
-        .flat_map(HashMap::values_mut)
-    {
-        for (mut tag, preview) in std::mem::take(previews) {
-            if hidden.contains(&tag) {
-                hide_image(&mut tag);
-            }
-            previews.insert(tag, preview);
-        }
-    }
+    // They show no more than the blurred picture.
+    move_previews(dto, &marked, |_| true);
     // Clients ask for the pictures of the seek bar without a tag.
     if let Some(trickplay) = &mut dto.trickplay {
         trickplay.clear();
+    }
+}
+
+/// Keeps the previews in `dto` with their pictures, whose tags they are found
+/// by, once those of the kinds that `are_marked` are `marked` ones. A poster and
+/// a backdrop can have the same tag.
+fn move_previews(
+    dto: &mut BaseItemDto,
+    marked: &HashMap<String, String>,
+    are_marked: fn(ImageType) -> bool,
+) {
+    let all = dto.image_blur_hashes.iter_mut().flatten();
+    for (_, previews) in all.filter(|(kind, _)| are_marked(**kind)) {
+        for (tag, preview) in std::mem::take(previews) {
+            let tag = marked.get(&tag).cloned().unwrap_or(tag);
+            previews.insert(tag, preview);
+        }
+    }
+}
+
+/// Marks the posters and thumbnails in `dto` that the badges of `rules` are
+/// drawn on, those it borrows too. Not a person's.
+pub(crate) fn mark_badges(dto: &mut BaseItemDto, rules: &[Arc<PageRules>]) {
+    if rules.iter().all(|rules| rules.badges.is_empty()) || dto.type_ == BaseItemKind::Person {
+        return;
+    }
+    let own = dto.image_tags.iter_mut().flatten();
+    let own = own.filter(|(kind, _)| carries_badges(**kind));
+    let own = own.map(|(_, tag)| (dto.id, tag));
+    let borrowed = [
+        (dto.series_id, &mut dto.series_primary_image_tag),
+        (dto.series_id, &mut dto.series_thumb_image_tag),
+        (dto.album_id, &mut dto.album_primary_image_tag),
+        (dto.channel_id, &mut dto.channel_primary_image_tag),
+        (
+            dto.parent_primary_image_item_id,
+            &mut dto.parent_primary_image_tag,
+        ),
+        (dto.parent_thumb_item_id, &mut dto.parent_thumb_image_tag),
+    ];
+    let borrowed = borrowed
+        .into_iter()
+        .filter_map(|(owner, tag)| Some((owner?, tag.as_mut()?)));
+    let mut marked = HashMap::new();
+    for (owner, tag) in own.chain(borrowed) {
+        let badges = badges_of(rules, owner);
+        if !badges.is_empty() {
+            let plain = tag.clone();
+            badge_image(tag, &badges);
+            marked.insert(plain, tag.clone());
+        }
+    }
+    move_previews(dto, &marked, carries_badges);
+}
+
+/// As [`mark_badges`], for what a search found.
+pub(crate) fn mark_hint_badges(hint: &mut SearchHint, rules: &[Arc<PageRules>]) {
+    if hint.type_ == BaseItemKind::Person {
+        return;
+    }
+    let thumb_owner = hint.thumb_image_item_id.as_deref();
+    let thumb_owner = thumb_owner.and_then(|id| Uuid::parse_str(id).ok());
+    for (owner, tag) in [
+        (Some(hint.id), &mut hint.primary_image_tag),
+        (thumb_owner, &mut hint.thumb_image_tag),
+    ] {
+        if let (Some(owner), Some(tag)) = (owner, tag) {
+            let badges = badges_of(rules, owner);
+            if !badges.is_empty() {
+                badge_image(tag, &badges);
+            }
+        }
     }
 }
 
@@ -222,6 +286,10 @@ impl PageRuleStore for FerrofinPageRuleStore {
         });
     }
 
+    fn set_badges(&self, plugin: Uuid, badges: BadgedItems) {
+        self.change_rules(plugin, |rules| rules.badges = Arc::new(badges));
+    }
+
     fn hidden_from_anyone(
         &self,
         item: &BaseItemEntity,
@@ -240,7 +308,8 @@ impl PageRuleStore for FerrofinPageRuleStore {
         for entry in entries.iter() {
             let mut of_plugin = Arc::clone(&entry.rules);
             if !(entry.is_running)() {
-                // What it hides stays hidden: a crash must not show it.
+                // What it hides stays hidden: a crash must not show it. Nor does
+                // one make every client load the badged posters again.
                 Arc::make_mut(&mut of_plugin).item_links.clear();
             }
             if *of_plugin != PageRules::default()
@@ -277,6 +346,96 @@ mod tests {
             }],
             ..PageRules::default()
         }
+    }
+
+    /// What `text` badges: the item `id`.
+    fn badges(id: u128, text: &str) -> BadgedItems {
+        let badge = ferrofin_traits::page_rules::Badge {
+            text: text.to_owned(),
+            corner: ferrofin_traits::page_rules::BadgeCorner::TopLeft,
+        };
+        BadgedItems::from([(Uuid::from_u128(id), [badge].into())])
+    }
+
+    /// A badged item's poster and thumbnail are marked wherever they are shown,
+    /// with the vague preview of each, and nothing else is.
+    #[test]
+    fn badges_mark_the_poster_and_the_thumbnail_of_their_item() {
+        use ferrofin_traits::page_rules::is_badged_image;
+        let tag = |tag: &str| Some(tag.to_owned());
+        let hashes = ["poster", "series"].map(|tag| (tag.to_owned(), format!("hash of {tag}")));
+        let shown = BaseItemDto {
+            id: Uuid::from_u128(1),
+            type_: BaseItemKind::Episode,
+            image_tags: Some(
+                [
+                    (ImageType::Primary, "poster"),
+                    (ImageType::Thumb, "thumb"),
+                    (ImageType::Logo, "logo"),
+                ]
+                .map(|(kind, tag)| (kind, tag.to_owned()))
+                .into(),
+            ),
+            // The same as the poster's: a tag is made of the item and a file's age.
+            backdrop_image_tags: Some(vec!["poster".to_owned()]),
+            series_id: Some(Uuid::from_u128(2)),
+            series_primary_image_tag: tag("series"),
+            parent_thumb_item_id: Some(Uuid::from_u128(2)),
+            parent_thumb_image_tag: tag("series-thumb"),
+            album_id: Some(Uuid::from_u128(3)),
+            album_primary_image_tag: tag("album"),
+            image_blur_hashes: Some(
+                [
+                    (ImageType::Primary, hashes.clone().into()),
+                    (ImageType::Backdrop, hashes.into()),
+                ]
+                .into(),
+            ),
+            ..BaseItemDto::default()
+        };
+        let plugin = |badges| {
+            Arc::new(PageRules {
+                badges: Arc::new(badges),
+                ..PageRules::default()
+            })
+        };
+        let marked = |rules: &[Arc<PageRules>], shown: &BaseItemDto| {
+            let mut dto = shown.clone();
+            mark_badges(&mut dto, rules);
+            let own = dto.image_tags.clone().unwrap().into_values();
+            let all = own
+                .chain(dto.backdrop_image_tags.clone().unwrap())
+                .chain(dto.series_primary_image_tag.clone())
+                .chain(dto.parent_thumb_image_tag.clone())
+                .chain(dto.album_primary_image_tag.clone());
+            let mut marked: Vec<String> = all.filter(|tag| is_badged_image(tag)).collect();
+            marked.sort();
+            for tag in &mut marked {
+                tag.truncate(tag.find("-badges-").unwrap());
+            }
+            (dto, marked.join(" "))
+        };
+        let (dto, tags) = marked(&[plugin(badges(1, "4K"))], &shown);
+        assert_eq!(tags, "poster thumb");
+        let poster = &dto.image_tags.unwrap()[&ImageType::Primary];
+        let previews = dto.image_blur_hashes.unwrap();
+        assert!(previews[&ImageType::Backdrop].contains_key("poster"));
+        let previews = &previews[&ImageType::Primary];
+        assert_eq!(previews.len(), 2);
+        assert_eq!(previews[poster], "hash of poster");
+        assert_eq!(previews["series"], "hash of series");
+
+        assert_eq!(
+            marked(&[plugin(badges(2, "4K"))], &shown).1,
+            "series series-thumb"
+        );
+        assert_eq!(marked(&[plugin(badges(3, "4K"))], &shown).1, "album");
+        assert_eq!(marked(&[plugin(badges(4, "4K"))], &shown).0, shown);
+        let person = BaseItemDto {
+            type_: BaseItemKind::Person,
+            ..shown
+        };
+        assert_eq!(marked(&[plugin(badges(1, "4K"))], &person).0, person);
     }
 
     #[tokio::test]
@@ -346,13 +505,22 @@ mod tests {
         assert_eq!(names().await, ["Three", "Two"]);
         assert_eq!(hidden().await, [title]);
 
+        store.set_badges(ids[0], badges(10, "4K"));
+        let badged = async || {
+            let rules = store.in_effect().await.expect("the rules");
+            badges_of(&rules, Uuid::from_u128(10)).len()
+        };
+        assert_eq!((badged().await, hidden().await), (1, vec![title]));
+
         running.store(false, Ordering::Relaxed);
         assert_eq!(names().await, ["Two"], "the first failed for good");
         assert_eq!(hidden().await, [title], "which shows nothing");
+        assert_eq!(badged().await, 1, "and draws no poster anew");
 
         // Off, it hides nothing; what was loaded before is still not saved.
         plugins.disable_plugin(ids[0]).await.expect("disabled");
         assert_eq!(hidden().await, []);
+        assert_eq!(badged().await, 0);
         assert_eq!(store.hidden_from_anyone(&film, None), title);
         store.set_hidden_items(ids[0], user, HiddenItems::new());
         assert!(store.hidden_from_anyone(&film, None).is_empty());

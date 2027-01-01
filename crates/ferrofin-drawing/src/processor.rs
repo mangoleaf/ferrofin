@@ -339,6 +339,12 @@ impl<F: FileMeta> ImageProcessor<F> {
         if options.hidden {
             filename.push_str(",hidden");
         }
+        // By what they say, never by the tag asked for: that one is made up as
+        // easily as sent back, and each would be a file of its own.
+        if !options.badges.is_empty() {
+            write!(filename, ",badges={:?}", options.badges)
+                .map_err(|e| ServiceError::backend(format!("cache-key badges: {e}")))?;
+        }
         // And earlier builds wrote a JPEG of an image with alpha with its
         // straight colour, where Skia's (and now Ferrofin's) is premultiplied:
         // any source but a JPEG may carry alpha.
@@ -845,6 +851,7 @@ mod tests {
     use crate::error::DrawingError;
     use crate::image_encoder::ImageCrateEncoder;
     use chrono::TimeZone;
+    use ferrofin_traits::page_rules::{Badge, BadgeCorner};
     use image::{DynamicImage, Rgba, RgbaImage};
     use std::path::PathBuf as StdPathBuf;
     use std::sync::Mutex;
@@ -1405,6 +1412,51 @@ mod tests {
         assert_eq!(processed.path, input);
         assert_eq!(processed.mime_type.as_deref(), Some("image/gif"));
         assert_eq!(encoder.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Badges are drawn even on a picture that would be served as it is, and each
+    /// set of them, and the picture without, has a file of its own.
+    #[tokio::test]
+    async fn a_badged_picture_is_kept_by_its_badges() {
+        let input = "/library/poster.jpg";
+        let cache = TempDir::new().expect("cache");
+        let encoder = Arc::new(CountingEncoder {
+            work: None,
+            calls: AtomicUsize::new(0),
+            return_original: None,
+        });
+        let proc = processor_with(encoder.clone(), &cache, FakeFs::with(&[input]));
+        let ask = async |text: &[&str], corner| {
+            let badge = |text: &&str| Badge {
+                text: (*text).to_owned(),
+                corner,
+            };
+            let options = ImageProcessingOptions {
+                image: ItemImageInfo {
+                    path: input.into(),
+                    width: 640,
+                    height: 480,
+                    ..Default::default()
+                },
+                quality: 100,
+                supported_output_formats: vec![ImageFormat::Jpg],
+                badges: text.iter().map(badge).collect(),
+                ..Default::default()
+            };
+            proc.process_image(&options).await.expect("process").path
+        };
+        let left = BadgeCorner::TopLeft;
+        assert_eq!(ask(&[], left).await, input);
+        let files = [
+            ask(&["4K"], left).await,
+            ask(&["HDR"], left).await,
+            ask(&["4K"], BadgeCorner::TopRight).await,
+            ask(&["4K", "HDR"], left).await,
+        ];
+        let different: std::collections::HashSet<_> = files.iter().collect();
+        assert_eq!(different.len(), files.len(), "{files:?}");
+        assert!(!files.contains(&input.to_owned()));
+        assert_eq!(ask(&["4K"], left).await, files[0]);
     }
 
     /// A hidden picture is drawn whatever it is, for a user who is not to see

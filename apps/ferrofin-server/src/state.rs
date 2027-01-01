@@ -2998,7 +2998,8 @@ pub async fn build_app_state(
         FerrofinSearchManager::new(Arc::clone(&item_repository), Arc::clone(&users))
             .with_image_processor(Arc::clone(&image_processor))
             .with_metadata_root(metadata_root.clone())
-            .with_hidden_details(Arc::clone(&dto)),
+            .with_hidden_details(Arc::clone(&dto))
+            .with_page_rules(Arc::clone(&page_rules)),
     );
     // Close the Live TV ↔ media-sources ↔ DTO cycle: the channel/programme
     // projections run through the same DTO service as every other item.

@@ -26,9 +26,9 @@ wit_bindgen::generate!({
 
 use ferrofin::plugin::host;
 use ferrofin::plugin::types::{
-    CollectionChanges, CreditedPerson, HiddenDetails, HideRule, ItemQuery, ItemScope, ItemTags,
-    LikeChange, LogLevel, MessageTarget, PageAccess, TaskContinuation, TaskTrigger, UserDataUpdate,
-    Weekday, WeeklyTime,
+    Badge, BadgeCorner, CollectionChanges, CreditedPerson, HiddenDetails, HideRule, ItemBadges,
+    ItemDetail, ItemQuery, ItemScope, ItemStream, ItemTags, LikeChange, LogLevel, MessageTarget,
+    PageAccess, TaskContinuation, TaskTrigger, UserDataUpdate, Weekday, WeeklyTime,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 // PluginDescriptor/TaskDescriptor/ItemSummary/MetadataRequest/MetadataResult are hoisted to
@@ -660,6 +660,12 @@ fn run_analyze() -> Result<(), String> {
         );
     }
 
+    // What their files are, on their posters. The host saves these too, and
+    // draws them itself. A movie in neither 4K nor HDR loses its badges.
+    let ids: Vec<String> = movies.iter().map(|movie| movie.id.clone()).collect();
+    let badges = host::item_details(&ids)?.into_iter().map(quality_badges);
+    host::set_badges(&badges.collect::<Vec<_>>())?;
+
     // Report the run to the configured endpoint, when one is set.
     if let Some(url) = config_value("ReportUrl").filter(|u| !u.is_empty()) {
         let response = host::http_fetch(&HttpRequest {
@@ -674,6 +680,20 @@ fn run_analyze() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// The badges of a movie: whether any version of it is 4K, and in HDR.
+fn quality_badges(movie: ItemDetail) -> ItemBadges {
+    let streams = || movie.versions.iter().flat_map(|version| &version.streams);
+    let has = |is: fn(&ItemStream) -> bool| streams().any(|s| s.kind == "Video" && is(s));
+    let uhd = has(|video| video.width.is_some_and(|width| width >= 3800));
+    let hdr = has(|video| video.video_range.as_ref().is_some_and(|range| range != "SDR"));
+    // Where the web client puts no indicator.
+    let badge = |text: &str| Badge { text: text.to_owned(), corner: BadgeCorner::BottomLeft };
+    ItemBadges {
+        badges: uhd.then(|| badge("4K")).into_iter().chain(hdr.then(|| badge("HDR"))).collect(),
+        item_id: movie.id,
+    }
 }
 
 /// Keeps a collection of the plugin's own, newest movie first, and a tag on the

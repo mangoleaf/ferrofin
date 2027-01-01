@@ -63,7 +63,10 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::{
     ImageProcessingOptions, ItemImageInfo, ItemImagesToServe, live_tv_image_is_internal,
 };
-use ferrofin_traits::page_rules::{hide_image, is_hidden_image};
+use ferrofin_traits::page_rules::{
+    Badge, badges_of, carries_badges, hide_image, is_badged_image, is_hidden_image,
+    is_outdated_image,
+};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use uuid::Uuid;
@@ -495,6 +498,7 @@ async fn local_image<'a>(
 ///
 /// A request whose tag says the image is [hidden](is_hidden_image) from the user
 /// gets a blurred one, or a `404` when it cannot be drawn: never the original.
+/// One whose tag says that badges are on it gets those the item has now.
 ///
 /// [`ProviderManager::cached_remote_image`]: ferrofin_traits::providers::ProviderManager::cached_remote_image
 pub(crate) async fn serve_image_file(
@@ -521,6 +525,8 @@ pub(crate) async fn serve_image_file(
     let mut content_type: Option<String> = None;
     let mut date_modified = image.date_modified;
     let hidden = query.tag.as_deref().is_some_and(is_hidden_image);
+    let badges = asked_badges(state, item_id, image, query.tag.as_deref()).await?;
+    let outdated = (query.tag.as_deref()).is_some_and(|tag| is_outdated_image(tag, &badges));
     if let Some(processor) = state.image_processor.as_ref() {
         let options = ImageProcessingOptions {
             item_id,
@@ -550,6 +556,7 @@ pub(crate) async fn serve_image_file(
                 ),
             auto_orient,
             hidden,
+            badges,
             ..Default::default()
         };
         let processed = processor.process_image(&options).await?;
@@ -578,11 +585,12 @@ pub(crate) async fn serve_image_file(
     // every library visit re-fetches every poster — visible slow pop-in.
     // `Request.Headers[CacheControl].Contains("no-cache")`: one header value
     // that is exactly `no-cache` (`no-cache, max-age=0` is not, measured on 12.4).
-    let no_cache = request
-        .headers()
-        .get_all(axum::http::header::CACHE_CONTROL)
-        .iter()
-        .any(|v| v == "no-cache");
+    let no_cache = outdated
+        || request
+            .headers()
+            .get_all(axum::http::header::CACHE_CONTROL)
+            .iter()
+            .any(|v| v == "no-cache");
     let tag = query.tag.as_deref().filter(|t| !t.is_empty());
 
     // `GetImageResult`'s own validation, after `ProcessImage` as upstream's,
@@ -626,6 +634,21 @@ pub(crate) async fn serve_image_file(
     served_file_last_modified(response.headers_mut(), &serve_path).await;
     append_image_cache_headers(response.headers_mut(), no_cache, tag, &headers);
     Ok(response)
+}
+
+/// The badges to draw on `image` of an item, when its `tag` asks for them.
+async fn asked_badges(
+    state: &AppState,
+    item_id: Uuid,
+    image: &ItemImageInfo,
+    tag: Option<&str>,
+) -> Result<Vec<Badge>, ServiceError> {
+    match &state.page_rules {
+        Some(rules) if carries_badges(image.image_type) && tag.is_some_and(is_badged_image) => {
+            Ok(badges_of(&rules.in_effect().await?, item_id))
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// `GetImageResult`'s two `304` checks: an `If-None-Match` naming the tag,

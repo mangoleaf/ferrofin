@@ -361,6 +361,35 @@ interface types {
         hide: hidden-details,
     }
 
+    /// Where on a picture a badge is drawn. Clients draw marks of their own on
+    /// top of the picture: the web client puts what is watched, and how many
+    /// episodes are not, in the top right, and the number of versions in the
+    /// top left.
+    enum badge-corner {
+        top-left,
+        top-right,
+        bottom-left,
+        bottom-right,
+    }
+
+    /// One label `set-badges` puts on a picture.
+    record badge {
+        /// What it says: at most 12 characters, without the spaces around it.
+        /// Short is best (`4K`, `HDR`): a long one is drawn smaller. Characters
+        /// the host's font (Noto Sans: Latin, Greek, Cyrillic) does not have are
+        /// left out, and a badge with nothing left is not drawn. Markup is text.
+        text: string,
+        corner: badge-corner,
+    }
+
+    /// The badges of one item.
+    record item-badges {
+        item-id: string,
+        /// All of them, at most 4. Empty takes them away. Those of one corner
+        /// follow each other from the edge inwards, while there is room.
+        badges: list<badge>,
+    }
+
     /// One remote-artwork candidate a provider offers. The HOST downloads
     /// the winning candidate itself, through the plugin's declared egress
     /// (a provider plugin declares its API and image-CDN hosts) — raw
@@ -1185,7 +1214,7 @@ interface host {
     use types.{log-level, http-request, http-response, item-summary, item-query, item-page,
         item-scope, item-detail, item-link, lyric-line, library-info, user-info, playing-info, user-limits,
         media-segment, media-technical-info, audio-window, audio-chunk, frame-request, video-frame, user-data-update,
-        message-target, collection-changes, item-tags, hide-rule};
+        message-target, collection-changes, item-tags, hide-rule, item-badges};
 
     /// Emits a log line into the server's tracing pipeline, tagged with the
     /// plugin's id and name.
@@ -1458,6 +1487,22 @@ interface host {
     /// user. Needs `page-rules`.
     set-hidden-details: func(user-id: string, rules: list<hide-rule>) -> result<_, string>;
 
+    /// Puts short labels on the posters and thumbnails of items, in every client
+    /// and for every user: white on a dark box, drawn by the host, which leaves
+    /// the picture's file as it is. Each entry replaces the plugin's badges on
+    /// that item, and the other items keep theirs: send what changed, many items
+    /// in one call. At most 50000 items per call and per plugin. They count
+    /// towards the plugin's saved state. A call with an entry that is refused changes
+    /// nothing and is an error saying why.
+    ///
+    /// The host saves the badges, so the plugin is not called when somebody
+    /// browses, and they stay over a restart, and when the plugin crashes or
+    /// fails for good. They are gone while it is disabled, and once it is
+    /// uninstalled. Backdrops, logos, people, GIFs and SVGs get none,
+    /// and neither does a picture sent less than 120 pixels high.
+    /// Needs `page-rules`. In a web request, only an administrator's.
+    set-badges: func(entries: list<item-badges>) -> result<_, string>;
+
     /// Extracts one embedded subtitle stream of a library item as SRT
     /// bytes (≤ 10 MiB by default; operator-tunable). `stream-index` is
     /// the SUBTITLE-relative index
@@ -1543,8 +1588,9 @@ world plugin {
     ///   (`create-collection`, `update-collection`, `update-own-collection`,
     ///   `create-playlist`, `update-playlist`, `delete-own-list`,
     ///   `set-own-tags`).
-    /// - `page-rules`: put links on item pages (`set-item-links`), and hide
-    ///   titles and descriptions there (`set-hidden-details`).
+    /// - `page-rules`: put links on item pages (`set-item-links`) and badges on
+    ///   posters (`set-badges`), and hide details and pictures of items
+    ///   (`set-hidden-details`).
     /// - `web-scripts`: change the web client's files (`web-transforms`).
     /// - `media-content`: read what is in the media files (`extract-audio`,
     ///   `extract-frames`, `extract-subtitle-track`) and the pictures of an

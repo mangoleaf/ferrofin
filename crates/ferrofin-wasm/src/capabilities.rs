@@ -120,8 +120,8 @@ pub struct Collaborators {
     pub similar_items: Arc<dyn ferrofin_traits::library::SimilarItemsManager>,
     /// Who is connected, and what they play.
     pub sessions: Arc<dyn ferrofin_traits::session::SessionManager>,
-    /// What plugins put on item pages and hide there, behind `set-item-links`
-    /// and `set-hidden-details`.
+    /// What plugins put on item pages and hide there, behind `set-item-links`,
+    /// `set-hidden-details` and `set-badges`.
     pub page_rules: Arc<dyn ferrofin_traits::page_rules::PageRuleStore>,
     /// The resizer behind `item-image`.
     pub images: Arc<dyn ferrofin_traits::drawing::ImageProcessor>,
@@ -1577,7 +1577,7 @@ pub const STATE_TOTAL_DEFAULT: usize = 8 * 1024 * 1024;
 
 /// Hex-encodes a state value (values are stored as hex strings — a JSON
 /// `Vec<u8>` would serialize as a number array, ~4× the logical size).
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -1587,7 +1587,7 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// Decodes a hex-encoded state value (`None` on malformed input).
-fn from_hex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn from_hex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }

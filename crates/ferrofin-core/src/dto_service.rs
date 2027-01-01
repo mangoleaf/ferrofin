@@ -4279,6 +4279,9 @@ impl FerrofinDtoService {
                     .await?;
             }
         }
+        for dto in &mut out {
+            crate::page_rules::mark_badges(dto, &prefetched.page_rules);
+        }
         if let Some(user) = user {
             // Last of all, so nothing puts it back.
             let page = options.enable_user_data.then_some(out.as_slice());
@@ -5539,11 +5542,8 @@ impl FerrofinDtoService {
             _ => Vec::new(),
         };
         let page_rules = match &self.page_rules {
-            // Their links, and what the user wants hidden.
-            Some(page_rules) if want_external_urls || user.is_some() => {
-                page_rules.in_effect().await?
-            }
-            _ => Vec::new(),
+            Some(page_rules) => page_rules.in_effect().await?,
+            None => Vec::new(),
         };
         Ok(Prefetched {
             extra_counts,
@@ -11268,6 +11268,7 @@ mod tests {
                 _: ferrofin_traits::page_rules::HiddenItems,
             ) {
             }
+            fn set_badges(&self, _: Uuid, _: ferrofin_traits::page_rules::BadgedItems) {}
             fn hidden_from_anyone(
                 &self,
                 _: &BaseItemEntity,

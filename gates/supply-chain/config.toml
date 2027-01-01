@@ -25,6 +25,11 @@ url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/
 [policy.icu_collator]
 audit-as-crates-io = true
 
+[[exemptions.ab_glyph_rasterizer]]
+version = "0.1.10"
+criteria = "safe-to-deploy"
+notes = "2026-12-31: new to the workspace, it fills the letters of a plugin's badges on posters (gl-2388), and no imported audit covers it; lifted by an imported or Ferrofin audit of 0.1.10"
+
 [[exemptions.addr2line]]
 version = "0.26.1"
 criteria = "safe-to-deploy"
@@ -171,6 +176,11 @@ notes = "2026-11-20: new to the workspace with openidconnect 4.1.0, the Single S
 [[exemptions.bytemuck]]
 version = "1.25.2"
 criteria = "safe-to-deploy"
+
+[[exemptions.bytemuck_derive]]
+version = "1.12.1"
+criteria = "safe-to-deploy"
+notes = "2026-12-31: new to the workspace with skrifa 0.50.0, which reads the font of a plugin's badges (gl-2388); the imported audits end at 1.9.3; lifted by an imported or Ferrofin audit of 1.12.1"
 
 [[exemptions.byteorder-lite]]
 version = "0.1.0"

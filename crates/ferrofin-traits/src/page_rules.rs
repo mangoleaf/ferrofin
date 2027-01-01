@@ -1,6 +1,6 @@
-//! What plugins put on item pages and hide there: rules they hand over ahead of
-//! time and the server applies itself, so no plugin code runs because somebody
-//! browses.
+//! What plugins put on item pages and pictures, and hide there: rules they hand
+//! over ahead of time and the server applies itself, so no plugin code runs
+//! because somebody browses.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::MediaSourceInfo;
-use ferrofin_model::entities::MediaStreamType;
+use ferrofin_model::entities::{ImageType, MediaStreamType};
 use ferrofin_model::entities_media::{ChapterInfo, MediaStream};
 use ferrofin_model::media_info::MediaProtocol;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,81 @@ pub struct ItemLink {
     pub provider: String,
     /// The address, with [`ID_SLOT`] where the id goes.
     pub template: String,
+}
+
+/// Where on a picture a [`Badge`] is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BadgeCorner {
+    /// The top left corner.
+    TopLeft,
+    /// The top right corner, where clients draw their own mark of what is
+    /// watched.
+    TopRight,
+    /// The bottom left corner.
+    BottomLeft,
+    /// The bottom right corner.
+    BottomRight,
+}
+
+/// A short label a plugin puts on the poster and the thumbnail of an item, such
+/// as "4K". It is the same for every user.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Badge {
+    /// What it says.
+    pub text: String,
+    /// Where it is drawn.
+    pub corner: BadgeCorner,
+}
+
+/// The badges a plugin set, by the id of the item they are on.
+pub type BadgedItems = HashMap<Uuid, Arc<[Badge]>>;
+
+/// The badges on the pictures of `item`: those of every plugin in `rules`, one
+/// plugin after the other.
+#[must_use]
+pub fn badges_of(rules: &[Arc<PageRules>], item: Uuid) -> Vec<Badge> {
+    let sets = rules.iter().filter_map(|rules| rules.badges.get(&item));
+    sets.flat_map(|badges| badges.iter().cloned()).collect()
+}
+
+/// Whether badges are drawn on the pictures of this `kind`: a poster and a
+/// thumbnail stand for the item in a list.
+#[must_use]
+pub fn carries_badges(kind: ImageType) -> bool {
+    matches!(kind, ImageType::Primary | ImageType::Thumb)
+}
+
+/// What comes before the hash of the badges in the tag of a picture.
+const BADGED_IMAGE: &str = "-badges-";
+
+/// Marks `tag`, that of a picture in an answer, as one `badges` are drawn on. A
+/// client sends the tag back when it loads the picture, and loads a new one when
+/// the badges, and with them the tag, have changed.
+pub fn badge_image(tag: &mut String, badges: &[Badge]) {
+    tag.push_str(&mark_of(badges));
+}
+
+/// What `badges` add to the tag of a picture.
+fn mark_of(badges: &[Badge]) -> String {
+    // The same after a restart, unlike a `Hasher`'s.
+    let hash = ferrofin_common::extensions::md5_hex(format!("{badges:?}").as_bytes());
+    format!("{BADGED_IMAGE}{}", &hash[..8])
+}
+
+/// Whether `tag`, which a picture was asked for with, was
+/// [marked](badge_image). It does not say which badges: a picture gets those its
+/// item has now, as it is the picture the item has now.
+#[must_use]
+pub fn is_badged_image(tag: &str) -> bool {
+    tag.contains(BADGED_IMAGE)
+}
+
+/// Whether `tag` stands for other badges than `badges`, those its picture has
+/// now. A client must not keep that picture under it: the badges it stands for
+/// can come back.
+#[must_use]
+pub fn is_outdated_image(tag: &str, badges: &[Badge]) -> bool {
+    is_badged_image(tag) && (badges.is_empty() || !tag.contains(&mark_of(badges)))
 }
 
 /// What of an item a user does not want to see before they watched it.
@@ -247,6 +322,8 @@ pub struct PageRules {
     pub item_links: Vec<ItemLink>,
     /// What it hides from each user, by the user's id.
     pub hidden: HashMap<Uuid, Arc<HiddenItems>>,
+    /// The badges it puts on posters and thumbnails.
+    pub badges: Arc<BadgedItems>,
 }
 
 /// Whether a plugin still runs: `false` once it failed for good.
@@ -265,6 +342,9 @@ pub trait PageRuleStore: Send + Sync {
     /// Replaces what `plugin`, which was [added](Self::add_plugin), hides from
     /// `user`.
     fn set_hidden_items(&self, plugin: Uuid, user: Uuid, items: HiddenItems);
+
+    /// Replaces the badges of `plugin`, which was [added](Self::add_plugin).
+    fn set_badges(&self, plugin: Uuid, badges: BadgedItems);
 
     /// What of `item` any plugin hides from anyone, whether they watched it or
     /// not. A plugin that is off counts too: somebody may have opened the
@@ -315,6 +395,59 @@ mod tests {
             index_number: Some(5),
             ..BaseItemEntity::default()
         }
+    }
+
+    /// The tag changes with the badges and only with them, and says so to the
+    /// server when it comes back, whatever is appended to it.
+    #[test]
+    fn a_badged_picture_has_a_tag_of_its_badges() {
+        let badge = |text: &str, corner| Badge {
+            text: text.to_owned(),
+            corner,
+        };
+        let tag_with = |badges: &[Badge]| {
+            let mut tag = "0123456789abcdef".to_owned();
+            badge_image(&mut tag, badges);
+            tag
+        };
+        let four_k = tag_with(&[badge("4K", BadgeCorner::TopLeft)]);
+        // Written out: an address a client keeps has to outlive a restart.
+        assert_eq!(four_k, "0123456789abcdef-badges-e4241fec");
+        for other in [
+            badge("HDR", BadgeCorner::TopLeft),
+            badge("4K", BadgeCorner::BottomLeft),
+        ] {
+            assert_ne!(tag_with(&[other]), four_k);
+        }
+        let mut hidden = four_k;
+        hide_image(&mut hidden);
+        assert!(is_badged_image(&hidden) && is_hidden_image(&hidden));
+        assert!(!is_badged_image("0123456789abcdef-blurred"));
+    }
+
+    /// Each plugin's badges on an item add up, in the order of the plugins.
+    #[test]
+    fn badges_of_several_plugins_are_all_on_an_item() {
+        let plugin = |text: &str| {
+            let badge = Badge {
+                text: text.to_owned(),
+                corner: BadgeCorner::TopLeft,
+            };
+            Arc::new(PageRules {
+                badges: Arc::new(BadgedItems::from([(Uuid::from_u128(1), [badge].into())])),
+                ..PageRules::default()
+            })
+        };
+        let rules = [plugin("4K"), Arc::default(), plugin("8.1")];
+        let texts = |item| {
+            let badges = badges_of(&rules, Uuid::from_u128(item));
+            badges
+                .into_iter()
+                .map(|badge| badge.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(1), ["4K", "8.1"]);
+        assert_eq!(texts(2), [""; 0]);
     }
 
     #[test]

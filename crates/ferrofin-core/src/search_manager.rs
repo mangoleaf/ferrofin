@@ -31,6 +31,7 @@ use uuid::Uuid;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{SearchManager, SearchProviderQuery, SearchResults, UserManager};
 use ferrofin_traits::options::InternalItemsQuery;
+use ferrofin_traits::page_rules::PageRuleStore;
 use ferrofin_traits::persistence::ItemRepository;
 
 use crate::item_type_lookup::kind_from_type_name;
@@ -47,6 +48,8 @@ pub struct FerrofinSearchManager {
     /// Knows what plugins hide from a user
     /// ([`Self::with_hidden_details`]).
     details: Option<Arc<dyn DtoService>>,
+    /// Knows the badges on the hints' pictures ([`Self::with_page_rules`]).
+    page_rules: Option<Arc<dyn PageRuleStore>>,
 }
 
 impl std::fmt::Debug for FerrofinSearchManager {
@@ -73,6 +76,7 @@ impl FerrofinSearchManager {
             images: None,
             metadata_root: None,
             details: None,
+            page_rules: None,
         }
     }
 
@@ -81,6 +85,14 @@ impl FerrofinSearchManager {
     #[must_use]
     pub fn with_hidden_details(mut self, details: Arc<dyn DtoService>) -> Self {
         self.details = Some(details);
+        self
+    }
+
+    /// Attaches the badges plugins put on posters and thumbnails, so that a hint
+    /// has them as a list does. Without it none has.
+    #[must_use]
+    pub fn with_page_rules(mut self, page_rules: Arc<dyn PageRuleStore>) -> Self {
+        self.page_rules = Some(page_rules);
         self
     }
 
@@ -744,6 +756,12 @@ impl SearchManager for FerrofinSearchManager {
         }
         self.attach_channel_names(&mut hints).await?;
         self.attach_artwork(&mut hints, &items).await?;
+        if let Some(page_rules) = &self.page_rules {
+            let rules = page_rules.in_effect().await?;
+            for hint in &mut hints {
+                crate::page_rules::mark_hint_badges(hint, &rules);
+            }
+        }
         for item in items.iter().filter(|item| images_hidden.contains(&item.id)) {
             let id = Uuid::parse_str(&item.id).ok();
             for hint in hints.iter_mut().filter(|hint| Some(hint.id) == id) {
@@ -1113,6 +1131,34 @@ mod tests {
         let is_hidden = |tag: &Option<String>| {
             ferrofin_traits::page_rules::is_hidden_image(tag.as_deref().expect("a tag"))
         };
+        // What is badged, its own pictures or the series', has its tags marked.
+        let marked = |id: Uuid, type_| {
+            use ferrofin_traits::page_rules::{Badge, BadgeCorner, PageRules, is_badged_image};
+            let badge = Badge {
+                text: "4K".to_owned(),
+                corner: BadgeCorner::TopLeft,
+            };
+            let rules = PageRules {
+                badges: Arc::new([(id, [badge].into())].into()),
+                ..PageRules::default()
+            };
+            let mut found = SearchHint {
+                type_,
+                ..ep.clone()
+            };
+            crate::page_rules::mark_hint_badges(&mut found, &[Arc::new(rules)]);
+            [
+                &found.primary_image_tag,
+                &found.thumb_image_tag,
+                &found.backdrop_image_tag,
+            ]
+            .map(|tag| is_badged_image(tag.as_deref().expect("a tag")))
+        };
+        let thumb_owner = ep.thumb_image_item_id.as_deref().expect("an owner");
+        let thumb_owner = thumb_owner.parse().unwrap();
+        assert_eq!(marked(episode, ep.type_), [true, false, false]);
+        assert_eq!(marked(thumb_owner, ep.type_), [false, true, false]);
+        assert_eq!(marked(episode, BaseItemKind::Person), [false; 3]);
         assert!(is_hidden(&hidden.primary_image_tag));
         assert_eq!(hidden.thumb_image_tag, ep.thumb_image_tag);
         assert_eq!(hidden.backdrop_image_tag, ep.backdrop_image_tag);

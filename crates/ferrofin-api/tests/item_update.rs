@@ -1214,6 +1214,9 @@ impl PageRuleStore for Hiding {
     fn set_hidden_items(&self, _: Uuid, _: Uuid, _: ferrofin_traits::page_rules::HiddenItems) {
         unimplemented!()
     }
+    fn set_badges(&self, _: Uuid, _: ferrofin_traits::page_rules::BadgedItems) {
+        unimplemented!()
+    }
     fn hidden_from_anyone(&self, _: &BaseItemEntity, _: Option<&BaseItemEntity>) -> HiddenDetails {
         self.0
     }

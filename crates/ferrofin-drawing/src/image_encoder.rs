@@ -49,6 +49,7 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::Semaphore;
 
+use crate::badges;
 use crate::error::DrawingError;
 use crate::limits::{ImageLimits, ImageMemory};
 use crate::scaled_jpeg::{ScalableJpeg, swaps_axes};
@@ -458,9 +459,11 @@ impl ImageCrateEncoder {
         options: &ImageProcessingOptions,
         output_format: ImageFormat,
     ) -> Result<String, ServiceError> {
-        // Unsupported input: spit out the original path, like Skia does. A
-        // hidden one is tried by its content: a `.tbn` is a JPEG.
-        if !options.hidden && !Self::is_supported_input(input_path) {
+        // Unsupported input: spit out the original path, like Skia does. One
+        // that is hidden or has badges is tried by its content: a `.tbn` is a
+        // JPEG.
+        let is_drawn_on = options.hidden || !options.badges.is_empty();
+        if !is_drawn_on && !Self::is_supported_input(input_path) {
             return Ok(input_path.to_owned());
         }
 
@@ -813,6 +816,9 @@ pub(crate) fn decode_resized(
 /// throws on is [`ServiceError::InvalidInput`], so the processor serves the
 /// original, as `ProcessImage`'s catch does.
 ///
+/// The [badges](ImageProcessingOptions::badges) go over all of it, unless the
+/// image is too small for them to be read.
+///
 /// Every step works in place on one RGBA copy of the image. That copy, the
 /// blur's line of sums and the JPEG writer's premultiplied copy
 /// ([`premultiplied_rgb`]) are held against the resize budget until `write`
@@ -835,7 +841,12 @@ fn composite(
         .as_deref()
         .filter(|layer| !layer.trim().is_empty());
     let blur = options.blur.unwrap_or(0);
-    if background.is_none() && foreground.is_none() && blur == 0 {
+    let badges = if image.height() < badges::MIN_HEIGHT {
+        &[]
+    } else {
+        options.badges.as_slice()
+    };
+    if background.is_none() && foreground.is_none() && blur == 0 && badges.is_empty() {
         return write(&image);
     }
     let background = background
@@ -883,6 +894,7 @@ fn composite(
                     *pixel = src_over(shade, *pixel);
                 }
             }
+            badges::draw(&mut canvas, badges);
             write(&DynamicImage::ImageRgba8(canvas))
         },
     )?
@@ -896,7 +908,7 @@ type ChannelSums = [i128; 4];
 const BLUR_SUMS_BYTES: u64 = std::mem::size_of::<ChannelSums>() as u64;
 
 /// `top` drawn over `bottom` (`SrcOver`), both unpremultiplied, rounded.
-fn src_over(top: image::Rgba<u8>, bottom: image::Rgba<u8>) -> image::Rgba<u8> {
+pub(crate) fn src_over(top: image::Rgba<u8>, bottom: image::Rgba<u8>) -> image::Rgba<u8> {
     let top_alpha = f32::from(top[3]) / 255.0;
     let bottom_alpha = f32::from(bottom[3]) / 255.0 * (1.0 - top_alpha);
     let alpha = top_alpha + bottom_alpha;
@@ -1729,6 +1741,50 @@ mod tests {
         let image = image::RgbImage::from_pixel(1000, 30, image::Rgb([200; 3]));
         image.save(&input).expect("write fixture");
         assert_eq!(hidden(&dir, &input, None).await.dimensions(), (1000, 30));
+    }
+
+    /// Badges go on the picture at the size asked for: on a blurred one they are
+    /// sharp, one too low for them has none, and the file it is drawn from stays
+    /// as it was.
+    #[tokio::test]
+    async fn badges_are_drawn_last_and_only_where_they_can_be_read() {
+        let dir = TempDir::new().expect("tempdir");
+        let input = dir.path().join("grey.png").to_string_lossy().into_owned();
+        let grey = Rgba([128, 128, 128, 255]);
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(400, 600, grey))
+            .save(&input)
+            .expect("write fixture");
+        let before = std::fs::read(&input).expect("read");
+        let drawn_from = async |input: &str, height, hidden| {
+            let output = out_path(&dir, &format!("{height}-{hidden}.png"));
+            let options = ImageProcessingOptions {
+                max_height: Some(height),
+                hidden,
+                badges: vec![ferrofin_traits::page_rules::Badge {
+                    text: "4K".to_owned(),
+                    corner: ferrofin_traits::page_rules::BadgeCorner::TopLeft,
+                }],
+                supported_output_formats: vec![ImageFormat::Png],
+                ..Default::default()
+            };
+            let (now, png) = (Utc::now(), ImageFormat::Png);
+            ImageCrateEncoder::new()
+                .encode_image(input, now, &output, false, None, 100, &options, png)
+                .await
+                .map(|drawn| image::open(drawn).expect("decode").into_rgba8())
+                .expect("encode")
+        };
+        let drawn = |height, hidden| drawn_from(&input, height, hidden);
+        let plain = drawn(300, false).await;
+        assert_eq!(plain.dimensions(), (200, 300));
+        assert!(plain.pixels().any(|pixel| pixel[0] > 250), "no text");
+        assert_eq!(drawn(300, true).await, plain, "a grey one has no details");
+        // Kodi's name for a picture, which the extension does not give away.
+        let renamed = dir.path().join("grey.tbn").to_string_lossy().into_owned();
+        std::fs::copy(&input, &renamed).expect("copy");
+        assert_eq!(drawn_from(&renamed, 300, false).await, plain);
+        assert!(drawn(119, false).await.pixels().all(|pixel| *pixel == grey));
+        assert_eq!(std::fs::read(&input).expect("read"), before);
     }
 
     /// A picture hidden from a user has the size they ask for, and only its

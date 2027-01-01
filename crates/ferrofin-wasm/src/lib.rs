@@ -22,6 +22,7 @@
 //! server never goes down with a plugin.
 
 pub mod access;
+mod badges;
 pub mod bindings;
 pub mod capabilities;
 pub mod contract;
@@ -865,6 +866,7 @@ impl WasmPluginHost {
             let rules = PageRules {
                 item_links: item_links::saved_links(name, id, &plugin.state_path),
                 hidden: hidden_details::saved(name, id, &plugin.state_path),
+                badges: Arc::new(badges::saved(name, id, &plugin.state_path)),
             };
             // Weak: the plugin's thread holds the collaborators, and with them
             // this store.
