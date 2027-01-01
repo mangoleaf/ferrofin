@@ -337,9 +337,12 @@ there are three ways back in:
 
      ```sh
      sudo sh -c 'cat /var/lib/ferrofin/passwordreset*.json'                                       # the .deb
-     docker exec ferrofin sh -c 'cat /data/passwordreset*.json'                                   # Docker
-     kubectl exec -n ferrofin deploy/ferrofin -- sh -c 'cat /data/passwordreset*.json'            # Helm
+     docker cp "ferrofin:/data/passwordreset<md5>.json" .                                            # Docker
+     kubectl exec -n ferrofin deploy/ferrofin -- tar cf - "data/passwordreset<md5>.json" | tar xOf -  # Helm
      ```
+
+     The image has no `cat`, so the two container lines above copy or print the file out
+     (with the `<md5>` the page showed) instead of reading it inside the container.
 
   3. Enter the PIN on the page. It is now the password, exactly as you typed it: sign in with it,
      then set a new password in your profile, where the PIN is the current one.
