@@ -334,21 +334,60 @@ interface types {
     /// What `set-hidden-details` hides of an item.
     flags hidden-details {
         /// The title, original title and sort title. The host shows "Episode 5",
-        /// "Season 2" or "Movie" instead.
+        /// "Season 2" or "Movie" instead. The names of its files, versions and
+        /// trailers go too, and a search does not find it.
         title,
         /// The description and tagline: there are none, as on an item without.
         description,
+        /// Everybody in it and who made it: there is nobody.
+        cast,
+        /// The names of its chapters, which become "Chapter 3".
+        chapters,
+        /// Its pictures, which are blurred until only colours and large shapes
+        /// are left: posters, backdrops, logos and those of its chapters, and
+        /// the ones it borrows, but not those of its series. There are no
+        /// pictures on the seek bar.
+        images,
     }
 
     /// One thing `set-hidden-details` hides from a user.
     record hide-rule {
-        /// A movie or an episode, which is hidden itself; or a season or series,
-        /// for everything in it and not itself: the user picked it from a list,
-        /// and has to find it there again. An id that is none of these hides
-        /// nothing, and is no error.
+        /// A movie or an episode, which is hidden itself, with its extras; or a
+        /// season or series, for everything in it and not itself: the user
+        /// picked it from a list, and has to find it there again. An id that is
+        /// none of these hides nothing, and is no error.
         item-id: string,
         /// What to hide.
         hide: hidden-details,
+    }
+
+    /// Where on a picture a badge is drawn. Clients draw marks of their own on
+    /// top of the picture: the web client puts what is watched, and how many
+    /// episodes are not, in the top right, and the number of versions in the
+    /// top left.
+    enum badge-corner {
+        top-left,
+        top-right,
+        bottom-left,
+        bottom-right,
+    }
+
+    /// One label `set-badges` puts on a picture.
+    record badge {
+        /// What it says: at most 12 characters, without the spaces around it.
+        /// Short is best (`4K`, `HDR`): a long one is drawn smaller. Characters
+        /// the host's font (Noto Sans: Latin, Greek, Cyrillic) does not have are
+        /// left out, and a badge with nothing left is not drawn. Markup is text.
+        text: string,
+        corner: badge-corner,
+    }
+
+    /// The badges of one item.
+    record item-badges {
+        item-id: string,
+        /// All of them, at most 4. Empty takes them away. Those of one corner
+        /// follow each other from the edge inwards, while there is room.
+        badges: list<badge>,
     }
 
     /// One remote-artwork candidate a provider offers. The HOST downloads
@@ -1175,7 +1214,7 @@ interface host {
     use types.{log-level, http-request, http-response, item-summary, item-query, item-page,
         item-scope, item-detail, item-link, lyric-line, library-info, user-info, playing-info, user-limits,
         media-segment, media-technical-info, audio-window, audio-chunk, frame-request, video-frame, user-data-update,
-        message-target, collection-changes, item-tags, hide-rule};
+        message-target, collection-changes, item-tags, hide-rule, item-badges};
 
     /// Emits a log line into the server's tracing pipeline, tagged with the
     /// plugin's id and name.
@@ -1436,13 +1475,33 @@ interface host {
     /// fails for good. They end while it is disabled, and once it is
     /// uninstalled; a plugin that cannot be loaded at the start hides nothing.
     ///
-    /// This keeps a spoiler out of sight. It is no access control: a search
-    /// still finds an item by its real title, what is playing, search hints and
-    /// file names still have it, and so do the functions here that read items.
+    /// What somebody else plays is hidden from the user too: each sees a device
+    /// by their own rules. Playback itself does not change.
+    ///
+    /// This keeps a spoiler out of sight. It is no access control: lists are
+    /// still sorted by the real title, a picture's address without its tag has
+    /// the real one, and the functions here that read items have the real texts
+    /// and pictures.
     ///
     /// In a web request, only for the user who asks; for an administrator, any
     /// user. Needs `page-rules`.
     set-hidden-details: func(user-id: string, rules: list<hide-rule>) -> result<_, string>;
+
+    /// Puts short labels on the posters and thumbnails of items, in every client
+    /// and for every user: white on a dark box, drawn by the host, which leaves
+    /// the picture's file as it is. Each entry replaces the plugin's badges on
+    /// that item, and the other items keep theirs: send what changed, many items
+    /// in one call. At most 50000 items per call and per plugin. They count
+    /// towards the plugin's saved state. A call with an entry that is refused changes
+    /// nothing and is an error saying why.
+    ///
+    /// The host saves the badges, so the plugin is not called when somebody
+    /// browses, and they stay over a restart, and when the plugin crashes or
+    /// fails for good. They are gone while it is disabled, and once it is
+    /// uninstalled. Backdrops, logos, people, GIFs and SVGs get none,
+    /// and neither does a picture sent less than 120 pixels high.
+    /// Needs `page-rules`. In a web request, only an administrator's.
+    set-badges: func(entries: list<item-badges>) -> result<_, string>;
 
     /// Extracts one embedded subtitle stream of a library item as SRT
     /// bytes (≤ 10 MiB by default; operator-tunable). `stream-index` is
@@ -1529,8 +1588,9 @@ world plugin {
     ///   (`create-collection`, `update-collection`, `update-own-collection`,
     ///   `create-playlist`, `update-playlist`, `delete-own-list`,
     ///   `set-own-tags`).
-    /// - `page-rules`: put links on item pages (`set-item-links`), and hide
-    ///   titles and descriptions there (`set-hidden-details`).
+    /// - `page-rules`: put links on item pages (`set-item-links`) and badges on
+    ///   posters (`set-badges`), and hide details and pictures of items
+    ///   (`set-hidden-details`).
     /// - `web-scripts`: change the web client's files (`web-transforms`).
     /// - `media-content`: read what is in the media files (`extract-audio`,
     ///   `extract-frames`, `extract-subtitle-track`) and the pictures of an

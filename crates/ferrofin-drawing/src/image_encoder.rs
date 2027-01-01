@@ -49,6 +49,7 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::Semaphore;
 
+use crate::badges;
 use crate::error::DrawingError;
 use crate::limits::{ImageLimits, ImageMemory};
 use crate::scaled_jpeg::{ScalableJpeg, swaps_axes};
@@ -458,8 +459,11 @@ impl ImageCrateEncoder {
         options: &ImageProcessingOptions,
         output_format: ImageFormat,
     ) -> Result<String, ServiceError> {
-        // Unsupported input: spit out the original path, like Skia does.
-        if !Self::is_supported_input(input_path) {
+        // Unsupported input: spit out the original path, like Skia does. One
+        // that is hidden or has badges is tried by its content: a `.tbn` is a
+        // JPEG.
+        let is_drawn_on = options.hidden || !options.badges.is_empty();
+        if !is_drawn_on && !Self::is_supported_input(input_path) {
             return Ok(input_path.to_owned());
         }
 
@@ -473,8 +477,18 @@ impl ImageCrateEncoder {
             return Ok(input_path.to_owned());
         }
 
-        let resized =
-            source.resize_to(memory, input_path, |size| get_new_image_size(options, size))?;
+        let resized = if options.hidden {
+            let small = source.resize_to(memory, input_path, |size| {
+                let side = HIDDEN_IMAGE_SIDE;
+                let small = resize(size, 0, 0, side, side);
+                // The short side of a thin picture rounds to nothing.
+                ImageDimensions::new(small.width.max(1), small.height.max(1))
+            })?;
+            let target = get_new_image_size(options, original);
+            Self::resize_exact(memory, &small, target)?
+        } else {
+            source.resize_to(memory, input_path, |size| get_new_image_size(options, size))?
+        };
         let format = Self::crate_format(output_format);
         composite(memory, resized, options, format, |image| {
             Self::write(image, output_path, format, quality)
@@ -802,6 +816,9 @@ pub(crate) fn decode_resized(
 /// throws on is [`ServiceError::InvalidInput`], so the processor serves the
 /// original, as `ProcessImage`'s catch does.
 ///
+/// The [badges](ImageProcessingOptions::badges) go over all of it, unless the
+/// image is too small for them to be read.
+///
 /// Every step works in place on one RGBA copy of the image. That copy, the
 /// blur's line of sums and the JPEG writer's premultiplied copy
 /// ([`premultiplied_rgb`]) are held against the resize budget until `write`
@@ -824,7 +841,12 @@ fn composite(
         .as_deref()
         .filter(|layer| !layer.trim().is_empty());
     let blur = options.blur.unwrap_or(0);
-    if background.is_none() && foreground.is_none() && blur == 0 {
+    let badges = if image.height() < badges::MIN_HEIGHT {
+        &[]
+    } else {
+        options.badges.as_slice()
+    };
+    if background.is_none() && foreground.is_none() && blur == 0 && badges.is_empty() {
         return write(&image);
     }
     let background = background
@@ -872,6 +894,7 @@ fn composite(
                     *pixel = src_over(shade, *pixel);
                 }
             }
+            badges::draw(&mut canvas, badges);
             write(&DynamicImage::ImageRgba8(canvas))
         },
     )?
@@ -885,7 +908,7 @@ type ChannelSums = [i128; 4];
 const BLUR_SUMS_BYTES: u64 = std::mem::size_of::<ChannelSums>() as u64;
 
 /// `top` drawn over `bottom` (`SrcOver`), both unpremultiplied, rounded.
-fn src_over(top: image::Rgba<u8>, bottom: image::Rgba<u8>) -> image::Rgba<u8> {
+pub(crate) fn src_over(top: image::Rgba<u8>, bottom: image::Rgba<u8>) -> image::Rgba<u8> {
     let top_alpha = f32::from(top[3]) / 255.0;
     let bottom_alpha = f32::from(bottom[3]) / 255.0 * (1.0 - top_alpha);
     let alpha = top_alpha + bottom_alpha;
@@ -1151,6 +1174,11 @@ fn image_dimensions(image: &DynamicImage) -> ImageDimensions {
 /// Not a setting (owner decision): the blur hash, whose 128 px input is
 /// blurred anyway, decodes at a factor of 1.
 const THUMBNAIL_DECODE_FACTOR: u32 = 2;
+
+/// The longest side a [hidden](ImageProcessingOptions::hidden) image is shrunk
+/// to before it is drawn at the size asked for, in pixels: its colours and
+/// large shapes are left, and no face or writing.
+const HIDDEN_IMAGE_SIDE: i32 = 12;
 
 /// The longest side of the image a blur hash is computed from. Upstream's:
 /// `SkiaEncoder.GetImageBlurHash` passes 128×128 ("Any larger than 128x128 is
@@ -1676,6 +1704,131 @@ mod tests {
             .save(&path)
             .expect("write fixture");
         path.to_string_lossy().into_owned()
+    }
+
+    /// `input` as a user it is hidden from gets it.
+    async fn hidden(dir: &TempDir, input: &str, max_width: Option<i32>) -> image::GrayImage {
+        let options = ImageProcessingOptions {
+            max_width,
+            quality: 90,
+            hidden: true,
+            ..Default::default()
+        };
+        let output = out_path(dir, "out.png");
+        let written = ImageCrateEncoder::new()
+            .encode_image(
+                input,
+                Utc::now(),
+                &output,
+                false,
+                None,
+                90,
+                &options,
+                ImageFormat::Png,
+            )
+            .await
+            .expect("encode");
+        assert_eq!(written, output);
+        image::open(&output).expect("decodes").to_luma8()
+    }
+
+    /// A thin picture, whose short side would be less than a pixel, is drawn
+    /// like any other.
+    #[tokio::test]
+    async fn a_thin_hidden_picture_is_drawn() {
+        let dir = TempDir::new().expect("tempdir");
+        let input = out_path(&dir, "line.png");
+        let image = image::RgbImage::from_pixel(1000, 30, image::Rgb([200; 3]));
+        image.save(&input).expect("write fixture");
+        assert_eq!(hidden(&dir, &input, None).await.dimensions(), (1000, 30));
+    }
+
+    /// Badges go on the picture at the size asked for: on a blurred one they are
+    /// sharp, one too low for them has none, and the file it is drawn from stays
+    /// as it was.
+    #[tokio::test]
+    async fn badges_are_drawn_last_and_only_where_they_can_be_read() {
+        let dir = TempDir::new().expect("tempdir");
+        let input = dir.path().join("grey.png").to_string_lossy().into_owned();
+        let grey = Rgba([128, 128, 128, 255]);
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(400, 600, grey))
+            .save(&input)
+            .expect("write fixture");
+        let before = std::fs::read(&input).expect("read");
+        let drawn_from = async |input: &str, height, hidden| {
+            let output = out_path(&dir, &format!("{height}-{hidden}.png"));
+            let options = ImageProcessingOptions {
+                max_height: Some(height),
+                hidden,
+                badges: vec![ferrofin_traits::page_rules::Badge {
+                    text: "4K".to_owned(),
+                    corner: ferrofin_traits::page_rules::BadgeCorner::TopLeft,
+                }],
+                supported_output_formats: vec![ImageFormat::Png],
+                ..Default::default()
+            };
+            let (now, png) = (Utc::now(), ImageFormat::Png);
+            ImageCrateEncoder::new()
+                .encode_image(input, now, &output, false, None, 100, &options, png)
+                .await
+                .map(|drawn| image::open(drawn).expect("decode").into_rgba8())
+                .expect("encode")
+        };
+        let drawn = |height, hidden| drawn_from(&input, height, hidden);
+        let plain = drawn(300, false).await;
+        assert_eq!(plain.dimensions(), (200, 300));
+        assert!(plain.pixels().any(|pixel| pixel[0] > 250), "no text");
+        assert_eq!(drawn(300, true).await, plain, "a grey one has no details");
+        // Kodi's name for a picture, which the extension does not give away.
+        let renamed = dir.path().join("grey.tbn").to_string_lossy().into_owned();
+        std::fs::copy(&input, &renamed).expect("copy");
+        assert_eq!(drawn_from(&renamed, 300, false).await, plain);
+        assert!(drawn(119, false).await.pixels().all(|pixel| *pixel == grey));
+        assert_eq!(std::fs::read(&input).expect("read"), before);
+    }
+
+    /// A picture hidden from a user has the size they ask for, and only its
+    /// large shapes: what is a hundredth of its height wide is gone.
+    #[rstest]
+    #[case::jpeg("poster.jpg", 600, 900)]
+    #[case::renamed_jpeg("poster.tbn", 600, 900)]
+    #[case::png("poster.png", 600, 900)]
+    #[case::gif("poster.gif", 300, 450)]
+    #[case::wide("backdrop.jpg", 1920, 1080)]
+    #[tokio::test]
+    async fn a_hidden_picture_shows_only_large_shapes(
+        #[case] name: &str,
+        #[case] width: u32,
+        #[case] height: u32,
+    ) {
+        let dir = TempDir::new().expect("tempdir");
+        // Black and white stripes above, all white below.
+        let stripe = height / 100;
+        let image = image::RgbImage::from_fn(width, height, |x, y| {
+            let dark = y < height / 2 && (x / stripe).is_multiple_of(2);
+            image::Rgb([if dark { 0 } else { 255 }; 3])
+        });
+        let input = out_path(&dir, name);
+        let format = CrateFormat::from_path(name).unwrap_or(CrateFormat::Jpeg);
+        image
+            .save_with_format(&input, format)
+            .expect("write fixture");
+
+        for (max_width, size) in [
+            (None, (width, height)),
+            (Some(150), (150, 150 * height / width)),
+        ] {
+            let drawn = hidden(&dir, &input, max_width).await;
+            assert_eq!((drawn.width(), drawn.height()), size);
+            let row = |y: u32| (drawn.width() / 4..drawn.width() * 3 / 4).map(move |x| (x, y));
+            let [upper, lower] = [1, 3].map(|quarter| {
+                let values = row(drawn.height() * quarter / 4).map(|(x, y)| drawn[(x, y)].0[0]);
+                let (least, most) = values.fold((255, 0), |(a, b), v| (a.min(v), b.max(v)));
+                (least, most)
+            });
+            assert!(upper.1 - upper.0 < 40, "stripes left in {name}: {upper:?}");
+            assert!(upper.1 < lower.0 - 60, "{name}: {upper:?} above {lower:?}");
+        }
     }
 
     /// gl-143: an encode lands at its path only complete. The processor serves

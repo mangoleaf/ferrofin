@@ -22,6 +22,7 @@
 //! server never goes down with a plugin.
 
 pub mod access;
+mod badges;
 pub mod bindings;
 pub mod capabilities;
 pub mod contract;
@@ -138,8 +139,8 @@ pub struct WasmSettings {
     /// How long past a call's deadline its caller waits before the call is
     /// lost and the plugin disabled until restart, in seconds
     /// (`FERROFIN_WASM_CALL_GRACE_SECS`, default 10 — owner decision on
-    /// gl-600, 2026-10-31). More than one epoch tick, so a guest within its
-    /// budget is never declared lost.
+    /// gl-600, 2026-10-31). At least 2, so a guest interrupted a little late
+    /// is not declared lost.
     pub call_grace_secs: u32,
     /// Per-plugin linear-memory cap in MiB (`FERROFIN_WASM_MEMORY_LIMIT_MB`,
     /// default 128 — confirmed 2026-08-13 after the measured ~6–7 MiB
@@ -865,6 +866,7 @@ impl WasmPluginHost {
             let rules = PageRules {
                 item_links: item_links::saved_links(name, id, &plugin.state_path),
                 hidden: hidden_details::saved(name, id, &plugin.state_path),
+                badges: Arc::new(badges::saved(name, id, &plugin.state_path)),
             };
             // Weak: the plugin's thread holds the collaborators, and with them
             // this store.
@@ -1421,7 +1423,7 @@ fn load_one(
         ),
         plugin_id: String::new(), // filled from the descriptor below
         memory_limit_bytes: settings.memory_limit_mb as usize * 1024 * 1024,
-        timeout_ticks: u64::from(settings.call_timeout_secs),
+        timeout_secs: settings.call_timeout_secs,
         watch,
         http: Arc::clone(http),
         // Loading calls (`descriptor` etc.) run before the id is known, so
@@ -1556,7 +1558,6 @@ fn build_runtime_parts(
         .map_err(|e| ServiceError::backend(format!("wasm engine init failed: {e:#}")))?;
 
     // One ticker advances the epoch for every plugin of this engine.
-    // 1 tick == 1 second == the unit of FERROFIN_WASM_CALL_TIMEOUT_SECS.
     // The ticker holds only a WEAK engine handle: when the last real handle
     // drops, the upgrade fails and the thread exits instead of pinning the
     // engine and its compiled code forever.
@@ -1891,7 +1892,7 @@ fn validate_on_this_thread(
         plugin_name: "install-validation".to_owned(),
         plugin_id: String::new(),
         memory_limit_bytes: settings.memory_limit_mb as usize * 1024 * 1024,
-        timeout_ticks: u64::from(settings.call_timeout_secs),
+        timeout_secs: settings.call_timeout_secs,
         watch,
         http,
         private_http_allowed: false,

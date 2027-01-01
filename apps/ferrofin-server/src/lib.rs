@@ -986,6 +986,10 @@ async fn serve_once(
 /// timer and record the showing twice. They get `shutdown_timeout_secs`
 /// between them, as upstream's hosted services get the host's
 /// `ShutdownTimeout` to stop in, so a stuck tuner cannot hold a restart.
+///
+/// The library monitor stops watching the libraries in what is left of that
+/// time, as upstream's does on `ApplicationStopping`: this process lives on
+/// after a restart, and the next lifetime watches them itself.
 async fn tear_down_host(
     wired: WiredApp,
     discovery: Option<tokio::task::JoinHandle<()>>,
@@ -1006,13 +1010,25 @@ async fn tear_down_host(
         }
     };
     let timeout = std::time::Duration::from_secs(u64::from(timeout_secs));
-    if tokio::time::timeout(timeout, playback).await.is_err() {
+    let deadline = tokio::time::Instant::now() + timeout;
+    if tokio::time::timeout_at(deadline, playback).await.is_err() {
         tracing::warn!(
             timeout_secs,
             "attachment extractions, transcodes or recordings were still stopping when the shutdown timeout ran out; going on without them"
         );
     }
     stop_background_tasks(wired.background).await;
+    // After the task that starts the monitor. Out of time, the watches are still
+    // removed, only later: a stop that has begun runs on without its caller.
+    let monitor = wired.state.library_monitor.stop();
+    match tokio::time::timeout_at(deadline, monitor).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "failed to stop watching the libraries"),
+        Err(_) => tracing::warn!(
+            timeout_secs,
+            "the libraries were still being watched when the shutdown timeout ran out; going on without waiting"
+        ),
+    }
 }
 
 /// Binds discovery only for an enabled server lifetime. Failure leaves HTTP up.

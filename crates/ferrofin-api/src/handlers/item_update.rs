@@ -40,7 +40,7 @@ use ferrofin_model::dto::{DayOfWeek, MetadataEditorInfo, NameGuidPair, NameValue
 use ferrofin_model::entities::{MetadataField, SeriesStatus, Video3DFormat};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::InternalItemsQuery;
-use ferrofin_traits::page_rules::{HiddenDetails, hidden_title};
+use ferrofin_traits::page_rules::{HiddenDetails, belongs_to, hidden_title};
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 use ferrofin_util::finite::finite_or_none;
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
@@ -116,7 +116,13 @@ pub(crate) async fn update_item(
     // row: the scan merges onto the stored row and honours `LockedFields`,
     // so an unlocked edit survives a rescan that runs no provider.
     if let Some(page_rules) = &state.page_rules {
-        keep_hidden(&mut request, &item, page_rules.hidden_from_anyone(&item));
+        // An extra is hidden with the film it is of.
+        let owner = match belongs_to(&item) {
+            Some(owner) => state.library.get_item_by_id(owner).await?,
+            None => None,
+        };
+        let hidden = page_rules.hidden_from_anyone(&item, owner.as_ref());
+        keep_hidden(&mut request, &item, hidden);
     }
     apply_update(&mut item, &request, &*state.localization);
     let people: Option<Vec<PeopleEntity>> = request
@@ -483,6 +489,10 @@ fn keep_hidden(request: &mut UpdateItemRequest, item: &BaseItemEntity, hidden: H
         {
             *taglines = item.tagline.iter().cloned().collect();
         }
+    }
+    if hidden.cast && request.people.as_ref().is_some_and(Vec::is_empty) {
+        // As an absent list, which changes nothing.
+        request.people = None;
     }
 }
 

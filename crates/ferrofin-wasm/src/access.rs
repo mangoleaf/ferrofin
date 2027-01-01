@@ -150,7 +150,7 @@ impl Group {
             | "update-playlist"
             | "delete-own-list"
             | "set-own-tags" => Self::OwnLists,
-            "set-item-links" | "set-hidden-details" => Self::PageRules,
+            "set-item-links" | "set-hidden-details" | "set-badges" => Self::PageRules,
             "web-transforms" => Self::WebScripts,
             "extract-audio"
             | "extract-frames"

@@ -152,7 +152,7 @@ fn build_order_by(
 )]
 async fn get_log_entries(
     State(state): State<AppState>,
-    _auth: RequireAdmin,
+    RequireAdmin(auth): RequireAdmin,
     Query(query): Query<GetLogEntriesQuery>,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<Json<QueryResult<ActivityLogEntry>>, ApiError> {
@@ -172,8 +172,56 @@ async fn get_log_entries(
         severity: query.severity,
         order_by,
     };
-    let result = state.activity.get_paged_result(&manager_query).await?;
+    let mut result = state.activity.get_paged_result(&manager_query).await?;
+    hide_titles(&state, auth.user.as_deref(), &mut result.items).await?;
     Ok(Json(result))
+}
+
+/// Takes the titles plugins hide from `viewer` out of `entries` such as "Ada is
+/// playing The Cold Ocean - Sour Secret on TV".
+async fn hide_titles(
+    state: &AppState,
+    viewer: Option<&ferrofin_db::entities::users::UserEntity>,
+    entries: &mut [ActivityLogEntry],
+) -> Result<(), ApiError> {
+    let item = |entry: &ActivityLogEntry| uuid::Uuid::parse_str(entry.item_id.as_deref()?).ok();
+    let items: Vec<_> = entries.iter().filter_map(item).collect();
+    let hidden = crate::hidden::hidden_items(state, viewer, &items).await?;
+    for entry in entries {
+        let Some(id) = item(entry) else { continue };
+        let Some(shown) = crate::hidden::title_shown(&hidden, id) else {
+            continue;
+        };
+        let title = hidden[&id].0.name.as_deref().unwrap_or_default();
+        // The title may have been another then.
+        entry.name = with_shown(&entry.name, title, &shown).unwrap_or_else(|| shown.clone());
+        for text in [&mut entry.overview, &mut entry.short_overview] {
+            if let Some(told) = with_shown(text.as_deref().unwrap_or_default(), title, &shown) {
+                *text = Some(told);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `text` with `shown` for the words `title`, or `None` without those. A film
+/// called "Up" is not in "Upstairs TV".
+fn with_shown(text: &str, title: &str, shown: &str) -> Option<String> {
+    if title.is_empty() {
+        return None;
+    }
+    let goes_on = |next: Option<char>| next.is_some_and(char::is_alphanumeric);
+    let mut told = String::new();
+    let mut from = 0;
+    for (at, _) in text.match_indices(title) {
+        let end = at + title.len();
+        if !goes_on(text[..at].chars().next_back()) && !goes_on(text[end..].chars().next()) {
+            told.push_str(&text[from..at]);
+            told.push_str(shown);
+            from = end;
+        }
+    }
+    (from > 0).then(|| told + &text[from..])
 }
 
 /// Registers this controller's real routes onto `router`.
@@ -182,4 +230,20 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
 }
 crate::query::query_parameters! {
     GetLogEntriesQuery {} => [("get", "/System/ActivityLog/Entries")];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_shown;
+
+    #[test]
+    fn a_title_goes_as_words_and_not_as_letters() {
+        let shown = |text, title| with_shown(text, title, "Movie");
+        let told = shown("Ada is playing Up on Upstairs TV", "Up");
+        assert_eq!(told.as_deref(), Some("Ada is playing Movie on Upstairs TV"));
+        let told = shown("Ünal: «Ü», Ü", "Ü");
+        assert_eq!(told.as_deref(), Some("Ünal: «Movie», Movie"));
+        assert_eq!(shown("Ada is playing It on Upstairs TV", "Up"), None);
+        assert_eq!(shown("Ada is playing It", ""), None);
+    }
 }

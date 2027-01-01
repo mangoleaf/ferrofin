@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
+use walkdir::WalkDir;
 
 use ferrofin_traits::error::ServiceError;
 
@@ -41,13 +42,65 @@ pub struct NotifyFileSystemWatcher {
     inner: Arc<Mutex<RecommendedWatcher>>,
     /// Roots currently watched (without a trailing slash), for
     /// `unwatch_all` — and for the event callback, which drops a
-    /// metadata-only change of a root itself.
+    /// metadata-only change of a root itself. One whose watch failed is here
+    /// too: part of it may be watched.
     watched: Arc<Mutex<HashSet<String>>>,
     /// Every library location (without a trailing slash), from
     /// [`FileSystemWatcher::set_library_roots`]: the event callback drops a
     /// metadata-only change of these too, including locations nested in a
     /// watched root, which are never watched on their own.
     library_roots: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Watches `root` and every folder below it, leaving out one that may not be
+/// read: `notify` ends its walk there, while upstream's `OnWatcherError` logs
+/// it and its watcher goes on with the rest.
+fn watch_tree(os_watcher: &mut RecommendedWatcher, root: &Path) -> notify::Result<()> {
+    // Below the root: a root that may not be read is an error of its own. So is
+    // the system's limit of watches, which no other folder would get past.
+    let left_out = |error: &notify::Error| {
+        matches!(&error.kind, notify::ErrorKind::Io(io)
+            if io.kind() == std::io::ErrorKind::PermissionDenied)
+            && error.paths.first().is_some_and(|path| path != root)
+    };
+    let error = match os_watcher.watch(root, RecursiveMode::Recursive) {
+        Err(error) if left_out(&error) => error,
+        watched => return watched,
+    };
+    // Links are followed, as in `notify`'s own walk.
+    let walk = || {
+        WalkDir::new(root)
+            .min_depth(1)
+            .follow_links(true)
+            .into_iter()
+    };
+    // shortcut: with a link that leads back up, only what the walk above got to
+    // is watched. `notify` leaves such a link out of a walk from the root, but
+    // would follow it in one from a folder between the two, and then name
+    // folders by their path through the link. To watch the rest too, it has to
+    // take folders one at a time.
+    if walk().any(|folder| folder.is_err_and(|error| error.loop_ancestor().is_some())) {
+        return Err(error);
+    }
+    tracing::warn!(%error, "changes in a folder that cannot be read go unnoticed");
+    let mut folders = walk();
+    while let Some(folder) = folders.next() {
+        let Ok(folder) = folder else { continue };
+        if !folder.file_type().is_dir() {
+            continue;
+        }
+        match os_watcher.watch(folder.path(), RecursiveMode::Recursive) {
+            Ok(()) => folders.skip_current_dir(),
+            // This folder, or one below it that the walk still comes to.
+            Err(error) if left_out(&error) => {
+                tracing::debug!(%error, "a folder cannot be read, so it is not watched");
+            }
+            // Removed since it was listed.
+            Err(error) if matches!(error.kind, notify::ErrorKind::PathNotFound) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// `path` without its trailing slashes (`/` stays `/`).
@@ -195,20 +248,21 @@ impl FileSystemWatcher for NotifyFileSystemWatcher {
         // watch on a thread-pool task, `LibraryMonitor.StartWatchingPath`).
         //
         // The root joins the watched set in the same job, under the watcher's
-        // lock, once the watch exists: a job runs on even when this future is
+        // lock, once the walk is over: a job runs on even when this future is
         // dropped, and the set must still name every watch `unwatch_all` has
-        // to remove.
+        // to remove. So it joins when the walk failed too: one that ended early
+        // keeps the watches it had added.
         let inner = Arc::clone(&self.inner);
         let watched = Arc::clone(&self.watched);
         let root = path.to_owned();
         tokio::task::spawn_blocking(move || {
             let mut os_watcher = inner.lock().expect("watcher lock not poisoned");
-            os_watcher.watch(Path::new(&root), RecursiveMode::Recursive)?;
+            let walked = watch_tree(&mut os_watcher, Path::new(&root));
             watched
                 .lock()
                 .expect("watched set not poisoned")
                 .insert(root_key(&root));
-            Ok::<_, notify::Error>(())
+            walked
         })
         .await
         .map_err(|e| ServiceError::backend(format!("watch task for {path} did not finish: {e}")))?
@@ -660,6 +714,113 @@ mod tests {
         assert!(watcher.watched.lock().unwrap().is_empty());
     }
 
+    /// A root watched folder by folder, around one that may not be read, is
+    /// released whole.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unwatch_all_releases_a_root_with_a_closed_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let closed = dir.path().join("lost+found");
+        let film = dir.path().join("Film");
+        for folder in [&closed, &film] {
+            std::fs::create_dir(folder).expect("folder");
+        }
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&closed, mode).expect("permissions");
+        };
+        let (watcher, mut rx) = NotifyFileSystemWatcher::new().expect("watcher");
+        allow(0o000);
+        let started = watcher.watch(&dir.path().to_string_lossy()).await;
+        allow(0o755);
+        started.expect("the other folder is watched");
+        watcher.unwatch_all().await.expect("unwatch_all");
+
+        std::fs::write(film.join("after.mkv"), b"x").expect("write");
+        // Only this path: the change of permissions above may be reported.
+        let reported = recv_until(&mut rx, |path| path.ends_with("after.mkv"));
+        let got = tokio::time::timeout(Duration::from_millis(300), reported).await;
+        assert!(got.is_err(), "reported after unwatch_all: {got:?}");
+    }
+
+    /// Folders that may not be read, one in the root and one further down, do
+    /// not keep the others from being watched.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_without_permission_leaves_the_others_watched() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        // As the watcher reports it: macOS keeps temp folders behind a link.
+        let root = dir.path().canonicalize().expect("the root");
+        let open: Vec<_> = (0..12)
+            .map(|n| root.join(format!("Film {n}/extras")))
+            .collect();
+        let closed = [root.join("lost+found"), open[5].join("closed")];
+        for folder in open.iter().chain(&closed) {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        let allow = |mode| {
+            for folder in &closed {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(folder, mode).expect("permissions");
+            }
+        };
+        let (watcher, mut rx) = NotifyFileSystemWatcher::new().expect("watcher");
+        allow(0o000);
+        let started = watcher.watch(&root.to_string_lossy()).await;
+        allow(0o755);
+        started.expect("the other folders are watched");
+
+        for folder in &open {
+            std::fs::write(folder.join("new.mkv"), b"x").expect("write");
+        }
+        let mut missing: HashSet<String> = open
+            .iter()
+            .map(|folder| folder.join("new.mkv").to_string_lossy().into_owned())
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !missing.is_empty() {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(path)) => missing.remove(&path),
+                _ => panic!("not reported: {missing:?}"),
+            };
+        }
+    }
+
+    /// Links that lead back up, beside a folder that may not be read: nothing
+    /// is reported by a path through such a link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_back_up_beside_a_closed_folder_hides_no_real_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let closed = dir.path().join("lost+found");
+        std::fs::create_dir(&closed).expect("folder");
+        let films: Vec<_> = (0..6)
+            .map(|n| dir.path().join(format!("Film {n}")))
+            .collect();
+        for film in &films {
+            std::fs::create_dir(film).expect("folder");
+            std::os::unix::fs::symlink(dir.path(), film.join("loop")).expect("link");
+        }
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&closed, mode).expect("permissions");
+        };
+        let (watcher, mut rx) = NotifyFileSystemWatcher::new().expect("watcher");
+        allow(0o000);
+        let _ = watcher.watch(&dir.path().to_string_lossy()).await;
+        allow(0o755);
+
+        for film in &films {
+            std::fs::write(film.join("new.mkv"), b"x").expect("write");
+        }
+        let through_a_link = recv_until(&mut rx, |path| path.contains("/loop/"));
+        let got = tokio::time::timeout(Duration::from_millis(300), through_a_link).await;
+        assert!(got.is_err(), "{got:?}");
+    }
+
     #[tokio::test]
     async fn watching_a_missing_root_errors() {
         let (watcher, _rx) = NotifyFileSystemWatcher::new().expect("watcher");
@@ -669,5 +830,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        // Recorded all the same: a walk that fails may have watched a part.
+        assert_eq!(watcher.watched.lock().unwrap().len(), 1);
     }
 }

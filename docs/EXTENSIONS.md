@@ -600,7 +600,7 @@ artwork wherever the library's settings enable it.
 | `watch-state-write` | `set-user-data`: marking an item watched, liked, a favorite, or partly watched. |
 | `messages` | `send-message`: [messages on people's devices](#messages). |
 | `own-lists` | [The plugin's own collections, playlists and tags](#own-lists): `create-collection`, `update-collection`, `update-own-collection`, `create-playlist`, `update-playlist`, `delete-own-list` and `set-own-tags`. |
-| `page-rules` | `set-item-links`: [links on item pages](#item-links). `set-hidden-details`: [titles and descriptions hidden from a user](#hidden-details) until they have watched the item. |
+| `page-rules` | `set-item-links`: [links on item pages](#item-links). `set-hidden-details`: [titles, descriptions, cast, chapter names and pictures hidden from a user](#hidden-details) until they have watched the item. `set-badges`: [short texts on posters](#badges). |
 | `web-scripts` | `web-transforms`: changing the web client for every user. |
 | `media-content` | What is in the media files: `extract-audio`, `extract-frames` and `extract-subtitle-track`; an item's pictures (`item-image`); and adding to an item with `write-lyrics`, `write-subtitles` and `write-media-segments`. |
 
@@ -975,34 +975,95 @@ so no plugin code runs when somebody opens a page.
   person's request, not while it loads.
 
 <a id="hidden-details"></a>
-**Spoilers (`set-hidden-details`, contract 0.6.0)** — a plugin hides the titles and descriptions of what a
-user has not watched yet: that user sees "Episode 5" and no description in every client, and everybody else
-sees the real ones. It hands over a list of rules per user and the server applies them, so no plugin code
-runs when somebody browses.
+**Spoilers (`set-hidden-details`, contract 0.6.0)** — a plugin hides titles, descriptions, the cast,
+chapter names and pictures of what a user has not watched yet: that user sees "Episode 5" and no description in
+every client, and blurred pictures in those that send a picture's tag back when they load it, as the web
+client does. Everybody else sees the real ones. It hands over a list of rules per user and the server applies
+them, so no plugin code runs when somebody browses.
 
-- A rule names an item and what to hide: the title (with the original and the sort title), the description
-  (with the tagline), or both. A movie or an episode is hidden itself, a movie with its other versions. A
-  season or series stands for everything in it and is not hidden itself, because the user picked it from a
-  list and has to find it there.
-- The plugin does not choose what is shown instead. It is "Movie", "Season 2", "Specials" or "Episode 5",
-  in English. An episode without its title names its season by number too.
-- An item shows once the user has watched it, and hides again when they mark it unwatched. A season shows
-  once all of it is watched. Administrators see no more than others: a rule for one hides from them too.
+- A rule names an item and any of five things to hide:
+
+  | Flag | What goes |
+  |---|---|
+  | `title` | The title, the original and the sort title, and the names of its files, versions and trailers. A search does not find it, by any word. |
+  | `description` | The description and the tagline. |
+  | `cast` | Everybody in it and who made it. |
+  | `chapters` | The names of its chapters, which become "Chapter 1", "Chapter 2". |
+  | `images` | Its pictures, those of its chapters and those it borrows from its season are blurred: colours and large shapes are left, no face and no writing. Those of its series stay. The seek bar has none of its own; the web client shows those of the chapters there. |
+
+- A movie or an episode is hidden itself, a movie with its other versions, and both with their extras and
+  trailers. A season or series stands for everything in it, its extras and trailers too, and is not hidden
+  itself, because the user picked it from a list and has to find it there.
+- The plugin does not choose what is shown instead. It is "Movie", "Season 2", "Specials" or "Episode 5", in
+  English. An episode without its title names its season by number too. A trailer is "Trailer", another extra
+  "Video", and a file "Version 1 (1080p)".
+- The server blurs a picture itself, once per size, and keeps the result in its image cache beside the real
+  one; the file in the library is never changed. One it cannot draw (an SVG) is missing for that user
+  instead. The answer carries a picture's tag with `-blurred` at the end, and the client sends the tag back
+  with the request for the picture: that is how the server knows what to send, and why the real one shows as
+  soon as the item is watched.
+- It holds wherever that user would read it, not only on item pages: search and its suggestions, the version
+  and track menus, "Because you liked …", the activity log, and what other people are playing. Two people who
+  look at the same device each see it by their own rules.
+- Playing does not change. Files keep their ids and tracks, and an audio or subtitle track loses its title
+  only when that has the item's title in it, and always in an extra. An app that opens the files itself
+  instead of asking the server (Kodi with direct paths) cannot open a hidden item, because its path is a file
+  name.
+- An item shows once the user has watched it, and hides again when they mark it unwatched. An extra shows with
+  the film, episode, season or series it belongs to; a season or series counts as watched once all of it is.
+  Administrators see no more than others: a rule for one hides from them too.
 - Each call replaces the plugin's list for that user; an empty one shows everything. At most 5,000 rules per
   user. What several plugins hide adds up. The rules are saved with the plugin's state, so they are back after
   a restart before the plugin has run, and they stay when it crashes or fails for good. They end while it is
   disabled, and once it is uninstalled. A plugin that cannot be loaded at the start of the server hides
-  nothing until it loads again. The rules count towards the size of the plugin's state: 5,000 take about
-  200 KB.
-- **Editing a hidden item is safe.** When an item is saved, the title it is shown under and empty texts are not
-  stored over the real ones, whoever saves it, as long as the item is hidden from anyone. So a hidden text
-  cannot be emptied in the metadata editor, only replaced. That also holds while the plugin is disabled, and
-  until the server restarts after it is uninstalled: somebody may have opened the editor before.
-- It keeps a spoiler out of sight and is **no access control**. Lists are still sorted by the real title, and a
-  search finds an item by it. What is playing, search hints, chapters, the cast, trailers, pictures and file
-  names are not hidden. Plugins read the real texts, the one that hides them too.
+  nothing until it loads again. The rules count towards the size of the plugin's state: 5,000 take about 200
+  KB.
+- **Editing a hidden item is safe.** When an item is saved, the title it is shown under and empty texts are
+  not stored over the real ones, whoever saves it, as long as the item is hidden from anyone. So a hidden text
+  cannot be emptied in the metadata editor, only replaced. A hidden cast is the same: an empty one is not
+  stored, but adding a person there replaces everyone who was not shown. That also holds while the plugin
+  is disabled, and until the server restarts after it is uninstalled: somebody may have opened the editor
+  before.
+- It keeps a spoiler out of sight and is **no access control**. Anybody who asks for a picture without its tag
+  gets the real one, as anybody can who knows the item's id, and so does an app that leaves the tag out. The
+  cover the server makes for a library, collection or playlist out of the pictures in it is not blurred, and
+  a watched episode still shows its season's. Lists are still sorted by the real title and picked from by how
+  it starts, the activity log can be filtered by it, the list of somebody's films and episodes still has the
+  hidden ones, and the list of the people in a season or a library still names everybody. The address of a
+  remote file, tags and external ids stay. A download has its file's name. Searching for subtitles or with
+  Identify shows names and pictures from outside. Plugins read the real texts and pictures, the one that
+  hides them too.
 - It needs the group `page-rules`. In a user's web request a plugin hides only from that user; in an
   administrator's, a task or an event, from anyone.
+
+<a id="badges"></a>
+**Badges on posters (`set-badges`, contract 0.6.0)** — a plugin puts short texts such as "4K", "HDR" or "8.1"
+on the poster and the thumbnail of an item, for every user. Ferrofin draws them, white on a dark box, when it
+sends the picture; the file in the library is never changed, and no plugin code runs when somebody browses.
+
+- A badge is a text of at most 12 characters and a corner of the picture; an item has at most 4 from one
+  plugin. Those of one corner are stacked, the first at the edge. Size, font and colour are Ferrofin's, the
+  same for every plugin, and a long text is drawn smaller, so that two corners never meet. Clients draw marks
+  of their own over a poster: the web client has its tick for "watched" at the top right and the number of
+  versions at the top left, so the bottom left is the safest.
+- The font is Noto Sans Bold: Latin, Greek and Cyrillic letters, digits and signs. A character it does not
+  have, such as an emoji or a Chinese one, is left out, and a badge with nothing else is not drawn.
+- Each call names the items that change: what it gives for an item replaces what the plugin had on it, and an
+  empty list removes that. All other items keep theirs. At most 50,000 items per call and per plugin. A call
+  that breaks a rule changes nothing.
+- The picture is made once per size and kept in the server's image cache, beside the one without badges. The
+  tag of a picture changes with its badges, so a client loads the new one as soon as it loads the item again:
+  the web client within a minute. An app that asks for a picture without its tag gets it without badges.
+- Backdrops, logos, chapter pictures, people, GIFs and SVGs have none, nor does a picture sent less than 120
+  pixels high, where they could not be read. Live TV shows a picture it borrows from a channel or a series
+  without them. On a picture [hidden from a user](#hidden-details) they are drawn over the blur, so a badge
+  should not give away what happens.
+- The badges of several plugins are all drawn, as long as their corner has room, which is half the height of
+  the picture. They are saved with the plugin's state and count towards its size: 20,000 items with the same
+  few badges take about 0.8 MB. They are back after a restart before the plugin has run, stay when it crashes
+  or fails for good, are not shown while it is disabled, and are deleted when it is uninstalled.
+- It needs the group `page-rules`. A plugin sets badges in a task, an event or an administrator's web request,
+  not in another user's: a poster is everybody's. Nor while it loads.
 
 <a id="messages"></a>
 **Messages (`send-message`)** — a plugin built against 0.6.0 can show a short text on people's
@@ -1175,9 +1236,13 @@ within that it reads the library without a group: for an administrator, all of i
   look like a site you know and lead to another. Whoever follows one tells that site their address, the
   item's external id and anything else the plugin wrote into the link, such as something it read. Links
   may lead to any host, whatever egress the plugin declares. They run nothing in the page.
-- **Hidden titles and descriptions** (`page-rules`). A plugin can hide those of any movie or episode from any
-  user, an administrator too, until they have watched it, but not choose what is shown instead. Nothing is
-  changed on the item, and disabling the plugin shows everything again.
+- **Hidden titles, descriptions, cast, chapter names and pictures** (`page-rules`). A plugin can hide those of
+  any movie or episode from any user, an administrator too, until they have watched it, but not choose what is
+  shown instead. That user does not find it by a search either, and reads "Episode 5" in the activity log and
+  for what others play. Nothing is changed on the item, and disabling the plugin shows everything again.
+- **Badges on posters** (`page-rules`). A plugin can write up to four short texts of its choice on the poster
+  and thumbnail of any item, for everybody, in the clients that send a picture's tag back. Nothing is changed
+  on the item or its files, and disabling the plugin removes them.
 - **Messages on people's devices** (`messages`). A plugin can put a text of its choice on the screen of
   any user who is connected, up to 30 times a minute. Each starts with the plugin's name, which the
   plugin chose, and may ask for anything, such as to open a site: it runs nothing and has no link to

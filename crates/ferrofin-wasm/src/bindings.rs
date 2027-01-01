@@ -568,6 +568,18 @@ impl host::Host for HostState {
         )
     }
 
+    fn set_badges(&mut self, entries: Vec<types::ItemBadges>) -> Result<(), String> {
+        let access = self.access("set-badges")?;
+        access.check_administrator("change everybody's posters")?;
+        crate::badges::set_badges(
+            access.cx,
+            &self.plugin_id,
+            self.state_path.as_deref(),
+            self.state_total_cap,
+            entries,
+        )
+    }
+
     fn extract_subtitle_track(
         &mut self,
         item_id: String,

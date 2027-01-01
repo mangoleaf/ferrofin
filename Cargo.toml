@@ -123,6 +123,7 @@ futures-core = "0.3.34"
 tokio-tungstenite = "0.30.0"
 futures-util = "0.3.34"
 notify = "8.2"
+walkdir = "2.5"            # the version notify walks folders with
 
 # ── persistence: sqlx + SQLite, or PostgreSQL ──────────────────────
 # TLS (to PostgreSQL only) is aws-lc as everywhere else, with roots from the system store. `macros`
@@ -261,6 +262,9 @@ pbkdf2 = "0.13.0"          # password hashing — matches Jellyfin's Rfc2898Deri
 sha2 = "0.11.1"            # PBKDF2-HMAC-SHA512 (default hash id); a PDF book's AES-256 key (revisions 5 and 6); a subtitle cache's source path
 sha1 = "0.11.0"            # PBKDF2-HMAC-SHA1 (legacy "PBKDF2" hash id)
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "ico"] }
+# The text of the badges on posters (ferrofin-drawing/src/badges.rs): skrifa reads the font, the other fills its outlines.
+ab_glyph_rasterizer = "0.1.10"
+skrifa = { version = "0.50.0", default-features = false, features = ["std"] }
 kamadak-exif = "0.6.2"                                      # photo EXIF (ferrofin-drawing PhotoProvider)
 webp = { version = "0.3", default-features = false }  # LOSSY WebP encode via libwebp (BSD-3) — image-webp is lossless-only; Skia parity needs Google's encoder
 turbojpeg = { version = "1.5.1", default-features = false }  # JPEG decode and encode with libjpeg-turbo, the codec inside Skia. No features: turbojpeg-sys then builds nothing itself (the libjpeg-turbo it vendors is older) and links, statically, the library in TURBOJPEG_LIB_DIR (.cargo/config.toml), which scripts/libjpeg-turbo.sh builds from the pinned official release (no pkg-config, no runtime library)

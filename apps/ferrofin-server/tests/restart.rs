@@ -228,6 +228,71 @@ async fn restart_recreates_the_host_in_process_and_shutdown_exits() {
     );
 }
 
+/// How many file watchers of this process watch `folder`.
+#[cfg(target_os = "linux")]
+fn watchers_of(folder: &std::path::Path) -> usize {
+    use std::os::unix::fs::MetadataExt as _;
+    let inode = std::fs::metadata(folder).expect("the folder").ino();
+    let watch = format!(" ino:{inode:x} ");
+    let files = std::fs::read_dir("/proc/self/fdinfo").expect("fdinfo");
+    files
+        .filter_map(|file| std::fs::read_to_string(file.ok()?.path()).ok())
+        .filter(|info| {
+            info.lines()
+                .any(|line| line.starts_with("inotify ") && line.contains(&watch))
+        })
+        .count()
+}
+
+/// A lifetime that has ended watches no library any more. What it left would
+/// count towards the system's limit of watches, once more for every restart.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_lifetime_watches_no_library() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let films = tmp.path().join("films");
+    std::fs::create_dir(&films).expect("library folder");
+    let client = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .expect("client");
+    let (server, base, config) = spawn_server(&client, |port| Config {
+        server_name: "ferrofin-watches".to_owned(),
+        admin_user: ADMIN_USER.to_owned(),
+        admin_password: ADMIN_PASSWORD.to_owned(),
+        port,
+        ..Config::test_stub(&tmp.path().join("data"))
+    })
+    .await;
+    // Each lifetime watches it once it has started, in the background.
+    let watched = async || {
+        let deadline = std::time::Instant::now() + STARTUP_DEADLINE;
+        while watchers_of(&films) == 0 {
+            assert!(std::time::Instant::now() < deadline, "never watched");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let tok = token(&client, &base).await;
+    let add = format!(
+        "/Library/VirtualFolders?name=Films&paths={}",
+        films.display()
+    );
+    let options = serde_json::json!({"LibraryOptions": {"EnableRealtimeMonitor": true}});
+    let (status, _) = post_json(&client, &base, &add, &tok, &options).await;
+    assert_eq!(status, 204);
+    watched().await;
+    assert_eq!(post(&client, &base, "/System/Restart", &tok).await, 204);
+    wait_for_new_lifetime(&client, &base, &config.server_name, &tok).await;
+    watched().await;
+    assert_eq!(post(&client, &base, "/System/Shutdown", &tok).await, 204);
+    tokio::task::spawn_blocking(move || server.join())
+        .await
+        .expect("join task")
+        .expect("server thread did not panic")
+        .expect("run exits cleanly");
+    assert_eq!(watchers_of(&films), 0, "still watched after the shutdown");
+}
+
 /// A client side of the session WebSocket.
 type ClientSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;

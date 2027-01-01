@@ -90,13 +90,13 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
-use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
+use ferrofin_db::entities::base_items::{ChapterEntity, MediaStreamInfoEntity};
 use ferrofin_db::sql;
 use ferrofin_model::entities::MediaStreamType;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use ferrofin_traits::library::ScanTrigger;
-use ferrofin_traits::persistence::MediaStreamRepository as _;
+use ferrofin_traits::persistence::{ChapterRepository as _, MediaStreamRepository as _};
 use tower::ServiceExt as _;
 use tracing::Instrument as _;
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
@@ -2196,6 +2196,9 @@ async fn hidden_details_cost_a_page_no_read_and_are_not_saved() {
     let all = HiddenDetails {
         title: true,
         description: true,
+        cast: true,
+        chapters: true,
+        images: true,
     };
     let hidden = HiddenItems::from([(series.parse().expect("id"), all), (movie, all)]);
     rules.set_hidden_items(plugin, admin_id.parse().expect("id"), hidden);
@@ -2291,6 +2294,679 @@ async fn hidden_details_cost_a_page_no_read_and_are_not_saved() {
     }
     loaded["Name"] = "Sweet Secret".into();
     assert_eq!(save(&admin, &loaded).await[0], "Sweet Secret");
+}
+
+/// The title, cast and chapter names a plugin hides are in no answer the user it
+/// hides them from gets: not by a search, in a file's name or what someone else
+/// is playing. What plays stays playable, and the one playing it sees it.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn hidden_details_are_in_no_answer() {
+    use ferrofin_traits::page_rules::{HiddenDetails, HiddenItems, PageRules};
+    const SECRETS: [&str; 5] = ["Sour Secret", "Hemlig", "Ada Actor", "Butler", "Heat"];
+    let harness = boot(&[
+        "Heat (1995)/Heat (1995).mkv",
+        "Heat (1995)/Heat (1995) - 4k.mkv",
+        "Heat (1995)/trailers/Heat teaser.mkv",
+        "Ronin (1998)/Ronin (1998).mkv",
+    ])
+    .await;
+    let season_dir = std::path::Path::new(&harness.movies_dir)
+        .with_file_name("shows/Show (2008) [tmdbid-1396] [tvdbid-81189]/Season 01");
+    std::fs::create_dir_all(season_dir.join("extras")).expect("season dir");
+    std::fs::create_dir_all(season_dir.join("../extras")).expect("extras dir");
+    for file in [
+        "Show S01E02 Sour Secret.mkv",
+        "Show S01E02 Sour Secret-thumb.jpg",
+        "extras/After Sour Secret.mkv",
+        "../extras/Before Sour Secret.mkv",
+    ] {
+        std::fs::write(season_dir.join(file), [0u8; 1024]).expect("episode file");
+    }
+    let router = ferrofin_api::create_router(harness.wired.state.clone());
+    let (admin, admin_id) = sign_in_and_scan(&harness, &router).await;
+    let series = scan_a_show(&harness, &router, &admin, &admin_id).await;
+    let limit = ("EnableLiveTvAccess", serde_json::json!(false));
+    let (ben, ben_id) = limited_user(&router, &admin, "ben", limit).await;
+    let get = async |auth: &str, uri: &str| {
+        let (status, body) = send(&router, auth, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        body
+    };
+    let post = async |auth: &str, uri: &str, body: serde_json::Value| {
+        let (status, body) = send(&router, auth, "POST", uri, Some(body)).await;
+        assert!(status.is_success(), "{uri}: {status} {body}");
+        body
+    };
+    let id_of = |dto: &serde_json::Value| dto["Id"].as_str().expect("id").to_owned();
+    let episodes = format!("/Shows/{series}/Episodes?userId={admin_id}");
+    let episode = get(&admin, &episodes).await["Items"][1].clone();
+    let season = episode["SeasonId"].as_str().expect("season").to_owned();
+    let episode = id_of(&episode);
+    let movies =
+        format!("/Items?userId={admin_id}&recursive=true&includeItemTypes=Movie&sortBy=SortName");
+    let movies = get(&admin, &movies).await;
+    let [heat, ronin] = [0, 1].map(|at| id_of(&movies["Items"][at]));
+    for (id, field, text) in [
+        (&episode, "Name", serde_json::json!("Sour Secret")),
+        (&episode, "OriginalTitle", serde_json::json!("Hemlig")),
+        (
+            &episode,
+            "People",
+            serde_json::json!([{ "Name": "Ada Actor", "Type": "Actor", "Role": "The cook" }]),
+        ),
+        (&heat, "Genres", serde_json::json!(["Crime"])),
+        (&ronin, "Genres", serde_json::json!(["Crime"])),
+        (&ronin, "Name", serde_json::json!("Ronin goes Sour")),
+    ] {
+        edit_item(&router, &admin, &admin_id, id, (field, text)).await;
+    }
+    let item: uuid::Uuid = episode.parse().expect("id");
+    let streams = [
+        (MediaStreamType::Video, "Sour Secret 1080p"),
+        (MediaStreamType::Audio, "Sour Secret 1080p"),
+        (MediaStreamType::Subtitle, "Sour Secret (full)"),
+        (MediaStreamType::Subtitle, "Signs"),
+    ];
+    let streams = (0..).zip(streams).map(|(index, (kind, title))| {
+        let subtitle = kind == MediaStreamType::Subtitle;
+        MediaStreamInfoEntity {
+            item_id: ferrofin_db::store::guid_to_db(item),
+            stream_index: index,
+            stream_type: kind.json_value(),
+            codec: subtitle.then(|| "subrip".to_owned()),
+            title: Some(title.to_owned()),
+            ..MediaStreamInfoEntity::default()
+        }
+    });
+    ferrofin_core::FerrofinMediaStreamRepository::new(harness.db.clone())
+        .save_media_streams(item, &streams.collect::<Vec<_>>())
+        .await
+        .expect("titled streams");
+    // An HLS playlist names the subtitles.
+    let playlist = format!(
+        "/Videos/{episode}/master.m3u8?mediaSourceId={episode}&videoCodec=h264&audioCodec=aac\
+         &enableSubtitlesInManifest=true"
+    );
+    let subtitle_names = async || -> Vec<String> {
+        let request = Request::get(&playlist).header(header::AUTHORIZATION, &admin);
+        let request = request.body(Body::empty()).expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "{playlist}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let text = String::from_utf8(bytes.expect("read body").to_vec()).expect("text");
+        let names = text.split("NAME=\"").skip(1);
+        names
+            .map(|rest| rest.split('"').next().expect("a name").to_owned())
+            .collect()
+    };
+    assert_eq!(
+        subtitle_names().await,
+        [
+            "Sour Secret (full) - Undefined - SUBRIP",
+            "Signs - Undefined - SUBRIP"
+        ]
+    );
+    let chapters = [(0, "The Butler Did It"), (1, "Butler's Song")];
+    let chapters = chapters.map(|(chapter_index, name)| ChapterEntity {
+        item_id: ferrofin_db::store::guid_to_db(item),
+        chapter_index,
+        image_date_modified: None,
+        image_path: None,
+        name: Some(name.to_owned()),
+        start_position_ticks: chapter_index * 600_000_000,
+    });
+    ferrofin_core::FerrofinChapterRepository::new(harness.db.clone())
+        .save_chapters(item, &chapters)
+        .await
+        .expect("chapters");
+    post(
+        &admin,
+        &format!("/UserFavoriteItems/{heat}?userId={admin_id}"),
+        serde_json::json!({}),
+    )
+    .await;
+    let half = serde_json::json!({ "PlaybackPositionTicks": 6_000_000_000_i64 });
+    for id in [&episode, &ronin] {
+        let uri = format!("/UserItems/{id}/UserData?userId={admin_id}");
+        post(&admin, &uri, half.clone()).await;
+    }
+    // Ben plays it, and looks at the film.
+    let playing = serde_json::json!({
+        "ItemId": episode, "MediaSourceId": episode, "PlaySessionId": "ps-1",
+        "PositionTicks": 0, "PlayMethod": "DirectPlay", "CanSeek": true,
+    });
+    post(&ben, "/Sessions/Playing", playing).await;
+    let sessions = get(&ben, "/Sessions").await;
+    let session = id_of(&sessions[0]);
+    post(
+        &ben,
+        &format!("/Sessions/Viewing?itemId={heat}&sessionId={session}"),
+        serde_json::json!({}),
+    )
+    .await;
+
+    let every =
+        "fields=Path,MediaSources,MediaStreams,People,Chapters,OriginalTitle,SortName,Overview";
+    let answers = [
+        format!("/Items/{episode}?userId={admin_id}"),
+        format!("/Items?ids={episode},{heat}&{every}"),
+        format!("/Shows/{series}/Episodes?{every}"),
+        format!("/Items/{episode}/PlaybackInfo?userId={admin_id}"),
+        format!("/Items/{heat}/PlaybackInfo?userId={admin_id}"),
+        format!("/Items/{heat}/LocalTrailers?userId={admin_id}"),
+        format!("/Items/{season}/SpecialFeatures?userId={admin_id}"),
+        format!("/Items/{series}/SpecialFeatures?userId={admin_id}"),
+        format!("/Items/{episode}/Images"),
+        format!("/Persons?appearsInItemId={episode}"),
+        "/Search/Hints?searchTerm=sour".to_owned(),
+        format!("/Search/Hints?searchTerm=heat&userId={admin_id}"),
+        "/Items?searchTerm=sour&recursive=true".to_owned(),
+        "/Items?searchTerm=heat&recursive=true&includeItemTypes=Movie,Trailer".to_owned(),
+        "/UserItems/Resume?searchTerm=sour&limit=2".to_owned(),
+        "/Movies/Recommendations".to_owned(),
+        "/Sessions".to_owned(),
+        "/System/ActivityLog/Entries?hasUserId=true".to_owned(),
+        format!("/Intros/Show/{series}/{season}"),
+    ];
+    let secrets = |body: &serde_json::Value| -> Vec<&str> {
+        let body = body.to_string();
+        SECRETS
+            .into_iter()
+            .filter(|secret| body.contains(secret))
+            .collect()
+    };
+    let mut told = std::collections::BTreeSet::new();
+    let sources = format!("/Items/{heat}/PlaybackInfo?userId={admin_id}");
+    let before = get(&admin, &sources).await;
+    let trailers = format!("/Items/{heat}/LocalTrailers?userId={admin_id}");
+    let trailer_name = get(&admin, &trailers).await[0]["Name"].clone();
+    for uri in &answers {
+        let in_it = secrets(&get(&admin, uri).await);
+        assert!(
+            !in_it.is_empty(),
+            "{uri} says none of it in the first place"
+        );
+        told.extend(in_it);
+    }
+    assert_eq!(told.len(), SECRETS.len(), "{told:?}");
+
+    let rules = harness.wired.state.page_rules.clone().expect("wired");
+    let plugins = harness.wired.state.plugins.list_plugins().await;
+    let plugins = plugins.expect("plugins");
+    let plugin = plugins.iter().find(|plugin| plugin.enabled);
+    let plugin = plugin.expect("one that is on").id;
+    rules.add_plugin(plugin, PageRules::default(), Arc::new(|| true));
+    let all = HiddenDetails {
+        title: true,
+        description: true,
+        cast: true,
+        chapters: true,
+        images: true,
+    };
+    let hidden = [&series, &heat].map(|id| (id.parse().expect("id"), all));
+    let admin_user = admin_id.parse().expect("id");
+    rules.set_hidden_items(plugin, admin_user, HiddenItems::from(hidden));
+    let mut leaks = Vec::new();
+    for uri in &answers {
+        let body = get(&admin, uri).await;
+        leaks.extend(secrets(&body).into_iter().map(|secret| (uri, secret)));
+    }
+    assert!(leaks.is_empty(), "{leaks:#?}");
+
+    // What a search leaves out is not counted either, and leaves no hole.
+    let found = |body: &serde_json::Value, list: &str| {
+        let items = body[list].as_array().expect("a list");
+        let names = items
+            .iter()
+            .map(|item| item["Name"].as_str().expect("name").to_owned());
+        (body["TotalRecordCount"].as_i64(), names.collect::<Vec<_>>())
+    };
+    let ronin_alone = (Some(1), vec!["Ronin goes Sour".to_owned()]);
+    for (uri, list) in [
+        ("/Items?searchTerm=sour&recursive=true", "Items"),
+        ("/Items?searchTerm=sour&recursive=true&limit=1", "Items"),
+        ("/UserItems/Resume?searchTerm=sour&limit=1", "Items"),
+        ("/Search/Hints?searchTerm=sour", "SearchHints"),
+    ] {
+        assert_eq!(found(&get(&admin, uri).await, list), ronin_alone, "{uri}");
+    }
+    let second = get(&admin, "/UserItems/Resume?searchTerm=sour&startIndex=1").await;
+    assert_eq!(found(&second, "Items"), (Some(1), Vec::new()));
+    // The versions are still told apart, and played by what they were.
+    let after = get(&admin, &sources).await;
+    let of = |body: &serde_json::Value, field: &str| -> Vec<serde_json::Value> {
+        let sources = body["MediaSources"].as_array().expect("sources");
+        sources.iter().map(|source| source[field].clone()).collect()
+    };
+    for field in ["Id", "Container", "Protocol", "SupportsDirectPlay", "ETag"] {
+        assert_eq!(of(&after, field), of(&before, field), "{field}");
+    }
+    assert_eq!(of(&after, "Name"), ["Version 1", "Version 2"]);
+    assert_eq!(
+        subtitle_names().await,
+        ["Undefined - SUBRIP", "Signs - Undefined - SUBRIP"]
+    );
+    // Each sees the same session by their own rules.
+    let as_admin = get(&admin, "/Sessions").await.to_string();
+    assert!(as_admin.contains(r#""Name":"Episode 2""#), "{as_admin}");
+    assert!(as_admin.contains(r#""Name":"Movie""#), "{as_admin}");
+    let as_ben = secrets(&get(&ben, "/Sessions").await);
+    assert_eq!(as_ben, ["Sour Secret", "Hemlig", "Butler", "Heat"]);
+    let log = get(&admin, "/System/ActivityLog/Entries?hasUserId=true").await;
+    assert!(log.to_string().contains("Episode 2"), "{log}");
+    let of_ben = format!("/Items/{episode}?userId={ben_id}");
+    assert_eq!(get(&ben, &of_ben).await["Name"], "Sour Secret");
+
+    // An editor that was shown no cast and "Trailer" keeps both as they were.
+    let trailer = get(&admin, &trailers).await[0].clone();
+    assert_eq!(trailer["Name"], "Trailer");
+    for shown in [
+        &get(&admin, &format!("/Items/{episode}?userId={admin_id}")).await,
+        &trailer,
+    ] {
+        post(&admin, &format!("/Items/{}", id_of(shown)), shown.clone()).await;
+    }
+    rules.set_hidden_items(plugin, admin_user, HiddenItems::new());
+    let people = get(&admin, &format!("/Persons?appearsInItemId={episode}")).await;
+    assert_eq!(people["Items"][0]["Name"], "Ada Actor");
+    assert_eq!(get(&admin, &trailers).await[0]["Name"], trailer_name);
+    // Watched, nothing of it is hidden; its film's trailer neither.
+    rules.set_hidden_items(plugin, admin_user, HiddenItems::from(hidden));
+    for id in [&series, &heat] {
+        post(
+            &admin,
+            &format!("/UserPlayedItems/{id}?userId={admin_id}"),
+            serde_json::json!({}),
+        )
+        .await;
+    }
+    // Those two lists are of what is not watched.
+    let lists = ["/Movies", "/UserItems/Resume"];
+    let others = answers.iter();
+    for uri in others.filter(|uri| !lists.iter().any(|list| uri.starts_with(list))) {
+        assert!(!secrets(&get(&admin, uri).await).is_empty(), "{uri}");
+    }
+}
+
+/// Every picture tag in `answer`. `of_tags`: whether it is the value of a
+/// member that holds them.
+fn picture_tags(answer: &serde_json::Value, of_tags: bool) -> std::collections::BTreeSet<String> {
+    match answer {
+        serde_json::Value::String(tag) if of_tags => [tag.clone()].into(),
+        serde_json::Value::Array(all) => all
+            .iter()
+            .flat_map(|one| picture_tags(one, of_tags))
+            .collect(),
+        serde_json::Value::Object(members) => members
+            .iter()
+            .flat_map(|(name, one)| picture_tags(one, of_tags || name.contains("ImageTag")))
+            .collect(),
+        _ => std::collections::BTreeSet::new(),
+    }
+}
+
+/// The pictures a plugin hides are blurred for the user it hides them from,
+/// whichever answer they come from, until that user watched the item; everybody
+/// else gets them as they are, and the series' own stay as they are.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn hidden_pictures_are_blurred_until_the_item_is_watched() {
+    use ferrofin_traits::page_rules::{HiddenDetails, HiddenItems, PageRules, hide_image};
+    let harness = boot(&["Heat (1995)/Heat (1995).mkv"]).await;
+    let movies = std::path::Path::new(&harness.movies_dir);
+    let show = movies.with_file_name("shows/Show (2008) [tmdbid-1396] [tvdbid-81189]");
+    std::fs::create_dir_all(show.join("Season 01")).expect("season dir");
+    // Stripes, which are one grey when blurred.
+    let stripes = image::RgbImage::from_fn(600, 400, |x, _| {
+        image::Rgb([if x / 4 % 2 == 0 { 0 } else { 255 }; 3])
+    });
+    let of_chapter = movies.with_file_name("chapter.png");
+    for file in [
+        &movies.join("Heat (1995)/poster.png"),
+        &movies.join("Heat (1995)/backdrop.png"),
+        &show.join("poster.png"),
+        &show.join("backdrop.png"),
+        &show.join("season01-poster.png"),
+        &show.join("Season 01/Show S01E01-thumb.png"),
+        &of_chapter,
+    ] {
+        stripes.save(file).expect("picture");
+    }
+    let router = ferrofin_api::create_router(harness.wired.state.clone());
+    let (admin, admin_id) = sign_in_and_scan(&harness, &router).await;
+    let series = scan_a_show(&harness, &router, &admin, &admin_id).await;
+    let limit = ("EnableLiveTvAccess", serde_json::json!(false));
+    let (ben, _) = limited_user(&router, &admin, "ben", limit).await;
+    let get = async |auth: &str, uri: &str| {
+        let (status, body) = send(&router, auth, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        body
+    };
+    let first_id = async |uri: &str| {
+        let found = get(&admin, uri).await;
+        found["Items"][0]["Id"].as_str().expect("an id").to_owned()
+    };
+    let heat = first_id("/Items?recursive=true&includeItemTypes=Movie").await;
+    let episode = first_id(&format!("/Shows/{series}/Episodes")).await;
+
+    let item = ferrofin_db::store::guid_to_db(episode.parse().expect("id"));
+    ferrofin_core::FerrofinChapterRepository::new(harness.db.clone())
+        .save_chapters(
+            episode.parse().expect("id"),
+            &[ChapterEntity {
+                item_id: item.clone(),
+                chapter_index: 0,
+                image_date_modified: Some(chrono::Utc::now()),
+                image_path: Some(of_chapter.to_string_lossy().into_owned()),
+                name: Some("Opening".to_owned()),
+                start_position_ticks: 0,
+            }],
+        )
+        .await
+        .expect("chapters");
+    let streams = [MediaStreamType::Video, MediaStreamType::Audio];
+    let streams = (0..)
+        .zip(streams)
+        .map(|(index, kind)| MediaStreamInfoEntity {
+            item_id: item.clone(),
+            stream_index: index,
+            stream_type: kind.json_value(),
+            ..MediaStreamInfoEntity::default()
+        });
+    ferrofin_core::FerrofinMediaStreamRepository::new(harness.db.clone())
+        .save_media_streams(episode.parse().expect("id"), &streams.collect::<Vec<_>>())
+        .await
+        .expect("streams");
+    sql::query(
+        r#"INSERT INTO "TrickplayInfos" ("ItemId", "Width", "Bandwidth", "Height", "Interval",
+           "ThumbnailCount", "TileHeight", "TileWidth") VALUES (?1, 320, 1000, 180, 10000, 9, 10, 10)"#,
+    )
+    .bind(&item)
+    .execute(harness.db.writer())
+    .await
+    .expect("seek bar pictures");
+    // One without a length would be taken for a live stream.
+    sql::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 900000000 WHERE "Id" = ?1"#)
+        .bind(&item)
+        .execute(harness.db.writer())
+        .await
+        .expect("a length");
+    let playing = serde_json::json!({
+        "ItemId": episode, "MediaSourceId": episode, "PlaySessionId": "ps-1",
+        "PositionTicks": 0, "PlayMethod": "DirectPlay", "CanSeek": true,
+    });
+    let (status, body) = send(&router, &ben, "POST", "/Sessions/Playing", Some(playing)).await;
+    assert!(status.is_success(), "{status} {body}");
+
+    let item_page = format!("/Items?ids={episode},{heat}&fields=Chapters,MediaSources,Trickplay");
+    let answers = [
+        item_page.clone(),
+        format!("/Items/{episode}"),
+        format!("/Shows/{series}/Seasons"),
+        format!("/Shows/{series}/Episodes"),
+        format!("/Items/{heat}/Images"),
+        "/Items/Latest".to_owned(),
+        "/Search/Hints?searchTerm=heat".to_owned(),
+        "/Search/Hints?searchTerm=show&includeItemTypes=Episode".to_owned(),
+        "/Sessions".to_owned(),
+    ];
+    let tags = async |auth: &str| {
+        let mut tags = Vec::new();
+        for uri in &answers {
+            tags.push((uri.clone(), picture_tags(&get(auth, uri).await, false)));
+        }
+        tags
+    };
+    let of_series = picture_tags(&get(&admin, &format!("/Items/{series}")).await, false);
+    assert_eq!(of_series.len(), 2, "{of_series:?}");
+    let shown = tags(&admin).await;
+    for (uri, tags) in &shown {
+        assert!(tags.iter().any(|tag| !of_series.contains(tag)), "{uri}");
+    }
+    let bens = tags(&ben).await;
+    // In the page of the episode, and in its HLS playlist.
+    let seek_bar = async || {
+        let page = get(&admin, &item_page).await;
+        let of_page = page["Items"].as_array().expect("items").iter();
+        let of_page = of_page.filter_map(|item| item["Trickplay"].as_object());
+        let uri = format!(
+            "/Videos/{episode}/master.m3u8?mediaSourceId={episode}&videoCodec=h264&audioCodec=aac"
+        );
+        let request = Request::get(&uri).header(header::AUTHORIZATION, &admin);
+        let request = request.body(Body::empty()).expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let playlist = String::from_utf8(bytes.expect("read body").to_vec()).expect("text");
+        (
+            of_page.map(serde_json::Map::len).sum::<usize>(),
+            playlist.contains("EXT-X-IMAGE-STREAM-INF"),
+        )
+    };
+    assert_eq!(seek_bar().await, (1, true));
+
+    let rules = harness.wired.state.page_rules.clone().expect("wired");
+    let plugins = harness.wired.state.plugins.list_plugins().await;
+    let plugins = plugins.expect("plugins");
+    let plugin = plugins.iter().find(|plugin| plugin.enabled);
+    let plugin = plugin.expect("one that is on").id;
+    rules.add_plugin(plugin, PageRules::default(), Arc::new(|| true));
+    let images = HiddenDetails {
+        images: true,
+        ..HiddenDetails::default()
+    };
+    let hidden = [&series, &heat].map(|id| (id.parse().expect("id"), images));
+    let admin_user = admin_id.parse().expect("id");
+    rules.set_hidden_items(plugin, admin_user, HiddenItems::from(hidden));
+
+    let blurred = |tag: &String| {
+        let mut tag = tag.clone();
+        if !of_series.contains(&tag) {
+            hide_image(&mut tag);
+        }
+        tag
+    };
+    for ((uri, tags), (_, shown)) in tags(&admin).await.iter().zip(&shown) {
+        assert_eq!(*tags, shown.iter().map(blurred).collect(), "{uri}");
+    }
+    assert_eq!(tags(&ben).await, bens, "nothing is hidden from Ben");
+    assert_eq!(seek_bar().await, (0, false));
+
+    // What those tags are answered with, the blurred one asked for first and
+    // last.
+    let contrast = async |uri: String| {
+        let request = Request::get(&uri).body(Body::empty()).expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let picture = image::load_from_memory(&bytes.expect("read body")).expect("a picture");
+        let picture = picture.to_luma8();
+        let middle = (200..400).map(|x| picture[(x * picture.width() / 600, 100)].0[0]);
+        let (least, most) = middle.fold((255, 0), |(a, b), v| (a.min(v), b.max(v)));
+        ((picture.width(), picture.height()), most - least)
+    };
+    let page = get(&ben, &item_page).await;
+    let of = |id: &str| {
+        let mut items = page["Items"].as_array().expect("items").iter();
+        items.find(|item| item["Id"] == id).expect("the item")
+    };
+    for (picture, tag) in [
+        (
+            format!("{heat}/Images/Primary"),
+            &of(&heat)["ImageTags"]["Primary"],
+        ),
+        (
+            format!("{heat}/Images/Backdrop/0"),
+            &of(&heat)["BackdropImageTags"][0],
+        ),
+        (
+            format!("{episode}/Images/Chapter/0"),
+            &of(&episode)["Chapters"][0]["ImageTag"],
+        ),
+    ] {
+        let tag = tag.as_str().expect("a tag").to_owned();
+        for (query, size) in [("", (600, 400)), ("&maxWidth=300", (300, 200))] {
+            for (tag, is_blurred) in [
+                (blurred(&tag), true),
+                (tag.clone(), false),
+                (blurred(&tag), true),
+            ] {
+                let uri = format!("/Items/{picture}?tag={tag}{query}");
+                let (drawn, contrast) = contrast(uri.clone()).await;
+                assert_eq!(drawn, size, "{uri}");
+                assert!(
+                    if is_blurred {
+                        contrast < 40
+                    } else {
+                        contrast > 150
+                    },
+                    "{uri}: {contrast}"
+                );
+            }
+        }
+    }
+
+    for id in [&series, &heat] {
+        let uri = format!("/UserPlayedItems/{id}");
+        let (status, body) = send(&router, &admin, "POST", &uri, None).await;
+        assert!(status.is_success(), "{uri}: {status} {body}");
+    }
+    for (now, shown) in tags(&admin).await.iter().zip(&shown) {
+        // That one lists only what is not watched.
+        if now.0 != "/Items/Latest" {
+            assert_eq!(now, shown, "watched, they show");
+        }
+    }
+    assert_eq!(seek_bar().await, (1, true));
+}
+
+/// The badges a plugin puts on an item are on its poster for every user, in every
+/// answer and on top of a hidden picture, and its file stays as it is. Without
+/// them, or with the plugin off, everything is as before.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one library scan for every step of a badge's life
+async fn badges_are_drawn_on_the_poster_for_every_user() {
+    use ferrofin_traits::page_rules::{
+        Badge, BadgeCorner, BadgedItems, HiddenDetails, HiddenItems, PageRules, hide_image,
+    };
+    let harness = boot(&["Heat (1995)/Heat (1995).mkv"]).await;
+    let folder = std::path::Path::new(&harness.movies_dir).join("Heat (1995)");
+    let grey = image::RgbImage::from_pixel(400, 600, image::Rgb([128; 3]));
+    for name in ["poster.png", "backdrop.png"] {
+        grey.save(folder.join(name)).expect("picture");
+    }
+    let file = std::fs::read(folder.join("poster.png")).expect("the poster");
+    let router = ferrofin_api::create_router(harness.wired.state.clone());
+    let (admin, admin_id) = sign_in_and_scan(&harness, &router).await;
+    let any = ("EnableLiveTvAccess", false.into());
+    let (ben, _) = limited_user(&router, &admin, "ben", any).await;
+    let get = async |auth: &str, uri: &str| {
+        let (status, body) = send(&router, auth, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        body
+    };
+    let found = get(&admin, "/Items?recursive=true&includeItemTypes=Movie").await;
+    let heat = found["Items"][0]["Id"].as_str().expect("an id").to_owned();
+    // The poster's tag in every answer, which is the same in all of them.
+    let poster = async |auth: &str| {
+        let item = get(auth, &format!("/Items/{heat}")).await;
+        let listed = get(auth, "/Items?recursive=true&includeItemTypes=Movie").await;
+        let latest = get(auth, "/Items/Latest").await;
+        let hints = get(auth, "/Search/Hints?searchTerm=heat").await;
+        let tag = &item["ImageTags"]["Primary"];
+        assert_eq!(&listed["Items"][0]["ImageTags"]["Primary"], tag);
+        assert_eq!(&latest[0]["ImageTags"]["Primary"], tag);
+        assert_eq!(&hints["SearchHints"][0]["PrimaryImageTag"], tag);
+        let backdrop = item["BackdropImageTags"][0].as_str().expect("a tag");
+        assert!(!backdrop.contains("-badges-"), "{backdrop}");
+        tag.as_str().expect("a tag").to_owned()
+    };
+    let answer = async |picture: &str, tag: &str| {
+        let uri = format!("/Items/{heat}/Images/{picture}?tag={tag}");
+        let request = Request::get(&uri).body(Body::empty()).expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        response
+    };
+    // Whether a client may keep the poster under `tag` for good.
+    let is_kept = async |tag: &str| {
+        let response = answer("Primary", tag).await;
+        response.headers()["cache-control"] == "public, max-age=31536000, immutable"
+    };
+    let picture = async |picture: &str, tag: &str| {
+        let response = answer(picture, tag).await;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        bytes.expect("read body").to_vec()
+    };
+
+    let plain = poster(&admin).await;
+    let rules = harness.wired.state.page_rules.clone().expect("wired");
+    let plugins = &harness.wired.state.plugins;
+    let plugin = plugins.list_plugins().await.expect("plugins");
+    let plugin = plugin.iter().find(|plugin| plugin.enabled).expect("one").id;
+    rules.add_plugin(plugin, PageRules::default(), Arc::new(|| true));
+    let id = heat.parse().expect("id");
+    let badges = |text: &str| {
+        let (text, corner) = (text.to_owned(), BadgeCorner::TopLeft);
+        BadgedItems::from([(id, [Badge { text, corner }].into())])
+    };
+    rules.set_badges(plugin, badges("4K"));
+    let with_4k = poster(&admin).await;
+    assert!(
+        with_4k.starts_with(&format!("{plain}-badges-")),
+        "{with_4k}"
+    );
+    assert_eq!(poster(&ben).await, with_4k, "the same for everybody");
+
+    let drawn = picture("Primary", &with_4k).await;
+    let pixels = image::load_from_memory(&drawn)
+        .expect("a picture")
+        .to_luma8();
+    assert_eq!(pixels.dimensions(), (400, 600));
+    let has = |wanted: fn(u8) -> bool| pixels.pixels().any(|pixel| wanted(pixel.0[0]));
+    assert!(has(|grey| grey > 245) && has(|grey| grey < 60), "no badge");
+    assert!(picture("Primary", &plain).await == file, "not the file");
+    // A tag says that there are badges, not which, and no backdrop has any.
+    let made_up = format!("{plain}-badges-00000000");
+    assert!(picture("Primary", &made_up).await == drawn);
+    assert!(picture("Backdrop/0", &made_up).await == file);
+    rules.set_badges(plugin, badges("HDR"));
+    let with_hdr = poster(&admin).await;
+    assert_ne!(with_hdr, with_4k);
+    assert!(picture("Primary", &with_hdr).await != drawn);
+    // An older tag gets what the item has now, and is not kept: the badges it
+    // stands for can come back.
+    assert!(is_kept(&with_hdr).await && !is_kept(&with_4k).await);
+
+    // Blurred first: what is written on it can still be read.
+    let images = HiddenDetails {
+        images: true,
+        ..HiddenDetails::default()
+    };
+    let admin_user = admin_id.parse().expect("id");
+    rules.set_hidden_items(plugin, admin_user, HiddenItems::from([(id, images)]));
+    let mut hidden = with_hdr.clone();
+    hide_image(&mut hidden);
+    assert_eq!(poster(&admin).await, hidden);
+    assert_eq!(poster(&ben).await, with_hdr);
+    assert!(is_kept(&hidden).await);
+    let on_blurred = image::load_from_memory(&picture("Primary", &hidden).await);
+    let on_blurred = on_blurred.expect("a picture").to_luma8();
+    assert!(on_blurred.pixels().any(|pixel| pixel.0[0] > 245));
+    rules.set_hidden_items(plugin, admin_user, HiddenItems::new());
+
+    plugins.disable_plugin(plugin).await.expect("disabled");
+    assert_eq!(poster(&admin).await, plain);
+    plugins.enable_plugin(plugin).await.expect("enabled");
+    assert_eq!(poster(&admin).await, with_hdr);
+    rules.set_badges(plugin, BadgedItems::new());
+    assert_eq!(poster(&ben).await, plain);
+    // What a client still has the tag of is the picture without.
+    assert!(picture("Primary", &with_hdr).await == file);
+    assert!(is_kept(&plain).await && !is_kept(&with_hdr).await);
+    let now = std::fs::read(folder.join("poster.png"));
+    assert!(now.expect("the poster") == file, "it was changed");
 }
 
 /// Creates `name` with the policy member `limit.0` set to `limit.1`, through

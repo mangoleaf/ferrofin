@@ -10,6 +10,7 @@ use ferrofin_model::drawing::{ImageDimensions, ImageFormat};
 use uuid::Uuid;
 
 use super::ItemImageInfo;
+use crate::page_rules::Badge;
 
 /// The JPEG quality at or above which an image is treated as "unmodified" for
 /// the purposes of [`ImageProcessingOptions::has_default_options`]. This is the
@@ -81,6 +82,14 @@ pub struct ImageProcessingOptions {
     /// This port drops the item (see the module docs), so the caller, which
     /// read it, sets the flag.
     pub auto_orient: bool,
+
+    /// Whether the user is not to make out what is in the image: it is drawn
+    /// too vague for that, whatever size is asked for. Never the client's own
+    /// wish, which is [`blur`](Self::blur).
+    pub hidden: bool,
+
+    /// The labels drawn on the image last of all, at the size asked for.
+    pub badges: Vec<Badge>,
 }
 
 impl Default for ImageProcessingOptions {
@@ -104,6 +113,8 @@ impl Default for ImageProcessingOptions {
             foreground_layer: None,
             requires_auto_orientation: true,
             auto_orient: false,
+            hidden: false,
+            badges: Vec::new(),
         }
     }
 }
@@ -134,6 +145,8 @@ impl ImageProcessingOptions {
             && self.percent_played == 0.0
             && self.unplayed_count.is_none()
             && self.blur.is_none()
+            && !self.hidden
+            && self.badges.is_empty()
             && self.background_color.as_deref().unwrap_or("").is_empty()
             && self.foreground_layer.as_deref().unwrap_or("").is_empty()
     }

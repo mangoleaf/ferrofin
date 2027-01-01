@@ -37,7 +37,7 @@ fn the_wasm_runtime_lives_only_while_a_plugin_or_a_validation_needs_it() {
     );
 
     // A validation builds an engine for itself; once it returns, its ticker
-    // finds the engine gone at the next tick (1 s) and exits. The ticker is
+    // finds the engine gone at the next tick and exits. The ticker is
     // counted by the crate, not found in /proc/self/task: a thread exiting
     // mid-listing (the validation's own) hides the next one, the ticker.
     let component = wat::parse_str(ferrofin_wasm::TEST_FIXTURE_WAT).unwrap();

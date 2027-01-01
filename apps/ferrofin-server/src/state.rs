@@ -1415,11 +1415,6 @@ pub async fn build_app_state(
         Arc::new(FerrofinApiKeyManager::new(db.clone()).with_auth_cache(Arc::clone(&auth_cache)));
     let display_preferences: Arc<dyn ferrofin_traits::configuration::DisplayPreferencesManager> =
         Arc::new(FerrofinDisplayPreferencesManager::new(db.clone()));
-    let search: Arc<dyn ferrofin_traits::library::SearchManager> = Arc::new(
-        FerrofinSearchManager::new(Arc::clone(&item_repository), Arc::clone(&users))
-            .with_image_processor(Arc::clone(&image_processor))
-            .with_metadata_root(metadata_root.clone()),
-    );
     // One VAAPI device probe for trickplay and playback, as upstream keeps one
     // set of device flags: each prober caches its own answers per render node.
     let vaapi_prober = Arc::new(crate::vaapi_probe::VaapiProber::new(
@@ -2999,6 +2994,13 @@ pub async fn build_app_state(
     // manager — which needs the DTO service. Both sides are late-bound seams.
     dto_impl.set_live_tv(Arc::clone(&live_tv));
     let dto: Arc<dyn ferrofin_traits::dto::DtoService> = dto_impl;
+    let search: Arc<dyn ferrofin_traits::library::SearchManager> = Arc::new(
+        FerrofinSearchManager::new(Arc::clone(&item_repository), Arc::clone(&users))
+            .with_image_processor(Arc::clone(&image_processor))
+            .with_metadata_root(metadata_root.clone())
+            .with_hidden_details(Arc::clone(&dto))
+            .with_page_rules(Arc::clone(&page_rules)),
+    );
     // Close the Live TV ↔ media-sources ↔ DTO cycle: the channel/programme
     // projections run through the same DTO service as every other item.
     live_tv_impl.set_dto(Arc::clone(&dto));

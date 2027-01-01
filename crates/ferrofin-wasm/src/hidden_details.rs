@@ -45,6 +45,9 @@ pub(crate) fn set_hidden_details(
         let hidden = HiddenDetails {
             title: rule.hide.contains(types::HiddenDetails::TITLE),
             description: rule.hide.contains(types::HiddenDetails::DESCRIPTION),
+            cast: rule.hide.contains(types::HiddenDetails::CAST),
+            chapters: rule.hide.contains(types::HiddenDetails::CHAPTERS),
+            images: rule.hide.contains(types::HiddenDetails::IMAGES),
         };
         let id = parse_uuid("item-id", &rule.item_id)?;
         if !hidden.is_empty() {

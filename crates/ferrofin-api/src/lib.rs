@@ -25,6 +25,7 @@ pub mod error;
 pub mod extract;
 pub mod forwarded_headers;
 pub mod handlers;
+mod hidden;
 pub mod ip_access;
 pub mod openapi;
 pub mod panic_boundary;

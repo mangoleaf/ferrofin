@@ -136,8 +136,14 @@ async fn get_movie_recommendations(
         .get_base_item_dtos(&all_items, &options, user.as_deref(), None, true)
         .await?
         .into_iter();
+    // A category made from a film has its id; one they liked may be unwatched.
+    let made_from: Vec<_> = recommendations.iter().map(|rec| rec.category_id).collect();
+    let hidden = crate::hidden::hidden_items(&state, user.as_deref(), &made_from).await?;
     let mut dtos = Vec::with_capacity(recommendations.len());
-    for rec in recommendations {
+    for mut rec in recommendations {
+        if let Some(title) = crate::hidden::title_shown(&hidden, rec.category_id) {
+            rec.baseline_item_name = title;
+        }
         let items: Vec<_> = all_dtos.by_ref().take(rec.items.len()).collect();
         dtos.push(RecommendationDto {
             items: Some(items),

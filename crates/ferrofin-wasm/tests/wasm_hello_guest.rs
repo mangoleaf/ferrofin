@@ -359,6 +359,10 @@ async fn real_guest_loads_runs_and_reports_rss() {
         rules[0].item_links[0].template,
         "https://peach.blender.org/?s={id}"
     );
+    // item-details and set-badges → what its file is, on the movie's poster.
+    let badges = ferrofin_traits::page_rules::badges_of(&rules, expected_item);
+    let texts: Vec<&str> = badges.iter().map(|badge| &*badge.text).collect();
+    assert_eq!(texts, ["4K", "HDR"]);
     // http-fetch → the report reached the loopback listener.
     let raw = String::from_utf8_lossy(&report_server.join().unwrap()).into_owned();
     assert!(raw.starts_with("POST /hook"), "report posted: {raw}");
@@ -1200,6 +1204,9 @@ async fn a_real_guest_hides_what_its_viewer_has_not_seen() {
     let all = HiddenDetails {
         title: true,
         description: true,
+        cast: true,
+        chapters: true,
+        images: true,
     };
     let rules = Arc::new(HiddenItems::from([(series, all)]));
     assert_eq!(hidden().await, Some([(ada, rules)].into()));
