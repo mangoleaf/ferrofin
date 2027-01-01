@@ -63,6 +63,7 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::{
     ImageProcessingOptions, ItemImageInfo, ItemImagesToServe, live_tv_image_is_internal,
 };
+use ferrofin_traits::page_rules::{hide_image, is_hidden_image};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use uuid::Uuid;
@@ -492,6 +493,9 @@ async fn local_image<'a>(
 /// turned upright from its EXIF orientation, so a photo is re-encoded even when
 /// nothing else is asked for, as upstream re-encodes it.
 ///
+/// A request whose tag says the image is [hidden](is_hidden_image) from the user
+/// gets a blurred one, or a `404` when it cannot be drawn: never the original.
+///
 /// [`ProviderManager::cached_remote_image`]: ferrofin_traits::providers::ProviderManager::cached_remote_image
 pub(crate) async fn serve_image_file(
     state: &AppState,
@@ -516,6 +520,7 @@ pub(crate) async fn serve_image_file(
     let mut serve_path = image.path.clone();
     let mut content_type: Option<String> = None;
     let mut date_modified = image.date_modified;
+    let hidden = query.tag.as_deref().is_some_and(is_hidden_image);
     if let Some(processor) = state.image_processor.as_ref() {
         let options = ImageProcessingOptions {
             item_id,
@@ -544,12 +549,20 @@ pub(crate) async fn serve_image_file(
                     |f| vec![f],
                 ),
             auto_orient,
+            hidden,
             ..Default::default()
         };
         let processed = processor.process_image(&options).await?;
         serve_path = processed.path;
         content_type = processed.mime_type;
         date_modified = processed.date_modified;
+    }
+    if hidden && serve_path == image.path {
+        return Err(ServiceError::not_found(format!(
+            "image {:?} cannot be drawn blurred",
+            image.image_type
+        ))
+        .into());
     }
     let headers = ImageHeaders {
         dlna: !query.without_dlna_headers,
@@ -1077,15 +1090,28 @@ async fn get_item_image_infos(
             }
         }
     }
-    Ok(axum::Json(
-        project_image_infos(
-            &images,
-            &hidden,
-            state.image_processor.as_deref(),
-            item.path.as_deref(),
-        )
-        .await,
-    ))
+    let mut infos = project_image_infos(
+        &images,
+        &hidden,
+        state.image_processor.as_deref(),
+        item.path.as_deref(),
+    )
+    .await;
+    let hidden = crate::hidden::hidden_items(&state, auth.user.as_deref(), &[item_id]).await?;
+    if let Some((_, hidden)) = hidden.get(&item_id) {
+        for info in &mut infos {
+            if hidden.title {
+                // Pictures beside a video are called like it.
+                info.path = None;
+            }
+            if hidden.images
+                && let Some(tag) = &mut info.image_tag
+            {
+                hide_image(tag);
+            }
+        }
+    }
+    Ok(axum::Json(infos))
 }
 
 /// Whether `item` is a Live TV channel or programme.

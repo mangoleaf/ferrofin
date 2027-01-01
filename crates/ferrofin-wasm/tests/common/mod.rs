@@ -410,6 +410,10 @@ impl MediaSegmentManager for RecordingSegments {
             && self.deleted.lock().unwrap().len() + 1 == *nth
         {
             run.cancel_token().cancel();
+            // The run must let go of the call, not see it finish first.
+            while !run.was_stopped() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
         }
         provider.cache_segments(item_id, segments).await?;
         let id = ferrofin_traits::media_segments::media_segment_provider_id(provider.name());

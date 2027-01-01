@@ -23,6 +23,7 @@ use ferrofin_model::entities::ImageType;
 use ferrofin_model::querying::QueryResult;
 use ferrofin_model::search::{SearchHint, SearchQuery};
 use ferrofin_traits::drawing::ImageProcessor;
+use ferrofin_traits::dto::DtoService;
 use ferrofin_traits::options::ItemImageInfo;
 use ferrofin_util::directory_path::DirectoryPath;
 use uuid::Uuid;
@@ -43,6 +44,9 @@ pub struct FerrofinSearchManager {
     /// The internal metadata directory, the only place a Live TV hint's image
     /// file is opened from.
     metadata_root: Option<DirectoryPath>,
+    /// Knows what plugins hide from a user
+    /// ([`Self::with_hidden_details`]).
+    details: Option<Arc<dyn DtoService>>,
 }
 
 impl std::fmt::Debug for FerrofinSearchManager {
@@ -68,7 +72,16 @@ impl FerrofinSearchManager {
             users,
             images: None,
             metadata_root: None,
+            details: None,
         }
+    }
+
+    /// Attaches the service that knows what plugins hide from a user, so that a
+    /// hint does not tell a hidden title. Without it none is hidden.
+    #[must_use]
+    pub fn with_hidden_details(mut self, details: Arc<dyn DtoService>) -> Self {
+        self.details = Some(details);
+        self
     }
 
     /// Attaches the internal metadata directory, the only place a Live TV
@@ -687,12 +700,25 @@ impl SearchManager for FerrofinSearchManager {
             .items
             .get_item_list(&Self::item_query(
                 query,
-                user.map(Arc::new),
+                user.clone().map(Arc::new),
                 include,
                 exclude,
                 ids,
             ))
             .await?;
+        let mut images_hidden = std::collections::HashSet::new();
+        if let (Some(details), Some(user)) = (&self.details, &user) {
+            let mut hidden = details.hidden_from(&items, user).await?.into_iter();
+            items.retain(|item| {
+                let Some(hidden) = hidden.next() else {
+                    return false;
+                };
+                if hidden.images {
+                    images_hidden.insert(item.id.clone());
+                }
+                !hidden.title
+            });
+        }
         // `OrderByDescending(hint => candidateScores.GetValueOrDefault(id, 0f))`:
         // a stable sort, so rows of one score keep the repository's order.
         let score = |row: &BaseItemEntity| {
@@ -718,6 +744,12 @@ impl SearchManager for FerrofinSearchManager {
         }
         self.attach_channel_names(&mut hints).await?;
         self.attach_artwork(&mut hints, &items).await?;
+        for item in items.iter().filter(|item| images_hidden.contains(&item.id)) {
+            let id = Uuid::parse_str(&item.id).ok();
+            for hint in hints.iter_mut().filter(|hint| Some(hint.id) == id) {
+                crate::page_rules::hide_hint_images(hint, item);
+            }
+        }
 
         Ok(QueryResult::new(query.start_index, Some(total), hints))
     }
@@ -1070,6 +1102,22 @@ mod tests {
                 Some(series.simple().to_string().as_str())
             )
         );
+        // Hidden from the user, its own pictures are marked, and not those of
+        // its series.
+        let mut hidden = ep.clone();
+        let row = BaseItemEntity {
+            series_id: Some(series.to_string().to_uppercase()),
+            ..BaseItemEntity::default()
+        };
+        crate::page_rules::hide_hint_images(&mut hidden, &row);
+        let is_hidden = |tag: &Option<String>| {
+            ferrofin_traits::page_rules::is_hidden_image(tag.as_deref().expect("a tag"))
+        };
+        assert!(is_hidden(&hidden.primary_image_tag));
+        assert_eq!(hidden.thumb_image_tag, ep.thumb_image_tag);
+        assert_eq!(hidden.backdrop_image_tag, ep.backdrop_image_tag);
+        crate::page_rules::hide_hint_images(&mut hidden, &BaseItemEntity::default());
+        assert!(is_hidden(&hidden.thumb_image_tag) && is_hidden(&hidden.backdrop_image_tag));
         let film = hit(movie);
         assert_eq!(film.primary_image_tag, None);
         assert_eq!(film.primary_image_aspect_ratio, None);

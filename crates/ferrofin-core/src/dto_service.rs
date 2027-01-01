@@ -81,7 +81,9 @@ use ferrofin_traits::library::{
 use ferrofin_traits::options::{
     DtoOptions, InternalItemsQuery, ItemImageInfo, live_tv_image_is_internal,
 };
-use ferrofin_traits::page_rules::{HiddenDetails, PageRuleStore, PageRules, hidden_details};
+use ferrofin_traits::page_rules::{
+    HiddenDetails, PageRuleStore, PageRules, belongs_to, hidden_details,
+};
 use ferrofin_traits::persistence::{ExtraCounts, ItemCountService, NameItemRow};
 use ferrofin_traits::trickplay::TrickplayManager;
 use ferrofin_util::directory_path::DirectoryPath;
@@ -3996,6 +3998,22 @@ impl ferrofin_traits::dto::DtoService for FerrofinDtoService {
             &facts,
         ))
     }
+
+    async fn hidden_from(
+        &self,
+        items: &[BaseItemEntity],
+        user: &UserEntity,
+    ) -> Result<Vec<HiddenDetails>, ServiceError> {
+        let mut all = vec![HiddenDetails::default(); items.len()];
+        if let Some(page_rules) = &self.page_rules {
+            let rules = page_rules.in_effect().await?;
+            let hidden = self.hidden_until_watched(items, user, &rules, None);
+            for (at, hidden) in hidden.await? {
+                all[at] = hidden;
+            }
+        }
+        Ok(all)
+    }
 }
 
 impl FerrofinDtoService {
@@ -4262,42 +4280,52 @@ impl FerrofinDtoService {
             }
         }
         if let Some(user) = user {
-            self.hide_unwatched(&mut out, items, options, user, &prefetched.page_rules, read)
-                .await?;
+            // Last of all, so nothing puts it back.
+            let page = options.enable_user_data.then_some(out.as_slice());
+            let hidden = self.hidden_until_watched(items, user, &prefetched.page_rules, page);
+            for (at, hidden) in hidden.await? {
+                crate::page_rules::hide_details(&mut out[at], &items[at], hidden);
+            }
         }
         Ok(out)
     }
 
-    /// Takes the details `user` wants hidden out of the responses of the
-    /// `items` they have not watched, last of all, so nothing puts them back.
-    async fn hide_unwatched(
+    /// What `rules` hide from `user` of the `items` they have not watched, each
+    /// with its place among them. `page` is their responses, if those say what
+    /// is watched.
+    async fn hidden_until_watched(
         &self,
-        page: &mut [BaseItemDto],
         items: &[BaseItemEntity],
-        options: &DtoOptions,
         user: &UserEntity,
         rules: &[Arc<PageRules>],
-        read: RowRead,
-    ) -> Result<(), ServiceError> {
+        page: Option<&[BaseItemDto]>,
+    ) -> Result<Vec<(usize, HiddenDetails)>, ServiceError> {
         let user_id = parse_user_id(&user.id)?;
         let rules: Vec<_> = rules
             .iter()
             .filter_map(|rules| rules.hidden.get(&user_id))
             .collect();
         if rules.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let covered: Vec<(usize, HiddenDetails)> = items
+        // A trailer is hidden with its film, and shown once that is watched.
+        let mut owners: Vec<Uuid> = items.iter().filter_map(belongs_to).collect();
+        owners.sort_unstable();
+        owners.dedup();
+        let owners = self.rows_of(owners).await?;
+        let covered: Vec<(usize, &BaseItemEntity, HiddenDetails)> = items
             .iter()
-            .map(|item| {
-                let each = rules.iter().map(|rules| hidden_details(rules, item));
-                each.fold(HiddenDetails::default(), |all, one| all | one)
-            })
             .enumerate()
-            .filter(|(_, hidden)| !hidden.is_empty())
+            .map(|(at, item)| {
+                let owner = belongs_to(item).and_then(|id| owners.get(&id));
+                let each = rules.iter().map(|rules| hidden_details(rules, item, owner));
+                let all = each.fold(HiddenDetails::default(), |all, one| all | one);
+                (at, owner.unwrap_or(item), all)
+            })
+            .filter(|(_, _, hidden)| !hidden.is_empty())
             .collect();
         if covered.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // A season without an episode to watch, as one that was only announced,
         // counts as played and has no percentage.
@@ -4307,28 +4335,43 @@ impl FerrofinDtoService {
             };
             dto.user_data.as_ref().is_some_and(seen)
         };
-        let watched: Vec<bool> = if options.enable_user_data {
-            covered
+        let on_page = |(at, item, _): &(usize, &BaseItemEntity, _)| items[*at].id == item.id;
+        let watched: Vec<bool> = match page {
+            Some(page) if covered.iter().all(on_page) => covered
                 .iter()
-                .map(|(at, _)| is_watched(&page[*at]))
-                .collect()
-        } else {
-            // The page was not asked for it, and does not show it.
-            let rows: Vec<_> = covered.iter().map(|(at, _)| items[*at].clone()).collect();
-            let options = DtoOptions {
-                enable_images: false,
-                add_current_program: false,
-                ..DtoOptions::with_all_fields(false)
-            };
-            let asked = Box::pin(self.project(&rows, &options, Some(user), None, read)).await?;
-            asked.iter().map(is_watched).collect()
-        };
-        for ((at, hidden), watched) in covered.into_iter().zip(watched) {
-            if !watched {
-                crate::page_rules::hide_details(&mut page[at], &items[at], hidden);
+                .map(|(at, _, _)| is_watched(&page[*at]))
+                .collect(),
+            _ => {
+                let rows: Vec<_> = covered.iter().map(|(_, item, _)| (*item).clone()).collect();
+                let options = DtoOptions {
+                    enable_images: false,
+                    add_current_program: false,
+                    ..DtoOptions::with_all_fields(false)
+                };
+                let asked = self.project(&rows, &options, Some(user), None, RowRead::List);
+                Box::pin(asked).await?.iter().map(is_watched).collect()
             }
+        };
+        let covered = covered.into_iter().zip(watched);
+        Ok(covered
+            .filter(|(_, watched)| !watched)
+            .map(|((at, _, hidden), _)| (at, hidden))
+            .collect())
+    }
+
+    /// The rows of the items `ids`, by id.
+    async fn rows_of(&self, ids: Vec<Uuid>) -> Result<HashMap<Uuid, BaseItemEntity>, ServiceError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
         }
-        Ok(())
+        let query = InternalItemsQuery {
+            item_ids: ids,
+            include_owned_items: true,
+            group_by_presentation_unique_key: false,
+            ..InternalItemsQuery::default()
+        };
+        let rows = self.library.get_item_list(&query).await?;
+        Ok(rows.into_iter().map(|row| (row_id(&row), row)).collect())
     }
 
     /// The trickplay half of the prefetch: each page video's local media
@@ -10828,6 +10871,9 @@ mod tests {
         const ALL: HiddenDetails = HiddenDetails {
             title: true,
             description: true,
+            cast: true,
+            chapters: true,
+            images: true,
         };
         let db = test_db().await;
         let (alice_id, ben_id) = (Uuid::new_v4(), Uuid::new_v4());
@@ -10967,14 +11013,210 @@ mod tests {
         assert_eq!(hidden[3].original_title, shown[3].original_title);
         assert_eq!(hidden[3].overview, None);
 
+        // Asked without a page: the same, item by item.
+        let asked = async |user| svc.hidden_from(&rows, user).await.unwrap();
+        let none = HiddenDetails::default();
+        assert_eq!(
+            asked(&alice).await,
+            [none, none, title, description, description, none]
+        );
+        assert_eq!(asked(&ben).await, [none; 6]);
+        let found = svc.with_titles_shown(rows.clone(), &alice).await.unwrap();
+        let found: Vec<_> = found.iter().map(|row| row.id.clone()).collect();
+        let [series, season, _, film, version, other] =
+            [0, 1, 2, 3, 4, 5].map(|at| rows[at].id.clone());
+        assert_eq!(found, [series, season, film, version, other]);
+
         seed_user_data(&db, alice_id, episode, true, None).await;
         for options in [&options, &bare] {
             let watched = page(Some(&alice), options).await;
             assert_eq!(names(&watched)[2], "Sour Secret");
         }
+        assert_eq!(asked(&alice).await[2], none);
 
         plugins.disable_plugin(Uuid::from_u128(1)).await.unwrap();
         assert_eq!(names(&page(Some(&alice), &options).await), names(&shown));
+    }
+
+    /// The rest of a response that tells what is hidden: who is in it, its
+    /// chapters, and the names of its files and trailers.
+    #[test]
+    fn each_part_of_a_response_is_hidden_alone() {
+        use ferrofin_model::dto::BaseItemPerson;
+        let row = BaseItemEntity {
+            name: Some("Sour Secret".to_owned()),
+            type_: BaseItemKind::Movie.stored_type_name().unwrap().to_owned(),
+            ..BaseItemEntity::default()
+        };
+        let stream = ferrofin_model::entities_media::MediaStream {
+            path: Some("/films/Sour Secret.srt".to_owned()),
+            ..Default::default()
+        };
+        let chapter = ChapterInfo {
+            name: Some("The Butler Did It".to_owned()),
+            ..ChapterInfo::default()
+        };
+        let shown = BaseItemDto {
+            name: Some("Sour Secret".to_owned()),
+            path: Some("/films/Sour Secret.mkv".to_owned()),
+            media_streams: Some(vec![stream]),
+            media_sources: Some(vec![MediaSourceInfo {
+                name: Some("Sour Secret".to_owned()),
+                chapters: vec![chapter.clone()],
+                ..MediaSourceInfo::default()
+            }]),
+            remote_trailers: Some(vec![ferrofin_model::entities_media::MediaUrl {
+                name: Some("Sour Secret (trailer)".to_owned()),
+                url: Some("https://example.org/v/1".to_owned()),
+            }]),
+            chapters: Some(vec![chapter]),
+            people: Some(vec![BaseItemPerson {
+                name: Some("Ada Actor".to_owned()),
+                id: Uuid::nil(),
+                role: None,
+                type_: ferrofin_model::data::PersonKind::Actor,
+                primary_image_tag: None,
+                image_blur_hashes: None,
+            }]),
+            ..BaseItemDto::default()
+        };
+        let nothing = HiddenDetails::default;
+        let hide = |hidden| {
+            let mut dto = shown.clone();
+            crate::page_rules::hide_details(&mut dto, &row, hidden);
+            dto
+        };
+        assert_eq!(hide(nothing()), shown);
+
+        let cast = hide(HiddenDetails {
+            cast: true,
+            ..nothing()
+        });
+        assert_eq!(cast.people.as_deref(), Some(&[][..]));
+        let with_cast = BaseItemDto {
+            people: shown.people.clone(),
+            ..cast
+        };
+        assert_eq!(with_cast, shown, "and nothing else");
+
+        let chapters = hide(HiddenDetails {
+            chapters: true,
+            ..nothing()
+        });
+        let of_source = &chapters.media_sources.as_ref().unwrap()[0].chapters;
+        for chapters in [chapters.chapters.as_ref().unwrap(), of_source] {
+            assert_eq!(chapters[0].name.as_deref(), Some("Chapter 1"));
+        }
+        assert_eq!(chapters.name, shown.name);
+        assert_eq!(chapters.people, shown.people);
+
+        let title = hide(HiddenDetails {
+            title: true,
+            ..nothing()
+        });
+        assert_eq!(title.path, None);
+        assert_eq!(title.media_streams.unwrap()[0].path, None);
+        let source = &title.media_sources.unwrap()[0];
+        assert_eq!(source.name.as_deref(), Some("Version 1"));
+        let trailer = &title.remote_trailers.unwrap()[0];
+        assert_eq!(trailer.name.as_deref(), Some("Trailer"));
+        assert_eq!(trailer.url, shown.remote_trailers.as_ref().unwrap()[0].url);
+        assert_eq!(title.chapters, shown.chapters);
+        assert_eq!(title.people, shown.people);
+    }
+
+    /// Every picture in a hidden episode's response is marked, with the vague
+    /// preview a client shows while it loads, except those of its series.
+    #[test]
+    fn the_pictures_of_a_hidden_item_are_marked_but_not_its_series() {
+        use ferrofin_traits::page_rules::is_hidden_image;
+        let [series, season] = [1, 2].map(Uuid::from_u128);
+        let row = BaseItemEntity {
+            series_id: Some(series.to_string().to_uppercase()),
+            season_id: Some(season.to_string().to_uppercase()),
+            type_: BaseItemKind::Episode.stored_type_name().unwrap().to_owned(),
+            ..BaseItemEntity::default()
+        };
+        let tag = |tag: &str| Some(tag.to_owned());
+        let hashes = |tags: &[&str]| -> HashMap<String, String> {
+            let hash = |tag: &&str| ((*tag).to_owned(), format!("hash of {tag}"));
+            tags.iter().map(hash).collect()
+        };
+        let shown = BaseItemDto {
+            image_tags: Some(HashMap::from([
+                (ImageType::Primary, "own".to_owned()),
+                (ImageType::Logo, "logo".to_owned()),
+            ])),
+            backdrop_image_tags: Some(vec!["back1".to_owned(), "back2".to_owned()]),
+            parent_primary_image_item_id: Some(season),
+            parent_primary_image_tag: tag("season"),
+            series_primary_image_tag: tag("series"),
+            parent_thumb_item_id: Some(series),
+            parent_thumb_image_tag: tag("series-thumb"),
+            parent_backdrop_item_id: Some(season),
+            parent_backdrop_image_tags: Some(vec!["behind-season".to_owned()]),
+            image_blur_hashes: Some(HashMap::from([
+                (ImageType::Primary, hashes(&["own", "season", "series"])),
+                (ImageType::Thumb, hashes(&["series-thumb"])),
+            ])),
+            chapters: Some(vec![ChapterInfo {
+                image_tag: tag("chapter"),
+                ..ChapterInfo::default()
+            }]),
+            trickplay: Some([("1".to_owned(), HashMap::new())].into()),
+            ..BaseItemDto::default()
+        };
+        let hide = |hidden| {
+            let mut dto = shown.clone();
+            crate::page_rules::hide_details(&mut dto, &row, hidden);
+            dto
+        };
+        let all_but = HiddenDetails {
+            images: false,
+            title: true,
+            ..HiddenDetails::default()
+        };
+        let pictures = |dto: &BaseItemDto| {
+            let tags = dto.image_tags.clone().unwrap();
+            let chapter = dto.chapters.as_ref().unwrap()[0].image_tag.clone();
+            let mut tags: Vec<String> = tags.into_values().chain(chapter).collect();
+            tags.extend(dto.backdrop_image_tags.clone().unwrap());
+            tags.extend(dto.parent_backdrop_image_tags.clone().unwrap());
+            tags.extend(dto.parent_primary_image_tag.clone());
+            tags.sort();
+            tags
+        };
+        let titled = hide(all_but);
+        assert_eq!(pictures(&titled), pictures(&shown));
+        assert_eq!(titled.trickplay, shown.trickplay);
+
+        let hidden = hide(HiddenDetails {
+            images: true,
+            ..HiddenDetails::default()
+        });
+        let marked = pictures(&hidden);
+        assert_eq!(marked.len(), 7);
+        for (marked, shown) in marked.iter().zip(pictures(&shown)) {
+            assert!(
+                is_hidden_image(marked) && marked.starts_with(&shown),
+                "{marked}"
+            );
+        }
+        assert_eq!(
+            hidden.series_primary_image_tag,
+            shown.series_primary_image_tag
+        );
+        assert_eq!(hidden.parent_thumb_image_tag, shown.parent_thumb_image_tag);
+        // A preview is found by the tag of its picture.
+        let of = hidden.image_blur_hashes.as_ref().unwrap();
+        let primary = &hidden.image_tags.as_ref().unwrap()[&ImageType::Primary];
+        assert_eq!(of[&ImageType::Primary][primary], "hash of own");
+        assert_eq!(of[&ImageType::Primary].len(), 3);
+        assert_eq!(of[&ImageType::Primary]["series"], "hash of series");
+        assert_eq!(of[&ImageType::Thumb], hashes(&["series-thumb"]));
+        // The pictures of the seek bar are asked for without a tag.
+        assert!(hidden.trickplay.unwrap().is_empty());
+        assert_eq!(hidden.chapters.unwrap()[0].name, None);
     }
 
     /// An episode still being recorded is called by its series: its own title is
@@ -10988,7 +11230,7 @@ mod tests {
         };
         let title = HiddenDetails {
             title: true,
-            description: false,
+            ..HiddenDetails::default()
         };
         let recording = |name: &str, episode_title: &str, series: Option<&str>| {
             let mut dto = BaseItemDto {
@@ -11026,7 +11268,11 @@ mod tests {
                 _: ferrofin_traits::page_rules::HiddenItems,
             ) {
             }
-            fn hidden_from_anyone(&self, _: &BaseItemEntity) -> HiddenDetails {
+            fn hidden_from_anyone(
+                &self,
+                _: &BaseItemEntity,
+                _: Option<&BaseItemEntity>,
+            ) -> HiddenDetails {
                 HiddenDetails::default()
             }
             async fn in_effect(&self) -> Result<Vec<Arc<PageRules>>, ServiceError> {

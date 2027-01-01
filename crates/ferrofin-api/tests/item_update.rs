@@ -1214,7 +1214,7 @@ impl PageRuleStore for Hiding {
     fn set_hidden_items(&self, _: Uuid, _: Uuid, _: ferrofin_traits::page_rules::HiddenItems) {
         unimplemented!()
     }
-    fn hidden_from_anyone(&self, _: &BaseItemEntity) -> HiddenDetails {
+    fn hidden_from_anyone(&self, _: &BaseItemEntity, _: Option<&BaseItemEntity>) -> HiddenDetails {
         self.0
     }
     async fn in_effect(&self) -> Result<Vec<Arc<PageRules>>, ServiceError> {
@@ -1269,6 +1269,9 @@ async fn a_hidden_detail_posted_back_keeps_the_stored_one() {
     let all = HiddenDetails {
         title: true,
         description: true,
+        cast: true,
+        chapters: true,
+        images: true,
     };
     let title = HiddenDetails {
         description: false,
@@ -1309,6 +1312,41 @@ async fn a_hidden_detail_posted_back_keeps_the_stored_one() {
         ]
         .map(str::to_owned)
     );
+}
+
+/// An editor that was shown no cast posts none, which takes nobody away while a
+/// plugin hides the cast from anyone; a list somebody filled in is stored.
+#[tokio::test]
+async fn a_hidden_cast_posted_back_empty_keeps_the_stored_one() {
+    let written = async |cast: bool, people: serde_json::Value| {
+        let library = tree_library(ITEM_ID, Tree::default());
+        let hidden = HiddenDetails {
+            cast,
+            ..HiddenDetails::default()
+        };
+        let state = state_with_library(Arc::clone(&library), Arc::default())
+            .with_page_rules(Arc::new(Hiding(hidden)));
+        let posted = serde_json::json!({ "Id": ITEM_ID, "Name": "N", "People": people });
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/Items/{ITEM_ID}"))
+            .header("Authorization", "Token abc")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(posted.to_string()))
+            .unwrap();
+        let response = create_router(state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let written = library.tree.people_written.lock().unwrap();
+        written
+            .iter()
+            .map(|(_, people)| people.len())
+            .collect::<Vec<_>>()
+    };
+    let nobody = serde_json::json!([]);
+    assert_eq!(written(true, nobody.clone()).await, [0_usize; 0]);
+    assert_eq!(written(false, nobody).await, [0]);
+    let somebody = serde_json::json!([{ "Name": "Ada Actor", "Type": "Actor" }]);
+    assert_eq!(written(true, somebody).await, [1]);
 }
 
 /// An [`OkLibrary`] around `tree`.

@@ -121,6 +121,16 @@ async fn get_persons(
         crate::handlers::items::require_scope_id_visible(&state, &auth, scope, user.as_deref())
             .await?;
     }
+    if let Some(item) = query.appears_in_item_id {
+        let hidden = crate::hidden::hidden_items(&state, user.as_deref(), &[item]).await?;
+        if hidden.get(&item).is_some_and(|(_, hidden)| hidden.cast) {
+            return Ok(Json(QueryResult::new(
+                query.start_index,
+                Some(0),
+                Vec::new(),
+            )));
+        }
+    }
     // C# folds `filters ∋ IsFavorite` onto the tri-state when `isFavorite` is
     // absent (PersonsController: `!isFavorite.HasValue && isFavoriteInFilters`).
     let filters = parse_csv_enums_lenient::<ItemFilter>(query.filters.as_deref());

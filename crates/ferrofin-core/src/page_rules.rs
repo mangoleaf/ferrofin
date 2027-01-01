@@ -1,15 +1,18 @@
 //! The in-memory [`PageRuleStore`], what plugins put on item pages, and how
 //! the details they hide leave an item's response.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::dto::BaseItemDto;
+use ferrofin_model::search::SearchHint;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::page_rules::{
     HiddenDetails, HiddenItems, IsRunning, ItemLink, PageRuleStore, PageRules, hidden_details,
-    hidden_season_title, hidden_title,
+    hidden_season_title, hidden_title, hide_image, hide_in_chapters, hide_in_sources,
+    hide_in_streams,
 };
 use ferrofin_traits::plugins::PluginManager;
 use uuid::Uuid;
@@ -37,6 +40,25 @@ pub(crate) fn hide_details(dto: &mut BaseItemDto, item: &BaseItemEntity, hidden:
         if !by_series {
             dto.name = Some(title);
         }
+        // Files and trailers are mostly called like the item.
+        dto.path = None;
+        if let Some(streams) = &mut dto.media_streams {
+            hide_in_streams(streams, item);
+        }
+        for trailer in dto.remote_trailers.iter_mut().flatten() {
+            trailer.name = Some("Trailer".to_owned());
+        }
+    }
+    if let Some(sources) = &mut dto.media_sources {
+        hide_in_sources(sources, item, hidden);
+    }
+    if let Some(chapters) = &mut dto.chapters {
+        hide_in_chapters(chapters, hidden);
+    }
+    if hidden.cast
+        && let Some(people) = &mut dto.people
+    {
+        people.clear();
     }
     if hidden.description {
         dto.overview = None;
@@ -44,6 +66,84 @@ pub(crate) fn hide_details(dto: &mut BaseItemDto, item: &BaseItemEntity, hidden:
             taglines.clear();
         }
     }
+    if hidden.images {
+        hide_images(dto, item);
+    }
+}
+
+/// Marks every picture in the response of `item` as [hidden](hide_image), those
+/// it borrows too, but for its series': that one the user picked from a list.
+fn hide_images(dto: &mut BaseItemDto, item: &BaseItemEntity) {
+    let series = series_of(item);
+    let borrowed = [
+        (
+            dto.parent_primary_image_item_id,
+            &mut dto.parent_primary_image_tag,
+        ),
+        (dto.parent_thumb_item_id, &mut dto.parent_thumb_image_tag),
+        (dto.parent_logo_item_id, &mut dto.parent_logo_image_tag),
+        (dto.parent_art_item_id, &mut dto.parent_art_image_tag),
+    ]
+    .into_iter()
+    .filter(|(owner, _)| *owner != series)
+    .filter_map(|(_, tag)| tag.as_mut());
+    let backdrops = if dto.parent_backdrop_item_id == series {
+        None
+    } else {
+        dto.parent_backdrop_image_tags.as_mut()
+    };
+    let own = dto.image_tags.iter_mut().flat_map(HashMap::values_mut);
+    let lists = [
+        dto.backdrop_image_tags.as_mut(),
+        dto.screenshot_image_tags.as_mut(),
+        backdrops,
+    ];
+    let mut hidden = HashSet::new();
+    for tag in own
+        .chain(borrowed)
+        .chain(lists.into_iter().flatten().flatten())
+    {
+        hidden.insert(tag.clone());
+        hide_image(tag);
+    }
+    // The previews are found by the tags. They show no more than the picture.
+    for previews in dto
+        .image_blur_hashes
+        .iter_mut()
+        .flat_map(HashMap::values_mut)
+    {
+        for (mut tag, preview) in std::mem::take(previews) {
+            if hidden.contains(&tag) {
+                hide_image(&mut tag);
+            }
+            previews.insert(tag, preview);
+        }
+    }
+    // Clients ask for the pictures of the seek bar without a tag.
+    if let Some(trickplay) = &mut dto.trickplay {
+        trickplay.clear();
+    }
+}
+
+/// As [`hide_images`], for what a search found.
+pub(crate) fn hide_hint_images(hint: &mut SearchHint, item: &BaseItemEntity) {
+    let series = series_of(item).map(|id| id.simple().to_string());
+    for (owner, tag) in [
+        (&None, &mut hint.primary_image_tag),
+        (&hint.thumb_image_item_id, &mut hint.thumb_image_tag),
+        (&hint.backdrop_image_item_id, &mut hint.backdrop_image_tag),
+    ] {
+        if let Some(tag) = tag
+            && (owner.is_none() || *owner != series)
+        {
+            hide_image(tag);
+        }
+    }
+}
+
+/// The series `item` is in.
+fn series_of(item: &BaseItemEntity) -> Option<Uuid> {
+    Uuid::parse_str(item.series_id.as_deref()?).ok()
 }
 
 /// One plugin's rules, and what tells whether they count.
@@ -122,11 +222,15 @@ impl PageRuleStore for FerrofinPageRuleStore {
         });
     }
 
-    fn hidden_from_anyone(&self, item: &BaseItemEntity) -> HiddenDetails {
+    fn hidden_from_anyone(
+        &self,
+        item: &BaseItemEntity,
+        owner: Option<&BaseItemEntity>,
+    ) -> HiddenDetails {
         let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
         let users = entries.iter().flat_map(|entry| entry.rules.hidden.values());
         users
-            .map(|rules| hidden_details(rules, item))
+            .map(|rules| hidden_details(rules, item, owner))
             .fold(HiddenDetails::default(), |all, one| all | one)
     }
 
@@ -225,15 +329,17 @@ mod tests {
         };
         let title = HiddenDetails {
             title: true,
-            description: false,
+            ..HiddenDetails::default()
         };
         let hide = |hidden| HiddenItems::from([(Uuid::from_u128(10), hidden)]);
         let hidden = async || -> Vec<HiddenDetails> {
             let rules = store.in_effect().await.expect("the rules");
             let of_user = rules.iter().filter_map(|rules| rules.hidden.get(&user));
-            of_user.map(|rules| hidden_details(rules, &film)).collect()
+            of_user
+                .map(|rules| hidden_details(rules, &film, None))
+                .collect()
         };
-        assert!(store.hidden_from_anyone(&film).is_empty());
+        assert!(store.hidden_from_anyone(&film, None).is_empty());
         store.set_hidden_items(ids[0], user, hide(title));
         assert_eq!(names().await, ["One", "Two"]);
         store.set_item_links(ids[0], rules("Three").item_links);
@@ -247,8 +353,8 @@ mod tests {
         // Off, it hides nothing; what was loaded before is still not saved.
         plugins.disable_plugin(ids[0]).await.expect("disabled");
         assert_eq!(hidden().await, []);
-        assert_eq!(store.hidden_from_anyone(&film), title);
+        assert_eq!(store.hidden_from_anyone(&film, None), title);
         store.set_hidden_items(ids[0], user, HiddenItems::new());
-        assert!(store.hidden_from_anyone(&film).is_empty());
+        assert!(store.hidden_from_anyone(&film, None).is_empty());
     }
 }

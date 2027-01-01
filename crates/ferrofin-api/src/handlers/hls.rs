@@ -797,15 +797,6 @@ pub(crate) fn universal_request(
     )
 }
 
-/// Serves `playlist` as the master playlist of a `GET`/`HEAD` (see
-/// [`master_playlist_response`]); the universal-audio HLS branch answers with it.
-pub(crate) fn universal_master_playlist_response(
-    method: &axum::http::Method,
-    playlist: String,
-) -> Response {
-    master_playlist_response(method, playlist)
-}
-
 /// Serves a playlist string as an HLS `.m3u8` response.
 fn playlist_response(playlist: String) -> Response {
     (
@@ -887,6 +878,26 @@ async fn require_query_item(
     .await
 }
 
+/// Answers `method` with the master playlist of `request`, whose item the user
+/// may stream. The universal-audio HLS branch answers with it too.
+pub(crate) async fn master_playlist(
+    state: &AppState,
+    auth: &ferrofin_traits::options::AuthorizationInfo,
+    method: &axum::http::Method,
+    mut request: HlsStreamRequest,
+    is_audio: bool,
+) -> Result<Response, ApiError> {
+    let item = request.item_id;
+    let mut hidden = crate::hidden::hidden_items(state, auth.user.as_deref(), &[item]).await?;
+    if let Some((row, hidden)) = hidden.remove(&item) {
+        // The pictures of the seek bar are not blurred, so they are left out.
+        request.enable_trickplay &= !hidden.images;
+        request.title_hidden_of = hidden.title.then(|| Box::new(row));
+    }
+    let playlist = state.hls.master_playlist(&request, is_audio).await?;
+    Ok(master_playlist_response(method, playlist))
+}
+
 /// `GET|HEAD /Videos/{itemId}/master.m3u8` — the video master playlist.
 async fn get_video_master_playlist(
     State(state): State<AppState>,
@@ -903,8 +914,7 @@ async fn get_video_master_playlist(
     }
     apply_params(&mut req, false)?;
     require_query_item(&state, &auth, &parts, &req).await?;
-    let playlist = state.hls.master_playlist(&req, false).await?;
-    Ok(master_playlist_response(&parts.method, playlist))
+    master_playlist(&state, &auth, &parts.method, req, false).await
 }
 
 /// `GET /Videos/{itemId}/main.m3u8` — the video variant playlist.
@@ -964,8 +974,7 @@ async fn get_audio_master_playlist(
     }
     apply_params(&mut req, true)?;
     require_query_item(&state, &auth, &parts, &req).await?;
-    let playlist = state.hls.master_playlist(&req, true).await?;
-    Ok(master_playlist_response(&parts.method, playlist))
+    master_playlist(&state, &auth, &parts.method, req, true).await
 }
 
 /// `GET /Audio/{itemId}/main.m3u8` — the audio variant playlist.
