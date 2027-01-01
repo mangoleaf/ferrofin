@@ -456,8 +456,8 @@ jobs:
           fetch-depth: 0   # version.bats reads tags
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bats shellcheck sqlite3 jq curl python3-pil python3-icu python3-yaml
       - run: pip install git-cliff==2.14.2   # = mise.toml and release.yml; git-cliff.bats runs it
-      - run: shellcheck -x scripts/version.sh scripts/ci-config-check.sh scripts/coverage-gate.sh scripts/third-party-notices.sh scripts/libjpeg-turbo.sh
-      - run: shellcheck -x -s bash scripts/tests/version.bats scripts/tests/ci-config-check.bats scripts/tests/coverage-gate.bats scripts/tests/git-cliff.bats scripts/tests/third-party-notices.bats scripts/tests/libjpeg-turbo.bats
+      - run: shellcheck -x scripts/version.sh scripts/ci-config-check.sh scripts/coverage-gate.sh scripts/third-party-notices.sh scripts/libjpeg-turbo.sh scripts/appimage.sh
+      - run: shellcheck -x -s bash scripts/tests/version.bats scripts/tests/ci-config-check.bats scripts/tests/coverage-gate.bats scripts/tests/git-cliff.bats scripts/tests/third-party-notices.bats scripts/tests/libjpeg-turbo.bats scripts/tests/appimage.bats
       - run: bats scripts/tests
       - run: make test-gates-offline-rest   # the gates' own shellcheck, and all their bats and Python tests but the round trip's
       - run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'

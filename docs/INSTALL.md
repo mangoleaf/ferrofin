@@ -91,6 +91,27 @@ fresh-install or migration procedure below before starting it.
 To check an installed binary, from the package or the tarball, for known vulnerabilities, see
 [`SECURITY.md`](../SECURITY.md#checking-a-binary-for-known-vulnerabilities).
 
+### Without installing: the AppImage
+
+For a quick try on an x86_64 desktop, the release also carries the same binary as an AppImage,
+one file with the license files inside. Like the tarball it brings neither ffmpeg nor the web
+client: ffmpeg is found on `PATH` (or `FERROFIN_FFMPEG_PATH`), the web client in
+`FERROFIN_WEB_DIR` (`/usr/share/jellyfin/web` after step 1). It runs as you, with its data in
+`~/.local/share/ferrofin`.
+
+```sh
+V=v1.0.1
+curl -fsSLO "https://github.com/mangoleaf/ferrofin/releases/download/$V/ferrofin-$V-x86_64.AppImage"
+curl -fsSLO "https://github.com/mangoleaf/ferrofin/releases/download/$V/ferrofin-$V-x86_64.AppImage.sha256"
+sha256sum -c "ferrofin-$V-x86_64.AppImage.sha256"
+chmod +x "ferrofin-$V-x86_64.AppImage"
+FERROFIN_WEB_DIR=/usr/share/jellyfin/web "./ferrofin-$V-x86_64.AppImage"
+```
+
+It mounts itself with FUSE: the runtime brings its own library, so only `fusermount` (from
+`fuse3` or `fuse`) must be on `PATH`, not `libfuse2`. Without FUSE, as in most containers, set `APPIMAGE_EXTRACT_AND_RUN=1`. For a service, use
+the package or the tarball.
+
 ### RAR comics
 
 A `.cbr` comic that is really a RAR archive gets its cover from `7z` on `PATH`, or `bsdtar`
