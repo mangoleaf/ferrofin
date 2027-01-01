@@ -31,6 +31,7 @@ mod page_access;
 mod people;
 pub mod runtime;
 mod surroundings;
+mod tasks;
 mod watch_state;
 
 pub use contract::{PLUGIN_ABI, SUPPORTED_ABIS};
@@ -487,7 +488,10 @@ impl LoadedPlugin {
     /// [`ScheduledTask`] adapter.
     #[doc(hidden)]
     pub async fn run_task_for_test(&self, task_id: String) -> Result<(), String> {
-        self.runtime.run_task(task_id, String::from("{}")).await
+        self.runtime
+            .run_task(task_id, None, String::from("{}"))
+            .await
+            .map(|_| ())
     }
 
     /// Drives `handle-request` directly with an empty config — the same
@@ -922,12 +926,7 @@ impl WasmPluginHost {
         let mut out: Vec<Arc<dyn ScheduledTask>> = Vec::new();
         for plugin in &self.plugins {
             for task in &plugin.tasks {
-                out.push(Arc::new(WasmTask {
-                    key: format!("wasm-{}-{}", plugin.descriptor.id, task.id),
-                    plugin: Arc::clone(plugin),
-                    task: task.clone(),
-                    plugin_manager: Arc::clone(plugin_manager),
-                }));
+                out.push(Arc::new(tasks::WasmTask::new(plugin, task, plugin_manager)));
             }
         }
         out
@@ -3296,67 +3295,6 @@ impl ferrofin_traits::plugins::PluginRequestHandler for WasmRequestDispatcher {
             headers: response.headers,
             body: response.body,
         }))
-    }
-}
-
-struct WasmTask {
-    /// Registry key: `wasm-{plugin-uuid}-{task-id}` (stable across restarts).
-    key: String,
-    plugin: Arc<LoadedPlugin>,
-    task: bindings::types::TaskDescriptor,
-    plugin_manager: Arc<dyn PluginManager>,
-}
-
-#[async_trait]
-impl ScheduledTask for WasmTask {
-    fn key(&self) -> &str {
-        &self.key
-    }
-
-    fn name(&self) -> &str {
-        &self.task.name
-    }
-
-    fn description(&self) -> &str {
-        &self.task.description
-    }
-
-    fn category(&self) -> &str {
-        &self.task.category
-    }
-
-    async fn execute(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
-        // Self-gate on the enabled flag, like every Tier-1a extension task.
-        let enabled = self
-            .plugin_manager
-            .get_plugin(self.plugin.descriptor.id)
-            .await?
-            .is_some_and(|d| d.enabled);
-        if !enabled {
-            warn!(
-                plugin = self.plugin.descriptor.name,
-                task = self.task.name,
-                "wasm plugin task skipped: plugin is disabled"
-            );
-            return Ok(());
-        }
-        let config = self
-            .plugin_manager
-            .get_plugin_configuration(self.plugin.descriptor.id)
-            .await
-            .map_or_else(
-                |_| String::from("{}"),
-                |bytes| String::from_utf8_lossy(&bytes).into_owned(),
-            );
-
-        // The run's one guest call. A stop ends the wait for it: one still
-        // queued is then not made, one in progress goes on to its end.
-        let call = self.plugin.runtime.run_task(self.task.id.clone(), config);
-        let Some(answer) = progress.cancel_token().unless_cancelled(call).await else {
-            progress.stopped();
-            return Ok(());
-        };
-        answer.map_err(ServiceError::backend)
     }
 }
 

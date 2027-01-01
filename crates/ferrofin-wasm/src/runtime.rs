@@ -57,7 +57,7 @@ use tracing::warn;
 use wasmtime::{Engine, Store, StoreLimitsBuilder};
 
 use crate::access::Caller;
-use crate::bindings::HostState;
+use crate::bindings::{HostState, types};
 use crate::contract::{Guest, GuestPre};
 
 /// Consecutive guest-call failures after which a plugin is declared dead
@@ -299,14 +299,17 @@ impl<Q: Send, A: Send> Ask for Question<Q, A> {
 
 /// A command sent to a plugin's runtime thread.
 pub enum Command {
-    /// Run the guest task with the given id and reply with its outcome.
+    /// Run one step of the guest task with the given id and reply with where
+    /// it stands.
     RunTask {
         /// The plugin-local task id (the WIT `task-descriptor.id`).
         task_id: String,
+        /// The cursor of the step before, `None` for the first.
+        cursor: Option<String>,
         /// Fresh configuration JSON to snapshot before the call.
         config: String,
-        /// Receives `Ok(())` or the guest/host error text.
-        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+        /// Receives the step's outcome or the guest/host error text.
+        reply: tokio::sync::oneshot::Sender<Result<types::TaskStep, String>>,
     },
     /// Deliver a domain event (fire-and-forget).
     OnEvent {
@@ -653,15 +656,21 @@ impl RuntimeHandle {
             .map_err(|_| format!("plugin runtime dropped the {what} reply"))?
     }
 
-    /// Queues a task run and awaits its outcome.
+    /// Queues one step of a task and awaits its outcome.
     ///
     /// # Errors
     /// The guest's error text, the plugin being disabled, a lost call, or the
     /// runtime thread being gone.
-    pub async fn run_task(&self, task_id: String, config: String) -> Result<(), String> {
+    pub async fn run_task(
+        &self,
+        task_id: String,
+        cursor: Option<String>,
+        config: String,
+    ) -> Result<types::TaskStep, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let command = Command::RunTask {
             task_id,
+            cursor,
             config,
             reply,
         };
@@ -979,20 +988,16 @@ fn run_loop(
         let failed = match command {
             Command::RunTask {
                 task_id,
+                cursor,
                 config,
                 reply,
             } => {
                 store.data_mut().config_json = config;
                 spec.arm_deadline(store);
-                match instance.call_run_task(store, &task_id) {
-                    // Guest-reported failure: an orderly `err(string)`, not a
-                    // trap — the instance is still healthy.
-                    Ok(Err(guest_err)) => {
-                        let _ = reply.send(Err(guest_err));
-                        false
-                    }
-                    Ok(Ok(())) => {
-                        let _ = reply.send(Ok(()));
+                match instance.call_run_task(store, &task_id, cursor.as_deref()) {
+                    // An orderly guest err(string) leaves the instance healthy.
+                    Ok(outcome) => {
+                        let _ = reply.send(outcome);
                         false
                     }
                     Err(trap) => {

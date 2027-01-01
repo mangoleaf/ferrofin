@@ -307,13 +307,20 @@ impl Guest {
         }
     }
 
-    /// Runs one of the plugin's tasks.
+    /// Runs one step of one of the plugin's tasks. A plugin built for 0.5.0
+    /// runs a whole task in one call.
     pub fn call_run_task(
         &self,
         store: &mut Store<HostState>,
         task_id: &str,
-    ) -> wasmtime::Result<Result<(), String>> {
-        call!(self, call_run_task(store, task_id))
+        cursor: Option<&str>,
+    ) -> wasmtime::Result<Result<types::TaskStep, String>> {
+        match &self.exports {
+            Exports::V0_6(plugin) => plugin.call_run_task(store, task_id, cursor),
+            Exports::V0_5(plugin) => plugin
+                .call_run_task(store, task_id)
+                .map(|outcome| outcome.map(|()| types::TaskStep::Done)),
+        }
     }
 
     /// Hands the plugin one server event.

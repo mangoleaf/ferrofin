@@ -21,6 +21,7 @@ use ferrofin_traits::plugins::{PluginDescriptor, PluginImage, PluginManager};
 use ferrofin_wasm::{WasmPluginHost, WasmSettings};
 
 mod common;
+use common::clock_sleeper_wat;
 
 use ferrofin_wasm::TEST_FIXTURE_WAT as FIXTURE_WAT;
 
@@ -860,73 +861,6 @@ async fn epoch_deadline_interrupts_a_spinning_guest_and_breaker_trips() {
     );
 }
 
-/// The fixture plus real `wasi:clocks/monotonic-clock` + `wasi:io/poll`
-/// imports, shaped like a std guest's. Extra `run-task` ids: `slep` loops
-/// on `subscribe-duration(u64::MAX).block()` (`std::thread::sleep(MAX)`),
-/// `wait` does the same with a far-future `subscribe-instant`, and `nap!`
-/// blocks 10 ms, then succeeds.
-fn clock_sleeper_wat() -> String {
-    let prelude = r#"
-  (type $poll-interface (instance
-    (export "pollable" (type $pollable (sub resource)))
-    (type $borrowed (borrow $pollable))
-    (type $block (func (param "self" $borrowed)))
-    (export "[method]pollable.block" (func (type $block)))
-  ))
-  (import "wasi:io/poll@0.2.0" (instance $poll (type $poll-interface)))
-  (alias export $poll "pollable" (type $pollable))
-  (type $clock-interface (instance
-    (alias outer 1 $pollable (type $outer-pollable))
-    (export "pollable" (type $pollable (eq $outer-pollable)))
-    (type $owned (own $pollable))
-    (type $subscribe (func (param "when" u64) (result $owned)))
-    (export "subscribe-duration" (func (type $subscribe)))
-    (export "subscribe-instant" (func (type $subscribe)))
-  ))
-  (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clock (type $clock-interface)))
-  (alias export $clock "subscribe-duration" (func $subscribe-duration))
-  (alias export $clock "subscribe-instant" (func $subscribe-instant))
-  (alias export $poll "[method]pollable.block" (func $block))
-  (core func $subscribe-duration (canon lower (func $subscribe-duration)))
-  (core func $subscribe-instant (canon lower (func $subscribe-instant)))
-  (core func $block (canon lower (func $block)))
-  (core instance $wasi
-    (export "subscribe-duration" (func $subscribe-duration))
-    (export "subscribe-instant" (func $subscribe-instant))
-    (export "block" (func $block)))
-"#;
-    let imports = r#"(core module $m
-    (import "wasi" "subscribe-duration" (func $subscribe-duration (param i64) (result i32)))
-    (import "wasi" "subscribe-instant" (func $subscribe-instant (param i64) (result i32)))
-    (import "wasi" "block" (func $block (param i32)))"#;
-    let tasks = r";; 's'lep / 'w'ait: wait forever, like a std guest's sleep loop
-      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 115))
-        (then (loop $again
-          (call $block (call $subscribe-duration (i64.const -1)))
-          (br $again))))
-      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 119))
-        (then (loop $again
-          (call $block (call $subscribe-instant (i64.const -1)))
-          (br $again))))
-      ;; 'n'ap: a 10 ms sleep well inside the deadline, then ok
-      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 110))
-        (then
-          (call $block (call $subscribe-duration (i64.const 10000000)))
-          (i32.store (i32.const 768) (i32.const 0))
-          (i32.store (i32.const 772) (i32.const 0))
-          (i32.store (i32.const 776) (i32.const 0))
-          (return (i32.const 768))))
-      ;; len-4 ids dispatch on the first byte";
-    FIXTURE_WAT
-        .replace("(core module $m", imports)
-        .replace(";; len-4 ids dispatch on the first byte", tasks)
-        .replace(
-            "(core instance $i (instantiate $m))",
-            "(core instance $i (instantiate $m (with \"wasi\" (instance $wasi))))",
-        )
-        .replace("(component", &format!("(component{prelude}"))
-}
-
 #[tokio::test]
 async fn a_guest_waiting_on_a_wasi_clock_is_held_to_the_call_deadline() {
     let dir = tempfile::tempdir().unwrap();
@@ -1024,13 +958,15 @@ fn host_caller_wat() -> String {
           (i32.store (i32.const 776) (i32.const 0))
           (return (i32.const 768))))
       ;; 'x'sub: extract stream 0 of the canned movie; its result tag and
-      ;; error string become the task's
+      ;; error string become the task's, and text means done
       (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 120))
         (then
           (call $extract (i32.const 2048) (i32.const 36) (i32.const 0) (i32.const 2176))
           (i32.store (i32.const 768) (i32.load8_u (i32.const 2176)))
           (i32.store (i32.const 772) (i32.load (i32.const 2180)))
           (i32.store (i32.const 776) (i32.load (i32.const 2184)))
+          (if (i32.eqz (i32.load8_u (i32.const 2176)))
+            (then (i32.store (i32.const 772) (i32.const 0))))
           (return (i32.const 768))))
       ;; len-4 ids dispatch on the first byte"#;
     FIXTURE_WAT

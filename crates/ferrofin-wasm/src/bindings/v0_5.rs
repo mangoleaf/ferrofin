@@ -112,7 +112,25 @@ records! {
     types => now WebTransform { path_pattern, search, replace }
     types => now PluginResponse { status, headers, body }
     types => now ImageCandidate { kind, url, width, height, language }
-    types => now TaskDescriptor { id, name, description, category }
+}
+
+impl Convert for types::TaskDescriptor {
+    type To = now::TaskDescriptor;
+    fn convert(self) -> now::TaskDescriptor {
+        let Self {
+            id,
+            name,
+            description,
+            category,
+        } = self;
+        now::TaskDescriptor {
+            id,
+            name,
+            description,
+            category,
+            default_triggers: Vec::new(),
+        }
+    }
 }
 
 impl Convert for types::ProviderDescriptor {

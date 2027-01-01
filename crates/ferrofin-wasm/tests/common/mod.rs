@@ -21,6 +21,7 @@ use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::media_segments::MediaSegmentManager;
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::plugins::{PluginDescriptor, PluginImage, PluginManager};
+use ferrofin_wasm::TEST_FIXTURE_WAT;
 use ferrofin_wasm::bindings::HostState;
 use ferrofin_wasm::capabilities::Collaborators;
 
@@ -1626,6 +1627,7 @@ pub fn base_item_query() -> ferrofin_wasm::bindings::types::ItemQuery {
 /// the watch position and its `metadata-result` at the end date, and
 /// `metadata-lookup` takes the item and its external ids; its
 /// `provider-descriptor` has no image types, and `remote-images` takes the item.
+/// Its tasks have no default triggers and run in one call.
 pub fn with_0_5_types(fixture: &str) -> String {
     let mut out = fixture.to_owned();
     // What stands between each pair is not in 0.5.0.
@@ -1646,10 +1648,34 @@ pub fn with_0_5_types(fixture: &str) -> String {
             "(field \"name\" string) (field \"supported-kinds\" (list string))",
             "))\n  (export $pd \"provider-descriptor\"",
         ),
+        (
+            "(field \"description\" string) (field \"category\" string)",
+            "))\n  (export $task \"task-descriptor\"",
+        ),
     ] {
         let start = out.find(after).expect("the last field of 0.5.0") + after.len();
         let end = out.find(until).expect("the type's end");
         out.replace_range(start..end, "");
+    }
+    // The second task moves up, to the end of the smaller first one.
+    for at in (680..712).step_by(4) {
+        let store = |at: u32| format!("(i32.store (i32.const {at}) ");
+        assert!(out.contains(&store(at)), "a field of the second task");
+        out = out.replace(&store(at), &store(at - 8));
+    }
+    for (now, then) in [
+        (
+            "(param $ptr i32) (param $len i32) (param $more i32) (param $cptr i32) (param $clen i32)",
+            "(param $ptr i32) (param $len i32)",
+        ),
+        (
+            "(param \"task-id\" string) (param \"cursor\" (option string))
+    (result (result $step (error string)))",
+            "(param \"task-id\" string) (result (result (error string)))",
+        ),
+    ] {
+        assert!(out.contains(now), "how a task is run");
+        out = out.replace(now, then);
     }
     let images = "(func $remote-images (param \"request\" $mreq)";
     assert!(out.contains(images), "the image offer's parameter");
@@ -2180,4 +2206,71 @@ impl ferrofin_traits::library::UserDataManager for AnnouncingUserData {
     ) -> Result<(), ServiceError> {
         unimplemented!("stub")
     }
+}
+
+/// The fixture plus real `wasi:clocks/monotonic-clock` + `wasi:io/poll`
+/// imports, shaped like a std guest's. Extra `run-task` ids: `slep` loops
+/// on `subscribe-duration(u64::MAX).block()` (`std::thread::sleep(MAX)`),
+/// `wait` does the same with a far-future `subscribe-instant`, and `nap!`
+/// blocks 10 ms, then succeeds.
+pub fn clock_sleeper_wat() -> String {
+    let prelude = r#"
+  (type $poll-interface (instance
+    (export "pollable" (type $pollable (sub resource)))
+    (type $borrowed (borrow $pollable))
+    (type $block (func (param "self" $borrowed)))
+    (export "[method]pollable.block" (func (type $block)))
+  ))
+  (import "wasi:io/poll@0.2.0" (instance $poll (type $poll-interface)))
+  (alias export $poll "pollable" (type $pollable))
+  (type $clock-interface (instance
+    (alias outer 1 $pollable (type $outer-pollable))
+    (export "pollable" (type $pollable (eq $outer-pollable)))
+    (type $owned (own $pollable))
+    (type $subscribe (func (param "when" u64) (result $owned)))
+    (export "subscribe-duration" (func (type $subscribe)))
+    (export "subscribe-instant" (func (type $subscribe)))
+  ))
+  (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clock (type $clock-interface)))
+  (alias export $clock "subscribe-duration" (func $subscribe-duration))
+  (alias export $clock "subscribe-instant" (func $subscribe-instant))
+  (alias export $poll "[method]pollable.block" (func $block))
+  (core func $subscribe-duration (canon lower (func $subscribe-duration)))
+  (core func $subscribe-instant (canon lower (func $subscribe-instant)))
+  (core func $block (canon lower (func $block)))
+  (core instance $wasi
+    (export "subscribe-duration" (func $subscribe-duration))
+    (export "subscribe-instant" (func $subscribe-instant))
+    (export "block" (func $block)))
+"#;
+    let imports = r#"(core module $m
+    (import "wasi" "subscribe-duration" (func $subscribe-duration (param i64) (result i32)))
+    (import "wasi" "subscribe-instant" (func $subscribe-instant (param i64) (result i32)))
+    (import "wasi" "block" (func $block (param i32)))"#;
+    let tasks = r";; 's'lep / 'w'ait: wait forever, like a std guest's sleep loop
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 115))
+        (then (loop $again
+          (call $block (call $subscribe-duration (i64.const -1)))
+          (br $again))))
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 119))
+        (then (loop $again
+          (call $block (call $subscribe-instant (i64.const -1)))
+          (br $again))))
+      ;; 'n'ap: a 10 ms sleep well inside the deadline, then ok
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 110))
+        (then
+          (call $block (call $subscribe-duration (i64.const 10000000)))
+          (i32.store (i32.const 768) (i32.const 0))
+          (i32.store (i32.const 772) (i32.const 0))
+          (i32.store (i32.const 776) (i32.const 0))
+          (return (i32.const 768))))
+      ;; len-4 ids dispatch on the first byte";
+    TEST_FIXTURE_WAT
+        .replace("(core module $m", imports)
+        .replace(";; len-4 ids dispatch on the first byte", tasks)
+        .replace(
+            "(core instance $i (instantiate $m))",
+            "(core instance $i (instantiate $m (with \"wasi\" (instance $wasi))))",
+        )
+        .replace("(component", &format!("(component{prelude}"))
 }
