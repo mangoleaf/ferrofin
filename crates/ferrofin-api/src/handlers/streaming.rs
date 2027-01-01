@@ -894,7 +894,8 @@ mod remote_static_tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    /// The headers deadline these tests use in place of the 100 s.
+    /// How long an origin that never answers is given, in place of the 100 s.
+    /// Too short for an answer that has to arrive: a busy host can miss it.
     const SHORT_TIMEOUT: Duration = Duration::from_millis(200);
 
     /// Long enough for every relay below to finish, short enough that one
@@ -902,7 +903,7 @@ mod remote_static_tests {
     const GUARD: Duration = Duration::from_secs(5);
 
     /// An origin that accepts one connection, reads the request, then sends
-    /// `head` (nothing when it is empty) and each of `chunks` 100 ms apart,
+    /// `head` (nothing when it is empty) and each of `chunks` 300 ms apart,
     /// holding the connection open afterwards.
     async fn origin(head: &'static str, chunks: &'static [&'static str]) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -917,7 +918,7 @@ mod remote_static_tests {
             let _ = stream.read(&mut buffer).await;
             let _ = stream.write_all(head.as_bytes()).await;
             for chunk in chunks {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 if stream.write_all(chunk.as_bytes()).await.is_err() {
                     return;
                 }
@@ -1034,11 +1035,13 @@ mod remote_static_tests {
             &["abc", "def", "ghi", "jkl"],
         )
         .await;
+        // The headers have to beat this deadline on a busy host too, so it is
+        // not the short one; the body, 1.2 s of gaps, still outlasts it.
+        let deadline = Duration::from_secs(1);
         let body = tokio::time::timeout(GUARD, async {
-            let response =
-                serve_remote_static(&url, None, Request::new(Body::empty()), SHORT_TIMEOUT)
-                    .await
-                    .expect("relayed");
+            let response = serve_remote_static(&url, None, Request::new(Body::empty()), deadline)
+                .await
+                .expect("relayed");
             assert_eq!(response.status(), axum::http::StatusCode::OK);
             axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await

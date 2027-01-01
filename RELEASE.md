@@ -60,6 +60,15 @@ from.
    its `ChangeLog.md` down to the pinned version: an entry that fixes compression,
    decompression or the TurboJPEG API (a CVE, an overrun, a hardening) moves the pin before
    the release, as the script's header describes; anything else can wait for the next one.
+
+   **So is the AppImage runtime**, the small program at the head of the AppImage
+   (`scripts/appimage.sh` pins its release). Compare the pin with the newest dated release: the same
+   job prints a warning when they differ, and by hand it is
+   `gh api 'repos/AppImage/type2-runtime/releases?per_page=100' --jq '.[].tag_name'` (its
+   `releases/latest` answers `continuous`, which is rebuilt in place and never pinned). When a newer
+   one is out, read what changed in it and in the libfuse and squashfuse it links; a security fix
+   that reaches an AppImage of ours moves the pin before the release, as the script's header
+   describes. `docs/SUPPLY_CHAIN.md` says which known advisories do not reach one.
 2. **Freeze and measure the release branch.** PRs are not benchmarked individually, so this
    is the only performance gate.
 
@@ -282,7 +291,7 @@ from.
    it does **not** commit to the branch. A release branch merges back into `main` with a merge
    commit (never squash or rebase), so the release tag stays reachable from `main`.
 4. The tag push re-triggers the workflow: `docker-image-arch` → `docker-image` → `helm-chart`,
-   and beside it `binaries` → `audit-binaries` → `github-release` (which also waits for
+   and beside it `binaries` → `appimage` → `audit-binaries` → `github-release` (which also waits for
    `docker-image`). `docker-image-arch` has one leg per platform, `linux/amd64` and
    `linux/arm64`, each on a runner of that architecture: a leg builds the image, audits its
    binary, pushes it by digest with no tag, and boots what it pushed (the amd64 leg also runs
@@ -310,6 +319,12 @@ from.
    skill collects every commit and merged PR since the previous final tag, drafts notes by
    area with each PR linked, and on approval edits the Release and publishes it. Do this
    after the verification below and before announcing the release.
+   When `appimage`, which packs the x86_64 tarball's binary, fails, the Release is created all the
+   same, without an AppImage, and the placeholder notes start with a line saying so. To add it while
+   the Release is still a draft, delete the draft first (`gh release delete vX.Y.Z`, which keeps the
+   tag; copy its notes if they are already written), then re-run the failed job: `github-release`
+   runs again after it and creates a new draft.
+   Otherwise release without it, and keep that line in the real notes.
 5. **Record the results** after the tag, so the record never moves the frozen head: attach
    the benchmark gate's `report.md` files (A/B, scan, endpoints, PostgreSQL and, when it was run, ramp) to the release
    PR (release branch → `main`), or to the GitHub Release for a patch release from `main`, and
@@ -371,7 +386,9 @@ docker run --rm -p 8096:8096 ghcr.io/mangoleaf/ferrofin:vX.Y.Z &
 curl -s localhost:8096/System/Info/Public | jq .Version      # the server answers; prints the Jellyfin version, not vX.Y.Z
 helm pull oci://ghcr.io/mangoleaf/ferrofin/charts/ferrofin --version X.Y.Z
 gh release list --limit 3 --json tagName,isDraft           # vX.Y.Z is a draft until published
-gh release view vX.Y.Z --json assets -q '.assets[].name'    # tarballs, .deb, AppImage + checksums
+gh release view vX.Y.Z --json assets -q '.assets[].name'    # tarballs, .deb, AppImage and its sources + checksums
+gh release download vX.Y.Z -p '*.AppImage*' && sha256sum -c ./*.AppImage.sha256
+chmod +x ./*.AppImage && ./*.AppImage --version             # prints ferrofin-server vX.Y.Z
 ```
 
 `/System/Info/Public` reports the Jellyfin release Ferrofin emulates (`JELLYFIN_API_VERSION` in
