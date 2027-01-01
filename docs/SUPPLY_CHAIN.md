@@ -106,6 +106,22 @@ security advisories, and OSV returned none on 2026-11-27 for the 3.1.0 commit, w
 project announces its security fixes in its release change logs. So RELEASE.md's first step reads the change log of
 any release newer than the pin before a version is tagged.
 
+The AppImage carries one more program no cargo tool sees: the AppImage runtime at its head, a prebuilt binary
+that mounts or unpacks the rest and starts it. It is `runtime-x86_64` of AppImage/type2-runtime's release
+`20251108`, whose SHA-256 `scripts/appimage.sh` pins (`2fca8b44…ec260d`, the digest GitHub's release page reports
+for the asset), as it pins the source archives of the runtime and of libfuse that ship beside the AppImage. Its
+detached signature (`runtime-x86_64.sig`, on the same release) was checked on 2026-12-31 with `gpg --verify`
+against the `signing-pubkey.asc` that release carries (fingerprint
+`570C 77AC EA40 C0F1 B758 902C BF96 CCA5 6490 F695`): a good signature, made 2025-12-08. The runtime links libfuse
+3.15.0 with a patch of the project's own, squashfuse 0.5.2, zstd, zlib, mimalloc and musl, all statically. Neither
+the project nor RustSec lists an advisory for it, and libfuse's two published ones start at 3.18.0. Three of
+squashfuse's do cover 0.5.2: GHSA-jg98-58rj-3mcc (high, heap reads out of bounds and a division by zero),
+GHSA-hhj4-gvmg-j8j6 (medium, heap reads out of bounds) and GHSA-r5m2-5h56-gfj3 (low, in the LZMA decompressor,
+which the runtime does not link). Each needs a malformed squashfs image, and the runtime reads one image only,
+the one `scripts/appimage.sh` appended to it: whoever can change that image can already change the program inside
+it. No dated runtime release has a newer squashfuse yet. RELEASE.md's first step looks for one before a version
+is tagged.
+
 - **Published source against upstream.** For each crate, the commit recorded in its `.cargo_vcs_info.json` was
   fetched from the upstream repository and compared with the published source (`src/`, `build.rs`, tests, benches,
   examples). Nothing differs and nothing exists only in the published crate, apart from cargo's own `.cargo-ok`

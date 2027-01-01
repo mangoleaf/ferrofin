@@ -77,7 +77,7 @@ finding there with `cargo update --manifest-path examples/wasm-hello/Cargo.toml 
 or a bump in its `Cargo.toml`.
 A new license is a compatibility decision against GPL-3.0-only, not a fix.
 
-**Third-party notices.** Every artifact (the image, the `.deb`, the release archives) ships
+**Third-party notices.** Every artifact (the image, the `.deb`, the release archives, the AppImage) ships
 `THIRD-PARTY-NOTICES.txt`, the license texts and copyright notices of the third-party code in the
 binary, which `scripts/third-party-notices.sh` generates from `Cargo.lock` with cargo-about (at
 the version `ci.yml` pins: `cargo install --locked --features cli cargo-about@<version>`). CI's
@@ -94,6 +94,10 @@ libjpeg-turbo's, the `blurhash` crate's (a dev-dependency, whose encoder `blur_h
 vendors. `contrib/debian/copyright` lists the last two too. A refresh that brings other releases of
 the editor files rewrites both files, and
 `the_third_party_notices_name_the_vendored_editor_releases` fails until it does.
+The AppImage also carries the notices of the AppImage runtime and the libraries linked into it, in
+`contrib/appimage/RUNTIME-NOTICES.txt`, written by hand. Moving the runtime's pin in
+`scripts/appimage.sh` updates it too, as that script's header says, and `scripts/tests/appimage.bats`
+fails while the two name different releases of the runtime or of libfuse.
 
 **Dependency cooldown.** `.cargo/config.toml` holds Cargo's dependency cooldown:
 `cargo update`, and resolving a newly added dependency, never pick a crate version published
