@@ -5285,8 +5285,12 @@ mod play_state;
 /// What a playback report reads from the library.
 mod report_reads;
 
-/// The item a playback event carries for its consumers.
+/// The item a playback event carries for its consumers, and whether it is
+/// paused.
 mod playback_events;
+
+/// What the server's event consumers learn of a refused sign-in.
+mod failed_sign_ins;
 
 /// A playing session's position between its client's reports.
 mod automatic_progress;

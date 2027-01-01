@@ -58,6 +58,7 @@ use ferrofin_model::sso::{
 };
 use ferrofin_traits::activity::ActivityManager;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::events::EventManager;
 use ferrofin_traits::external_identities::ExternalIdentityStore;
 use ferrofin_traits::library::UserManager;
 use ferrofin_traits::localization::LocalizationManager;
@@ -399,6 +400,9 @@ pub struct SsoService {
     /// Approves a native app's Quick Connect code ([`quick_connect`]), once
     /// [`with_quick_connect`](Self::with_quick_connect) gives it.
     quick_connect: Option<Arc<dyn QuickConnect>>,
+    /// Where a refused sign-in is announced, as a refused password is, once
+    /// [`with_events`](Self::with_events) gives it.
+    events: Option<Arc<dyn EventManager>>,
 }
 
 impl SsoService {
@@ -434,7 +438,15 @@ impl SsoService {
             exchanges: ExchangeCodes::default(),
             pacing: Pacing::new(PaceLimits::DEFAULT),
             quick_connect: None,
+            events: None,
         }
+    }
+
+    /// Announces each refused sign-in on `events`.
+    #[must_use]
+    pub fn with_events(mut self, events: Arc<dyn EventManager>) -> Self {
+        self.events = Some(events);
+        self
     }
 
     /// The service paced under `limits` instead of [`PaceLimits::DEFAULT`]:

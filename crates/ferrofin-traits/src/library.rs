@@ -2365,6 +2365,13 @@ pub trait UserDataSaveListener: Send + Sync {
         item_id: Uuid,
         reason: ferrofin_model::entities::UserDataSaveReason,
     ) -> Result<(), ServiceError>;
+
+    /// Whether the listener is also told of what a player's progress reports
+    /// save, every few seconds: the item's own state and, for as long as a
+    /// watched video plays again, the watched mark of its other versions.
+    fn hears_progress(&self) -> bool {
+        true
+    }
 }
 
 /// The audio and subtitle tracks a playback progress report names, with the

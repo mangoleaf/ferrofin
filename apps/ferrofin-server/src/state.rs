@@ -255,6 +255,9 @@ pub struct WiredApp {
     /// The concrete configuration manager behind `state.config`, for the
     /// listeners the composition root registers once the boot checks have run.
     pub configuration: Arc<FerrofinServerConfigurationManager>,
+    /// Tells the plugins what users watched. Kept here because the user-data
+    /// manager holds its listeners weakly.
+    pub plugin_watch_state: Arc<dyn ferrofin_traits::library::UserDataSaveListener>,
 }
 
 /// The concrete [`LifecycleController`] for the running server.
@@ -279,6 +282,12 @@ pub struct FerrofinLifecycleController {
     /// opposed to a shutdown or a signal (which exit the process even when a
     /// plugin had flagged restart-required).
     restart_requested: std::sync::atomic::AtomicBool,
+    /// Where the first pending restart is announced, and the runtime that
+    /// does it: what flags one is not always async.
+    events: Option<(
+        tokio::runtime::Handle,
+        Arc<dyn ferrofin_traits::events::EventManager>,
+    )>,
 }
 
 impl FerrofinLifecycleController {
@@ -290,7 +299,16 @@ impl FerrofinLifecycleController {
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             restart_pending: std::sync::atomic::AtomicBool::new(false),
             restart_requested: std::sync::atomic::AtomicBool::new(false),
+            events: None,
         }
+    }
+
+    /// Announces the first pending restart on `events` (C#
+    /// `HasPendingRestartChanged`). Called in the server's runtime.
+    #[must_use]
+    pub fn with_events(mut self, events: Arc<dyn ferrofin_traits::events::EventManager>) -> Self {
+        self.events = Some((tokio::runtime::Handle::current(), events));
+        self
     }
 
     /// Whether the stop that drained the server was `POST /System/Restart` (or a
@@ -329,8 +347,17 @@ impl LifecycleController for FerrofinLifecycleController {
     }
 
     fn mark_restart_required(&self) {
-        self.restart_pending
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let already = self
+            .restart_pending
+            .swap(true, std::sync::atomic::Ordering::SeqCst);
+        if let (false, Some((runtime, events))) = (already, &self.events) {
+            let events = Arc::clone(events);
+            runtime.spawn(async move {
+                let _ = events
+                    .publish(ferrofin_traits::events::PENDING_RESTART, "{}")
+                    .await;
+            });
+        }
     }
 
     fn is_shutting_down(&self) -> bool {
@@ -1625,7 +1652,7 @@ pub async fn build_app_state(
         )
         .with_self_writes(Arc::clone(&self_writes_guard)),
     );
-    user_data_impl.set_save_listener(Arc::downgrade(&nfo_listener))?;
+    user_data_impl.add_save_listener(Arc::downgrade(&nfo_listener));
     // Held weakly by the repository and the count service: the evaluator owns
     // the repository. `set` fails only if already set, which nothing else does.
     let _ = scope_visibility.set(Arc::downgrade(&item_visibility));
@@ -2398,7 +2425,9 @@ pub async fn build_app_state(
     // The lifecycle controller is built early so the plugin manager can flag
     // restart-required after a repository install/uninstall; the system
     // manager receives the same handle further down.
-    let lifecycle_concrete = Arc::new(FerrofinLifecycleController::new(shutdown));
+    let lifecycle_concrete = Arc::new(
+        FerrofinLifecycleController::new(shutdown).with_events(Arc::clone(&event_manager)),
+    );
     let lifecycle: Arc<dyn ferrofin_core::system_manager::LifecycleController> =
         lifecycle_concrete.clone();
     {
@@ -2700,6 +2729,8 @@ pub async fn build_app_state(
         task_manager.register(task);
     }
     wasm_host.subscribe_events(&event_bus, &plugins);
+    let plugin_watch_state = wasm_host.watch_state_listener(&plugins, &user_data);
+    user_data_impl.add_save_listener(Arc::downgrade(&plugin_watch_state));
     let playlists = Arc::new(
         FerrofinPlaylistManager::new(
             db.clone(),
@@ -3737,7 +3768,8 @@ pub async fn build_app_state(
         )
         .with_quick_connect(Arc::clone(&state.quick_connect))
         // A `picture` claim's URL is downloaded under the image limits.
-        .with_remote_images(Arc::clone(&extension_cx.remote_images)),
+        .with_remote_images(Arc::clone(&extension_cx.remote_images))
+        .with_events(Arc::clone(&event_manager)),
     );
     // The backup engine behind `/Backup*`: archives come from and go back to
     // the live application paths, and each manifest records this release.
@@ -3857,6 +3889,7 @@ pub async fn build_app_state(
         https,
         base_url,
         configuration: config_mgr,
+        plugin_watch_state,
     })
 }
 
@@ -4884,6 +4917,35 @@ mod tests {
         lifecycle.stop(false).await.unwrap();
         assert!(!lifecycle.restart_requested());
         assert!(lifecycle.has_pending_restart());
+    }
+
+    /// The first change that takes a restart is announced, later ones are not
+    /// (C# `NotifyPendingRestart`).
+    #[tokio::test]
+    async fn a_pending_restart_is_announced_once() {
+        let bus = ferrofin_core::FerrofinEventManager::new();
+        let (announce, mut announced) = tokio::sync::mpsc::unbounded_channel();
+        bus.subscribe(
+            ferrofin_traits::events::PENDING_RESTART,
+            Arc::new(move |payload: &str| {
+                announce.send(payload.to_owned()).unwrap();
+                ferrofin_core::event_manager::consumer_done()
+            }),
+        );
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let lifecycle = Arc::new(FerrofinLifecycleController::new(tx).with_events(Arc::new(bus)));
+        // A listener of a settings save runs outside the runtime's own threads.
+        for _ in 0..2 {
+            let lifecycle = Arc::clone(&lifecycle);
+            std::thread::spawn(move || lifecycle.mark_restart_required())
+                .join()
+                .unwrap();
+        }
+        assert_eq!(announced.recv().await.as_deref(), Some("{}"));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(announced.try_recv().is_err(), "announced twice");
     }
 
     /// A SIGTERM or SIGINT marks the server as shutting down without asking for

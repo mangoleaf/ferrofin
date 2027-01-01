@@ -54,6 +54,53 @@ pub const PLUGIN_CONFIGURATION_CHANGED: &str = "PluginConfigurationChanged";
 /// `PackageInstallationCancelled`.
 pub const PLUGIN_INSTALLATION_CANCELLED: &str = "PluginInstallationCancelled";
 
+/// The event a new account publishes (`UserCreatedEventArgs`). Its payload, as
+/// that of the three below, is the account's `UserId` and `UserName`.
+pub const USER_CREATED: &str = "UserCreated";
+
+/// The event a deleted account publishes (`UserDeletedEventArgs`).
+pub const USER_DELETED: &str = "UserDeleted";
+
+/// The event a changed or reset password publishes
+/// (`UserPasswordChangedEventArgs`).
+pub const USER_PASSWORD_CHANGED: &str = "UserPasswordChanged";
+
+/// The event an account locked after too many failed sign-ins publishes
+/// (`UserLockedOutEventArgs`).
+pub const USER_LOCKED_OUT: &str = "UserLockedOut";
+
+/// The event a refused sign-in publishes ([`announce_failed_sign_in`]).
+pub const AUTHENTICATION_FAILED: &str = "AuthenticationFailed";
+
+/// The event a package installed for the first time publishes
+/// (`PluginInstalledEventArgs`). Its payload, as that of the two below, is the
+/// plugin's `PluginId`, `Name` and `Version`.
+pub const PLUGIN_INSTALLED: &str = "PluginInstalled";
+
+/// The event a package installed over an earlier one publishes
+/// (`PluginUpdatedEventArgs`).
+pub const PLUGIN_UPDATED: &str = "PluginUpdated";
+
+/// The event an uninstalled plugin publishes (`PluginUninstalledEventArgs`).
+pub const PLUGIN_UNINSTALLED: &str = "PluginUninstalled";
+
+/// The event the first change that takes a restart to apply publishes
+/// (`IApplicationHost.HasPendingRestartChanged`), its payload an empty object.
+pub const PENDING_RESTART: &str = "PendingRestart";
+
+/// The most characters of an attempted name [`AUTHENTICATION_FAILED`] carries:
+/// whoever signs in chooses it.
+const ATTEMPTED_NAME_MAX: usize = 256;
+
+/// Publishes [`AUTHENTICATION_FAILED`] for a sign-in as `name` (the provider's,
+/// when a single sign-on names nobody): the name alone (`UserName`), without
+/// the address and never with what was typed as the password.
+pub async fn announce_failed_sign_in(events: &dyn EventManager, name: &str) {
+    let name: String = name.chars().take(ATTEMPTED_NAME_MAX).collect();
+    let payload = serde_json::json!({ "UserName": name }).to_string();
+    let _ = events.publish(AUTHENTICATION_FAILED, &payload).await;
+}
+
 /// The future a consumer returns, awaited in registration order by the
 /// event manager's `publish`.
 pub type EventFuture =

@@ -224,6 +224,18 @@ async fn real_guest_loads_runs_and_reports_rss() {
     let state_file = dir
         .path()
         .join(format!("{}.state.json", plugin.descriptor.id));
+    // A user's watch state changed elsewhere, sent last: the event the guest
+    // keeps for the check below.
+    let user_data: Arc<dyn ferrofin_traits::library::UserDataManager> =
+        Arc::new(common::AnnouncingUserData::default());
+    host.watch_state_listener(&manager, &user_data)
+        .user_data_saved(
+            uuid::Uuid::from_u128(1),
+            uuid::Uuid::from_u128(2),
+            ferrofin_model::entities::UserDataSaveReason::PlaybackFinished,
+        )
+        .await
+        .unwrap();
     let mut event_config = String::new();
     for _ in 0..50 {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -245,6 +257,12 @@ async fn real_guest_loads_runs_and_reports_rss() {
         .execute(&progress)
         .await
         .expect("the greet task must succeed");
+    // The queue is in order, so the event before the task has been handled.
+    let saved = ferrofin_wasm::capabilities::get_state(Some(&state_file), "last-user-data")
+        .expect("the guest kept the event");
+    let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved["Reason"], "PlaybackFinished");
+    assert_eq!(saved["PlayCount"], 2);
     let rss_after_run = rss_kib();
 
     // ── E2: the analyze task drives all three capabilities ─────────────

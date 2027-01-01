@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
 
-use tracing::{debug, warn};
+use tracing::warn;
 use wasmtime::{Engine, Store, StoreLimitsBuilder};
 
 use crate::access::Caller;
@@ -529,6 +529,33 @@ pub struct RuntimeHandle {
     plugin_id: String,
     /// The plugin's thread.
     thread: std::thread::ThreadId,
+    /// The events a full queue dropped.
+    dropped: std::sync::Mutex<DroppedEvents>,
+}
+
+/// How often a plugin that loses events is reported.
+const DROPPED_EVENTS_PERIOD: Duration = Duration::from_secs(60);
+
+/// The events a full queue dropped since they were last reported.
+#[derive(Default)]
+struct DroppedEvents {
+    count: u64,
+    reported: Option<Instant>,
+}
+
+impl DroppedEvents {
+    /// How many to report at `now`: all that were dropped, at most once per
+    /// [`DROPPED_EVENTS_PERIOD`].
+    fn due(&mut self, now: Instant) -> Option<u64> {
+        let waits = self
+            .reported
+            .is_some_and(|at| now.duration_since(at) < DROPPED_EVENTS_PERIOD);
+        if self.count == 0 || waits {
+            return None;
+        }
+        self.reported = Some(now);
+        Some(std::mem::take(&mut self.count))
+    }
 }
 
 impl RuntimeHandle {
@@ -822,26 +849,32 @@ impl RuntimeHandle {
     }
 
     /// Delivers an event without waiting. A full queue or dead plugin drops
-    /// the event (debug-logged) — event delivery must never apply
-    /// back-pressure to the server. `config` is the plugin's configuration,
+    /// the event — event delivery must never apply back-pressure to the
+    /// server — and what a full queue dropped is reported once a minute, with
+    /// the first event after it at the latest. `config` is the plugin's configuration,
     /// which `get-config` answers during the guest's `on-event`.
     pub fn deliver_event(&self, name: &str, json: &str, config: Arc<str>) {
         if self.is_dead() {
             return;
         }
-        match self.sender.try_send(Command::OnEvent {
+        let sent = self.sender.try_send(Command::OnEvent {
             name: name.to_owned(),
             json: json.to_owned(),
             config,
-        }) {
-            Ok(()) | Err(TrySendError::Closed(_)) => {}
-            Err(TrySendError::Full(_)) => {
-                debug!(
-                    plugin = self.plugin_name,
-                    event = name,
-                    "wasm plugin event queue full; event dropped"
-                );
-            }
+        });
+        let mut dropped = self
+            .dropped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(sent, Err(TrySendError::Full(_))) {
+            dropped.count += 1;
+        }
+        if let Some(count) = dropped.due(Instant::now()) {
+            warn!(
+                plugin = self.plugin_name,
+                dropped = count,
+                "wasm plugin event queue full; events dropped"
+            );
         }
     }
 }
@@ -891,6 +924,7 @@ pub fn spawn(
         plugin_name,
         plugin_id,
         thread: thread.thread().id(),
+        dropped: std::sync::Mutex::default(),
     }
 }
 
@@ -1184,7 +1218,8 @@ mod tests {
     use ferrofin_traits::providers::DynamicMetadataLookup;
 
     use super::{
-        CallWatch, Command, Unwatched, anonymous_request_slots, run_watched, web_request_slots,
+        CallWatch, Command, DroppedEvents, Unwatched, anonymous_request_slots, run_watched,
+        web_request_slots,
     };
 
     const BUDGET: Duration = Duration::from_millis(200);
@@ -1296,5 +1331,19 @@ mod tests {
     ) {
         assert_eq!(web_request_slots(queue_capacity), slots);
         assert_eq!(anonymous_request_slots(queue_capacity), anonymous);
+    }
+
+    #[test]
+    fn dropped_events_are_reported_once_a_minute_with_their_number() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut dropped = DroppedEvents::default();
+        assert_eq!(dropped.due(at(0)), None, "none dropped");
+        dropped.count += 1;
+        assert_eq!(dropped.due(at(1)), Some(1), "the first at once");
+        dropped.count += 40;
+        assert_eq!(dropped.due(at(60)), None);
+        assert_eq!(dropped.due(at(61)), Some(40));
+        assert_eq!(dropped.due(at(500)), None, "reported already");
     }
 }

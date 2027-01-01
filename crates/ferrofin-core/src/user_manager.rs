@@ -51,6 +51,7 @@ use ferrofin_util::string_extensions::upper_invariant;
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::events::{USER_CREATED, USER_DELETED, USER_LOCKED_OUT, USER_PASSWORD_CHANGED};
 use ferrofin_traits::library::{
     AdminFlagOutcome, ExternalUserSetup, PolicyGuardState, PolicySaved, UserManager,
     policy_update_refusal,
@@ -388,6 +389,7 @@ impl FerrofinUserManager {
             {
                 tracing::warn!(user_id = %user.id, %error, "could not record the lockout in the activity log");
             }
+            self.announce_account(USER_LOCKED_OUT, user).await;
         }
         sql::query(r#"UPDATE "Users" SET "InvalidLoginAttemptCount" = ?2 WHERE "Id" = ?1"#)
             .bind(&user.id)
@@ -745,6 +747,18 @@ impl FerrofinUserManager {
                 .await
         {
             tracing::debug!(user_id = %user_id, %error, "could not announce the user update");
+        }
+    }
+
+    /// Publishes `event`, one of the account events of
+    /// [`ferrofin_traits::events`], for the account of `user`.
+    async fn announce_account(&self, event: &str, user: &UserEntity) {
+        if let Some(events) = &self.events {
+            let payload = serde_json::json!({
+                "UserId": Uuid::parse_str(&user.id).ok(),
+                "UserName": user.username,
+            });
+            let _ = events.publish(event, &payload.to_string()).await;
         }
     }
 
@@ -1114,7 +1128,9 @@ impl FerrofinUserManager {
         // A read for this id before it existed may have cached empty policy rows.
         self.db.invalidate_user_policy(&id_str);
 
-        self.require_user(id).await
+        let user = self.require_user(id).await?;
+        self.announce_account(USER_CREATED, &user).await;
+        Ok(user)
     }
 }
 
@@ -1528,6 +1544,7 @@ impl UserManager for FerrofinUserManager {
             .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         self.users_changed();
+        self.announce_account(USER_DELETED, &user).await;
         Ok(())
     }
 
@@ -1568,6 +1585,7 @@ impl UserManager for FerrofinUserManager {
         // released, whichever provider saved the password.
         drop(login_guard);
         self.log_password_changed(user_id, &user.username).await;
+        self.announce_account(USER_PASSWORD_CHANGED, &user).await;
         Ok(())
     }
 
@@ -3956,6 +3974,10 @@ mod tests {
         assert_eq!(providers[0].id.as_deref(), Some(DEFAULT_AUTH_PROVIDER_ID));
     }
 }
+
+#[cfg(test)]
+#[path = "user_manager/account_events_tests.rs"]
+mod account_events_tests;
 
 #[cfg(test)]
 #[path = "user_manager/provider_tests.rs"]

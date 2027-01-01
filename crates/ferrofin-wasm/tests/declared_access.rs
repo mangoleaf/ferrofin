@@ -4,19 +4,22 @@
 
 use std::sync::{Arc, Mutex};
 
-use ferrofin_traits::events::{EventConsumer, EventSubscriber};
+use ferrofin_traits::events::{EventConsumer, EventSubscriber, ITEMS_CHANGED};
 use ferrofin_traits::plugins::{PluginArtifactValidator as _, PluginManager};
 use ferrofin_wasm::access::Group;
 use ferrofin_wasm::{
-    FORWARDED_EVENTS, TEST_FIXTURE_WAT, WasmArtifactValidator, WasmPluginHost, WasmSettings,
+    FORWARDED_EVENTS, NEWER_EVENTS, TEST_FIXTURE_WAT, USER_DATA_SAVED, WasmArtifactValidator,
+    WasmPluginHost, WasmSettings,
 };
 use rstest::rstest;
 
 mod common;
-use common::{EnabledStub, built_for, declaring, named_provider_fixture, with_0_5_types};
+use common::{
+    EnabledStub, analyzing_nothing, built_for, declaring, named_provider_fixture, with_0_5_types,
+};
 
 /// What a plugin may use without declaring it.
-const FREE: [&str; 9] = [
+const FREE: [&str; 12] = [
     "log",
     "get-config",
     // Has its own declaration, `declared-egress`.
@@ -25,10 +28,13 @@ const FREE: [&str; 9] = [
     "set-state",
     // Answers only the person asking, about themselves.
     "caller-limits",
-    // Name items by id and no person.
-    "LibraryChanged",
+    // Name no person and no item but the library one refreshes.
     "RefreshProgress",
     "TaskCompleted",
+    "PluginInstalled",
+    "PluginUpdated",
+    "PluginUninstalled",
+    "PendingRestart",
 ];
 
 /// A host function or an event added later is either given a group or listed
@@ -44,7 +50,8 @@ fn every_host_function_and_event_is_classified() {
         .map(|(name, _)| name)
         .collect();
     assert_eq!(functions.len(), 29, "{functions:?}");
-    for name in functions.into_iter().chain(FORWARDED_EVENTS) {
+    let events = FORWARDED_EVENTS.into_iter().chain(NEWER_EVENTS);
+    for name in functions.into_iter().chain(events).chain([USER_DATA_SAVED]) {
         assert_ne!(
             Group::behind(name).is_some(),
             FREE.contains(&name),
@@ -189,45 +196,67 @@ async fn host_of(component: Vec<u8>) -> WasmPluginHost {
         .unwrap()
 }
 
+/// The events `plugin` was subscribed to, under the names it is sent them.
+async fn events_of(plugin: Vec<u8>) -> Vec<String> {
+    let host = host_of(plugin).await;
+    assert_eq!(host.plugins().len(), 1, "the plugin must load");
+    let plugins: Arc<dyn PluginManager> = Arc::new(EnabledStub(b"{}".to_vec()));
+    let subscribed = Subscribed::default();
+    host.subscribe_events(&subscribed, &plugins);
+    let mut names = subscribed.0.into_inner().unwrap();
+    // A plugin's `LibraryChanged` is the batch before it is split by user.
+    for name in &mut names {
+        if name == ITEMS_CHANGED {
+            "LibraryChanged".clone_into(name);
+        }
+    }
+    names
+}
+
 #[rstest]
-#[case::neither(&[], &[])]
-#[case::users(&["users"], &["AuthenticationSucceeded", "UserUpdated"])]
+#[case::none(&[], &[])]
+#[case::library(&["library-background"], &["LibraryChanged"])]
+#[case::users(
+    &["users"],
+    &[
+        "AuthenticationSucceeded", "UserUpdated", "UserCreated", "UserDeleted",
+        "UserPasswordChanged", "UserLockedOut", "AuthenticationFailed",
+    ]
+)]
 #[case::now_playing(
     &["now-playing"],
     &["PlaybackStart", "PlaybackProgress", "PlaybackStopped", "SessionStarted", "SessionEnded"]
 )]
 #[tokio::test]
-async fn events_about_people_need_their_group(#[case] groups: &[&str], #[case] events: &[&str]) {
-    let mut declared = vec!["library-background", "web-scripts"];
+async fn events_need_their_group(#[case] groups: &[&str], #[case] events: &[&str]) {
+    let mut declared = vec!["web-scripts"];
     declared.extend(groups);
-    let wat = declaring(TEST_FIXTURE_WAT, &declared);
-    let host = host_of(wat::parse_str(wat).unwrap()).await;
-    let plugins: Arc<dyn PluginManager> = Arc::new(EnabledStub(b"{}".to_vec()));
-    let subscribed = Subscribed::default();
-    host.subscribe_events(&subscribed, &plugins);
-
-    let about_people = FORWARDED_EVENTS
-        .into_iter()
-        .filter(|event| Group::behind(event).is_some());
-    let subscribed = subscribed.0.into_inner().unwrap();
-    let got: Vec<&str> = about_people
-        .filter(|event| subscribed.iter().any(|name| name == event))
-        .collect();
-    assert_eq!(got, events);
-    assert_eq!(subscribed.len(), events.len() + 3, "{subscribed:?}");
+    let wat = declaring(&analyzing_nothing(TEST_FIXTURE_WAT), &declared);
+    let sent = events_of(wat::parse_str(wat).unwrap()).await;
+    let (free, grouped): (Vec<&str>, Vec<&str>) = sent
+        .iter()
+        .map(String::as_str)
+        .partition(|e| FREE.contains(e));
+    assert_eq!(grouped, events);
+    assert_eq!(
+        free,
+        [
+            "RefreshProgress",
+            "TaskCompleted",
+            "PluginInstalled",
+            "PluginUpdated",
+            "PluginUninstalled",
+            "PendingRestart",
+        ]
+    );
 }
 
-/// A plugin built for 0.5.0 goes on receiving every event.
+/// A plugin built for 0.5.0 goes on receiving every event there was then, and
+/// no newer one.
 #[tokio::test]
-async fn an_older_plugin_receives_every_event() {
-    let host = host_of(built_for("0.5.0", TEST_FIXTURE_WAT)).await;
-    let plugins: Arc<dyn PluginManager> = Arc::new(EnabledStub(b"{}".to_vec()));
-    let subscribed = Subscribed::default();
-    host.subscribe_events(&subscribed, &plugins);
-    assert_eq!(
-        subscribed.0.into_inner().unwrap().len(),
-        FORWARDED_EVENTS.len()
-    );
+async fn an_older_plugin_receives_the_events_it_was_built_for() {
+    let sent = events_of(built_for("0.5.0", TEST_FIXTURE_WAT)).await;
+    assert_eq!(sent, FORWARDED_EVENTS);
 }
 
 /// The scanner hands every item to a plugin it asks for metadata. A named
@@ -250,12 +279,8 @@ async fn being_asked_about_every_item_needs_the_library(
     } else {
         TEST_FIXTURE_WAT.to_owned()
     };
-    // Not an analyzer, which needs the group whatever else it is.
-    let no_scan_targets = fixture.replace(
-        "(i32.store (i32.const 1156) (i32.const 1))",
-        "(i32.store (i32.const 1156) (i32.const 0))",
-    );
-    let host = host_of(built_for(version, &declaring(&no_scan_targets, groups))).await;
+    let fixture = declaring(&analyzing_nothing(&fixture), groups);
+    let host = host_of(built_for(version, &fixture)).await;
     assert_eq!(host.plugins().len(), 1, "the plugin must load");
     assert_eq!(host.metadata_providers().len(), asked);
 }

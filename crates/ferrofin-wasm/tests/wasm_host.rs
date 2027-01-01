@@ -617,17 +617,6 @@ async fn events_published_on_the_manager_reach_the_guest() {
     assert!(seen.contains('2'), "guest never saw both events");
 }
 
-/// A `run-task` branch for the fixture: 'c'fg answers err(the string `on-event`
-/// kept at 2240, as ptr and len).
-const KEPT_STRING_TASK: &str = r";; 'c'fg
-      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 99))
-        (then
-          (i32.store (i32.const 768) (i32.const 1))
-          (i32.store (i32.const 772) (i32.load (i32.const 2240)))
-          (i32.store (i32.const 776) (i32.load (i32.const 2244)))
-          (return (i32.const 768))))
-      ;; len-4 ids dispatch on the first byte";
-
 /// The fixture with `on-event` also calling the real `get-config` import and
 /// keeping its answer. The extra `run-task` id `cfg` returns that answer as
 /// its error (empty until an event has run).
@@ -656,7 +645,7 @@ fn config_reader_wat() -> String {
     // get-config's answer lands as (ptr, len) at 2240.
     let on_event = "(global.set $events (i32.add (global.get $events) (i32.const 1)))
       (call $get-config (i32.const 2240)))";
-    let tasks = KEPT_STRING_TASK;
+    let tasks = common::KEPT_STRING_TASK;
     FIXTURE_WAT
         .replace(
             "(memory (export \"memory\") 1)",
@@ -717,13 +706,7 @@ async fn on_event_sees_the_saved_configuration() {
 #[tokio::test]
 async fn a_user_update_reaches_the_guest_as_the_users_id_alone() {
     use ferrofin_traits::library::UserManager as _;
-    let keeps_payload = FIXTURE_WAT
-        .replace(
-            "(global.set $events (i32.add (global.get $events) (i32.const 1))))",
-            "(i32.store (i32.const 2240) (local.get $pp))
-             (i32.store (i32.const 2244) (local.get $pl)))",
-        )
-        .replace(";; len-4 ids dispatch on the first byte", KEPT_STRING_TASK);
+    let keeps_payload = common::keeping_event(FIXTURE_WAT);
     let dir = tempfile::tempdir().unwrap();
     write_fixture(
         dir.path(),
