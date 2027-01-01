@@ -26,9 +26,8 @@ wit_bindgen::generate!({
 
 use ferrofin::plugin::host;
 use ferrofin::plugin::types::{
-    CollectionChanges, CreditedPerson, HiddenDetails, HideRule, ItemQuery, ItemScope, ItemTags,
-    LikeChange, LogLevel, MessageTarget, PageAccess, TaskContinuation, TaskTrigger, UserDataUpdate,
-    Weekday, WeeklyTime,
+    CollectionChanges, CreditedPerson, ItemQuery, ItemScope, ItemTags, LikeChange, LogLevel,
+    MessageTarget, PageAccess, TaskContinuation, TaskTrigger, UserDataUpdate, Weekday, WeeklyTime,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 // PluginDescriptor/TaskDescriptor/ItemSummary/MetadataRequest/MetadataResult are hoisted to
@@ -126,12 +125,11 @@ impl Guest for HelloPlugin {
     fn declared_access() -> Vec<String> {
         // All the host lets this plugin do beyond what every plugin may: the
         // analyze task reads the library, writes a segment and puts a link on
-        // item pages, the `/hide` page hides titles there, the picks task
-        // keeps a collection and tags, the `/around` page reads a poster, the
-        // `/people` page lists users and what they play, the `/seen` page
-        // writes a watch state and sends a message, and the `/playlist` page
-        // keeps a playlist. The pages need no group for the rest, as they read
-        // for whoever asks.
+        // item pages, the picks task keeps a collection and tags, the `/around`
+        // page reads a poster, the `/people` page lists users and what they
+        // play, the `/seen` page writes a watch state and sends a message, and
+        // the `/playlist` page keeps a playlist. The pages need no group for
+        // the rest, as they read for whoever asks.
         [
             "library-background",
             "media-content",
@@ -286,17 +284,6 @@ impl Guest for HelloPlugin {
                 Err(refusal) => {
                     host::log(LogLevel::Debug, &format!("not recorded: {refusal}"));
                     json_response(403, "{\"error\":\"not recorded\"}")
-                }
-            },
-            // Hides the titles and descriptions of what the caller has not
-            // watched yet of one series or film (`?id=…`), in every client they
-            // use; without an id, shows it all again. The host keeps the rule
-            // and applies it, so this runs once and not when they browse.
-            ("POST", "/hide") => match hide_from_caller(&request) {
-                Ok(()) => json_response(204, ""),
-                Err(refusal) => {
-                    host::log(LogLevel::Debug, &format!("not hidden: {refusal}"));
-                    json_response(403, "{\"error\":\"not hidden\"}")
                 }
             },
             // Keeps a playlist for the caller with the items they name
@@ -885,17 +872,6 @@ fn record_seen(request: &PluginRequest) -> Result<u32, String> {
     };
     host::set_user_data(&user, &item, &update)?;
     host::send_message(&MessageTarget::User(user), "Recorded", "It is marked as watched", 5)
-}
-
-/// Hides what the query names from whoever asks. A plugin has one list of rules
-/// per person, and each call replaces it.
-fn hide_from_caller(request: &PluginRequest) -> Result<(), String> {
-    let user = request.user_id.as_deref().ok_or("no user asks")?;
-    let named = request.query.strip_prefix("id=").map(|id| HideRule {
-        item_id: id.to_owned(),
-        hide: HiddenDetails::TITLE | HiddenDetails::DESCRIPTION,
-    });
-    host::set_hidden_details(user, named.as_slice())
 }
 
 /// Keeps one playlist per person: made at first, then given the new items.

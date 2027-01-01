@@ -40,7 +40,6 @@ use ferrofin_model::dto::{DayOfWeek, MetadataEditorInfo, NameGuidPair, NameValue
 use ferrofin_model::entities::{MetadataField, SeriesStatus, Video3DFormat};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::InternalItemsQuery;
-use ferrofin_traits::page_rules::{HiddenDetails, hidden_title};
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 use ferrofin_util::finite::finite_or_none;
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
@@ -73,7 +72,7 @@ pub(crate) async fn update_item(
     State(state): State<AppState>,
     RequireAdmin(auth): RequireAdmin,
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
-    JsonBody(mut request): JsonBody<Box<UpdateItemRequest>>,
+    JsonBody(request): JsonBody<Box<UpdateItemRequest>>,
 ) -> Result<StatusCode, ApiError> {
     if item_id.is_nil() {
         return Err(ServiceError::invalid_input("Guid can't be empty").into());
@@ -115,9 +114,6 @@ pub(crate) async fn update_item(
     // 422`) — exactly, inside `apply_update`. Editing a field never locks the
     // row: the scan merges onto the stored row and honours `LockedFields`,
     // so an unlocked edit survives a rescan that runs no provider.
-    if let Some(page_rules) = &state.page_rules {
-        keep_hidden(&mut request, &item, page_rules.hidden_from_anyone(&item));
-    }
     apply_update(&mut item, &request, &*state.localization);
     let people: Option<Vec<PeopleEntity>> = request
         .people
@@ -456,34 +452,6 @@ fn opt_metadata_fields<'de, D: serde::Deserializer<'de>>(
     Option::<Vec<MetadataField>>::deserialize(d).map(|fields| {
         fields.map(|values| values.into_iter().map(MetadataField::json_value).collect())
     })
-}
-
-/// Puts the stored text of `item` back into `request` where that has only what
-/// is shown instead of a `hidden` one. An editor loads an item and posts all of
-/// it back, and may load it for a user it is hidden from. Whoever saves: a
-/// tool reads with a user's id and saves with an API key.
-fn keep_hidden(request: &mut UpdateItemRequest, item: &BaseItemEntity, hidden: HiddenDetails) {
-    let keep = |posted: &mut Option<String>, stored: &Option<String>| {
-        if non_blank(posted.as_deref()).is_none() {
-            posted.clone_from(stored);
-        }
-    };
-    if hidden.title {
-        if request.name.as_deref() == Some(&hidden_title(item)) {
-            request.name.clone_from(&item.name);
-        }
-        keep(&mut request.original_title, &item.original_title);
-        keep(&mut request.forced_sort_name, &item.forced_sort_name);
-    }
-    if hidden.description {
-        keep(&mut request.overview, &item.overview);
-        // An absent list changes nothing.
-        if let Some(taglines) = &mut request.taglines
-            && taglines.iter().all(|line| line.trim().is_empty())
-        {
-            *taglines = item.tagline.iter().cloned().collect();
-        }
-    }
 }
 
 /// Applies the editable fields of `request` onto `item`. Mirrors the scalar and

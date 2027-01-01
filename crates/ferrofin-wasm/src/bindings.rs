@@ -550,24 +550,6 @@ impl host::Host for HostState {
         )
     }
 
-    fn set_hidden_details(
-        &mut self,
-        user_id: String,
-        rules: Vec<types::HideRule>,
-    ) -> Result<(), String> {
-        let access = self.access("set-hidden-details")?;
-        access.check_user(&user_id)?;
-        crate::hidden_details::set_hidden_details(
-            access.cx,
-            self.call_deadline,
-            &self.plugin_id,
-            self.state_path.as_deref(),
-            self.state_total_cap,
-            &user_id,
-            &rules,
-        )
-    }
-
     fn extract_subtitle_track(
         &mut self,
         item_id: String,
